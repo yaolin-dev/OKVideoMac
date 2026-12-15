@@ -45,6 +45,7 @@ tar -xJf "$ARCHIVE" -C "$REPRO_ROOT/src"
 patch -d "$SOURCE_DIR" -p1 -i "$PROJECT_DIR/Patches/ffmpeg-7.1.4-dash-redirect-base.patch"
 patch -d "$SOURCE_DIR" -p1 -i "$PROJECT_DIR/Patches/ffmpeg-7.1.4-dash-unavailable-representation.patch"
 patch -d "$SOURCE_DIR" -p1 -i "$PROJECT_DIR/Patches/ffmpeg-7.1.4-dash-single-file-seek.patch"
+patch -d "$SOURCE_DIR" -p1 -i "$PROJECT_DIR/Patches/ffmpeg-7.1.4-hls-vod-recovery.patch"
 mkdir -p "$BUILD_DIR"
 
 export MACOSX_DEPLOYMENT_TARGET=12.0

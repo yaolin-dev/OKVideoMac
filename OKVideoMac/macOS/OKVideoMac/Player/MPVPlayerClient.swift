@@ -142,7 +142,13 @@ enum MPVTVBoxPlaybackPolicy {
             // Keep decoding paused until file-loaded; start is applied by mpv
             // while opening the media, rather than by a second visible seek.
             let position = startPosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
-            options.append("start=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), position))
+            // A seek to zero can skip the first HLS keyframe after probing.
+            // "none" clears the previous bookmark without issuing a seek.
+            if position == 0 && isRemoteHLS(media) {
+                options.append("start=none")
+            } else {
+                options.append("start=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), position))
+            }
             options.append("pause=yes")
         }
         if media.transportProfile != .tvBox, let start = media.playbackStartOffset, start.isFinite, start > 0 {
@@ -220,6 +226,12 @@ enum MPVTVBoxPlaybackPolicy {
             && formatHint(for: media) == nil
     }
 
+    private static func isRemoteHLS(_ media: ResolvedMedia) -> Bool {
+        media.transportProfile == .tvBox && media.compatibilityPolicy == .existing
+            && media.siteKey != "live" && formatHint(for: media) == "hls"
+            && ["http", "https"].contains(media.url.scheme?.lowercased() ?? "")
+    }
+
     private static func fileOptions(
         for media: ResolvedMedia,
         omitFormatHint: Bool
@@ -229,10 +241,16 @@ enum MPVTVBoxPlaybackPolicy {
         // mpv still handles cached seeks, EOF and demuxer capacity boundaries.
         let bridgeSession = isBridgeSession(media.url)
         let cloudFile = usesCloudFileBuffering(media)
-        var options = MPVPlaybackPerformanceProfile.balanced.mpvOptions.map { option in
-            let value = bridgeSession && option.name == "cache" ? "yes"
-                : cloudFile && option.name == "demuxer-hysteresis-secs" ? "30" : option.value
-            return "\(option.name)=\(value)"
+        // With a 60 s cache, waiting for 10 s remaining leaves an open
+        // segment idle for up to 50 s. Refill HLS in shorter bursts while
+        // retaining the same time and byte limits, even on format fallback.
+        let refillAt = isRemoteHLS(media) ? "55" : (cloudFile ? "30" : nil)
+        var options = MPVPlaybackPerformanceProfile.balanced.mpvOptions.map { option -> String in
+            if bridgeSession && option.name == "cache" { return "cache=yes" }
+            if let refillAt, option.name == "demuxer-hysteresis-secs" {
+                return "demuxer-hysteresis-secs=\(refillAt)"
+            }
+            return "\(option.name)=\(option.value)"
         }
         if cloudFile {
             options += ["cache-pause=yes", "cache-pause-initial=yes", "cache-pause-wait=3"]

@@ -361,6 +361,7 @@ def make_source_release(args: argparse.Namespace) -> None:
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-libmpv.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-libmpv-repro.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-third-party-native.sh",
+            "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-hls-vod-recovery.patch",
             "OKVideoMac/macOS/OKVideoMac/Scripts/create-repro-experiment-app.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/test-lgpl-replacement.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-quickjs.sh",

@@ -98,7 +98,8 @@
       "patches": [
         "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-dash-redirect-base.patch",
         "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-dash-unavailable-representation.patch",
-        "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-dash-single-file-seek.patch"
+        "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-dash-single-file-seek.patch",
+        "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-hls-vod-recovery.patch"
       ],
       "recipe": "OKVideoMac/macOS/OKVideoMac/Scripts/build-third-party-native.sh",
       "outputs": [

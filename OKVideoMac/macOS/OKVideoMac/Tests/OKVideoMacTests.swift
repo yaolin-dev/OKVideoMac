@@ -6784,7 +6784,7 @@ final class OKVideoMacTests: XCTestCase {
         XCTAssertTrue(options.contains("cache-secs=60"))
         XCTAssertTrue(options.contains("demuxer-max-bytes=128MiB"))
         XCTAssertTrue(options.contains("demuxer-max-back-bytes=32MiB"))
-        XCTAssertTrue(options.contains("demuxer-hysteresis-secs=10"))
+        XCTAssertTrue(options.contains("demuxer-hysteresis-secs=55"))
         XCTAssertTrue(options.contains("demuxer-lavf-format=hls"))
 
         let fallback = MPVTVBoxPlaybackPolicy.loadCommand(
@@ -6805,8 +6805,30 @@ final class OKVideoMacTests: XCTestCase {
         let fallback = MPVTVBoxPlaybackPolicy.loadCommand(for: media, omitFormatHint: true, startPosition: 1008.25).last!
         XCTAssertTrue(fallback.contains("start=1008.250"))
         XCTAssertFalse(fallback.contains("demuxer-lavf-format"))
-        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last!.contains("start=0.000"))
-        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media, startPosition: .nan).last!.contains("start=0.000"))
+        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last!.contains("start=none"))
+        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media, startPosition: .nan).last!.contains("start=none"))
+    }
+
+    func testTVBoxHLSRefillAndZeroStartAreScopedToRemoteOnDemandMedia() throws {
+        var media = ResolvedMedia(url: URL(string: "https://example.test/film.M3U8?route=1")!,
+                                  headers: [:], format: nil, siteKey: "fixture", sourceName: "line",
+                                  episodeName: "1", transportProfile: .tvBox)
+        for omitHint in [false, true] {
+            let fields = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(
+                for: media, omitFormatHint: omitHint, startPosition: 0
+            ).last).split(separator: ",")
+            XCTAssertTrue(fields.contains("start=none"))
+            XCTAssertTrue(fields.contains("demuxer-hysteresis-secs=55"))
+            XCTAssertFalse(fields.contains("demuxer-hysteresis-secs=10"))
+        }
+        for url in ["file:///tmp/test.m3u8", "https://example.test/file.mp4",
+                    "https://example.test/file.mpd", "https://example.test/live.m3u8"] {
+            media.url = try XCTUnwrap(URL(string: url))
+            if url.hasSuffix("/live.m3u8") { media.compatibilityPolicy = .nativeXtreamLive }
+            let options = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last)
+            XCTAssertTrue(options.contains("demuxer-hysteresis-secs=10"))
+            XCTAssertTrue(options.contains("start=0.000"))
+        }
     }
 
     func testTVBoxSeekRequiresCurrentPositionAndReadyTransport() {

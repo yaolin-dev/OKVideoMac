@@ -1,0 +1,266 @@
+--- a/libavformat/crypto.c
++++ b/libavformat/crypto.c
+@@ -39,6 +39,7 @@
+     int64_t position;  // position in file - used in seek
+     int flags;
+     int eof;
++    int hls_strict_eof;
+     uint8_t *key;
+     int keylen;
+     uint8_t *iv;
+@@ -63,6 +64,8 @@
+ #define D AV_OPT_FLAG_DECODING_PARAM
+ #define E AV_OPT_FLAG_ENCODING_PARAM
+ static const AVOption crypto_options[] = {
++    { "hls_strict_eof", "Propagate incomplete HLS segment reads", OFFSET(hls_strict_eof),
++      AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     {"key", "AES encryption/decryption key",                   OFFSET(key),         AV_OPT_TYPE_BINARY, .flags = D|E },
+     {"iv",  "AES encryption/decryption initialization vector", OFFSET(iv),          AV_OPT_TYPE_BINARY, .flags = D|E },
+     {"decryption_key", "AES decryption key",                   OFFSET(decrypt_key), AV_OPT_TYPE_BINARY, .flags = D },
+@@ -200,6 +203,15 @@
+         int n = ffurl_read(c->hd, c->inbuffer + c->indata,
+                            sizeof(c->inbuffer) - c->indata);
+         if (n <= 0) {
++            // Only a real EOF can complete the final CBC block. A network
++            // error must reach HLS before any padding is stripped.
++            if (c->hls_strict_eof) {
++                if (n < 0 && n != AVERROR_EOF)
++                    return n;
++                if ((c->indata - c->indata_used) % BLOCKSIZE ||
++                    (!c->eof && c->indata == c->indata_used))
++                    return AVERROR(EIO);
++            }
+             c->eof = 1;
+             break;
+         }
+@@ -224,6 +236,16 @@
+     if (c->eof) {
+         // Remove PKCS7 padding at the end
+         int padding = c->outbuffer[c->outdata - 1];
++        if (c->hls_strict_eof) {
++            // A lengthless response may also have ended on a block boundary.
++            int valid = padding > 0 && padding <= BLOCKSIZE;
++            for (int i = 1; valid && i < padding; ++i)
++                valid = c->outbuffer[c->outdata - 1 - i] == padding;
++            if (!valid) {
++                c->outdata = 0;
++                return AVERROR(EIO);
++            }
++        }
+         c->outdata -= padding;
+     }
+     goto retry;
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -30,6 +30,7 @@
+ #include "config_components.h"
+
+ #include "libavformat/http.h"
++#include "libavutil/adler32.h"
+ #include "libavutil/aes.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/avassert.h"
+@@ -49,6 +50,8 @@
+ #include "hls_sample_encryption.h"
+
+ #define INITIAL_BUFFER_SIZE 32768
++#define VOD_RETRIES 2
++#define VOD_PREFIX_LIMIT (32 * 1024 * 1024)
+
+ #define MAX_FIELD_LEN 64
+ #define MAX_CHARACTERISTICS_LEN 512
+@@ -132,6 +135,8 @@
+     int64_t last_seq_no;
+     int m3u8_hold_counters;
+     int64_t cur_seg_offset;
++    AVAdler segment_prefix;
++    int read_retries;
+     int64_t last_load_time;
+
+     /* Currently active Media Initialization Section */
+@@ -1126,6 +1131,18 @@
+     return pls->segments[n];
+ }
+
++static int vod_http_segment(const struct playlist *v, const struct segment *seg)
++{
++    return v->finished && (av_strstart(seg->url, "https://", NULL) ||
++                           av_strstart(seg->url, "http://", NULL));
++}
++
++static int recoverable_segment(const struct playlist *v, const struct segment *seg)
++{
++    return seg->size < 0 && (seg->key_type == KEY_NONE || seg->key_type == KEY_AES_128) &&
++           vod_http_segment(v, seg);
++}
++
+ static int read_from_url(struct playlist *pls, struct segment *seg,
+                          uint8_t *buf, int buf_size)
+ {
+@@ -1136,8 +1153,11 @@
+         buf_size = FFMIN(buf_size, seg->size - pls->cur_seg_offset);
+
+     ret = avio_read(pls->input, buf, buf_size);
+-    if (ret > 0)
++    if (ret > 0) {
++        if (pls->cur_seg_offset < VOD_PREFIX_LIMIT && recoverable_segment(pls, seg))
++            pls->segment_prefix = av_adler32_update(pls->segment_prefix, buf, ret);
+         pls->cur_seg_offset += ret;
++    }
+
+     return ret;
+ }
+@@ -1391,6 +1411,8 @@
+
+         av_dict_set(&opts, "key", key, 0);
+         av_dict_set(&opts, "iv", iv, 0);
++        if (recoverable_segment(pls, seg))
++            av_dict_set(&opts, "hls_strict_eof", "1", 0);
+
+         ret = open_url(pls->parent, in, url, &c->avio_opts, opts, &is_http);
+         if (ret < 0) {
+@@ -1422,7 +1444,9 @@
+
+ cleanup:
+     av_dict_free(&opts);
+-    pls->cur_seg_offset = 0;
++    // A prefetch or a replacement connection must not rewind the active input.
++    if (in == &pls->input)
++        pls->cur_seg_offset = 0;
+     return ret;
+ }
+
+@@ -1534,6 +1558,60 @@
+
+     /* some streams were not discarded but all the programs were */
+     return 0;
++}
++
++// OKVideoMac: tolerate transient CDN failures on finite HTTP playlists only.
++// Preserve the caller's explicit seg_max_retry (including zero) for opens.
++static int transient_open_error(int err)
++{
++    return err == AVERROR_HTTP_SERVER_ERROR || err == AVERROR(EIO) ||
++           err == AVERROR(ETIMEDOUT) || err == AVERROR(ECONNRESET) ||
++           err == AVERROR(ECONNREFUSED) || err == AVERROR(EPIPE) ||
++           err == AVERROR_EOF;
++}
++
++// Reopen from byte zero: some CDNs silently ignore Range. Discard the prefix
++// already sent to the TS/fMP4 demuxer, checking length and checksum before
++// switching inputs. Never replay data to the decoder or buffer a whole segment.
++static int recover_short_segment(HLSContext *c, struct playlist *v,
++                                 struct segment *seg, int64_t expected)
++{
++    uint8_t scratch[8192];
++    while (v->read_retries < VOD_RETRIES) {
++        AVIOContext *fresh = NULL;
++        int64_t remaining = v->cur_seg_offset;
++        AVAdler prefix = 1;
++        int ret;
++
++        if (ff_check_interrupt(c->interrupt_callback))
++            return AVERROR_EXIT;
++        v->read_retries++;
++        ret = open_input(c, v, seg, &fresh);
++        if (ret < 0 && !transient_open_error(ret))
++            return ret;
++        if (ret < 0)
++            continue;
++        if (expected >= 0 && avio_size(fresh) != expected) {
++            ff_format_io_close(v->parent, &fresh);
++            continue;
++        }
++        while (remaining > 0) {
++            ret = avio_read(fresh, scratch, FFMIN(remaining, (int)sizeof(scratch)));
++            if (ret <= 0)
++                break;
++            prefix = av_adler32_update(prefix, scratch, ret);
++            remaining -= ret;
++        }
++        if (!remaining && prefix == v->segment_prefix) {
++            ff_format_io_close(v->parent, &v->input);
++            v->input = fresh;
++            return 0;
++        }
++        ff_format_io_close(v->parent, &fresh);
++        if (ret == AVERROR_EXIT)
++            return ret;
++    }
++    return AVERROR(EIO);
+ }
+
+ static int read_data(void *opaque, uint8_t *buf, int buf_size)
+@@ -1635,7 +1713,9 @@
+             av_log(v->parent, AV_LOG_WARNING, "Failed to open segment %"PRId64" of playlist %d\n",
+                    v->cur_seq_no,
+                    v->index);
+-            if (segment_retries >= c->seg_max_retry) {
++            if (segment_retries >= (c->seg_max_retry >= 0 ? c->seg_max_retry :
++                                    (vod_http_segment(v, seg) && transient_open_error(ret)
++                                     ? VOD_RETRIES : 0))) {
+                 av_log(v->parent, AV_LOG_WARNING, "Segment %"PRId64" of playlist %d failed too many times, skipping\n",
+                        v->cur_seq_no,
+                        v->index);
+@@ -1647,6 +1727,8 @@
+             goto reload;
+         }
+         segment_retries = 0;
++        v->read_retries = 0;
++        v->segment_prefix = 1;
+         just_opened = 1;
+     }
+
+@@ -1683,7 +1765,30 @@
+     }
+
+     seg = current_segment(v);
+-    ret = read_from_url(v, seg, buf, buf_size);
++    for (;;) {
++        int64_t expected;
++        ret = read_from_url(v, seg, buf, buf_size);
++        if (ret == AVERROR_EXIT || ff_check_interrupt(c->interrupt_callback))
++            return AVERROR_EXIT;
++        if (ret > 0 || ret == AVERROR_EOF || v->read_retries >= VOD_RETRIES ||
++            v->cur_seg_offset > VOD_PREFIX_LIMIT || !recoverable_segment(v, seg) ||
++            !transient_open_error(ret))
++            break;
++        expected = avio_size(v->input);
++        // For AES the HTTP size includes PKCS#7 padding. Compare sizes only
++        // between requests, and verify the already emitted plaintext prefix.
++        // A strict crypto read error also covers lengthless HTTP responses.
++        if (seg->key_type == KEY_NONE && expected <= v->cur_seg_offset)
++            break;
++        ret = recover_short_segment(c, v, seg, expected);
++        if (ret == AVERROR_EXIT)
++            return ret;
++        if (ret < 0)
++            break;
++        av_log(v->parent, AV_LOG_INFO, "Recovered HLS segment %"PRId64
++               " at byte %"PRId64" (attempt %d)\n",
++               v->cur_seq_no, v->cur_seg_offset, v->read_retries);
++    }
+     if (ret > 0) {
+         if (just_opened && v->is_id3_timestamped != 0) {
+             /* Intercept ID3 tags here, elementary audio streams are required
+@@ -1693,7 +1798,7 @@
+
+         return ret;
+     }
+-    if (c->http_persistent &&
++    if ((ret == AVERROR_EOF || ret == 0) && c->http_persistent &&
+         seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
+         v->input_read_done = 1;
+     } else {
+@@ -2671,9 +2776,9 @@
+         OFFSET(http_seekable), AV_OPT_TYPE_BOOL, { .i64 = -1}, -1, 1, FLAGS},
+     {"seg_format_options", "Set options for segment demuxer",
+         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
+-    {"seg_max_retry", "Maximum number of times to reload a segment on error.",
+-     OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, FLAGS},
++    {"seg_max_retry", "Segment open retries (-1: automatic for transient HTTP VOD errors).",
++     OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, FLAGS},
+     {NULL}
+ };
+
+ static const AVClass hls_class = {

@@ -543,6 +543,9 @@ fi
 PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-dash-playback.py" \
   --library "$FRAMEWORKS/libmpv.dylib" --ffmpeg "$FRAMEWORKS/libavformat.61.dylib"
 
+# Check the packaged demuxer, including transient failures and retry limits.
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-hls-recovery.py" "$FRAMEWORKS"
+
 # Subtitle assets are release inputs, not optional machine-installed fonts.
 SUBTITLE_FONT="$APP/Contents/Resources/SubtitleFonts/Fonts/NotoSansCJKsc-Regular.otf"
 if [[ ! -f "$SUBTITLE_FONT" ]] || [[ "$(shasum -a 256 "$SUBTITLE_FONT" | awk '{print $1}')" != "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b" ]]; then

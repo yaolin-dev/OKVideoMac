@@ -411,6 +411,7 @@ cp "$PROJECT_DIR/Patches/mpv-0.41.0-coreaudio-without-cocoa.patch" \
 cp "$PROJECT_DIR/Patches/mpv-0.41.0-coreaudio-without-cocoa.NOTICE.md" \
   "$LEGAL_ROOT/ModifiedSources/"
 cp "$PROJECT_DIR/Patches/"ffmpeg-7.1.4-dash-*.patch \
+  "$PROJECT_DIR/Patches/ffmpeg-7.1.4-hls-vod-recovery.patch" \
   "$LEGAL_ROOT/ModifiedSources/"
 cp "$REPOSITORY_ROOT/Docs/THIRD_PARTY_LICENSE_AUDIT.md" \
   "$LEGAL_ROOT/Compliance/"
