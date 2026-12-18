@@ -11,6 +11,12 @@ import XCTest
 
 @MainActor
 final class WebHomeContractTests: XCTestCase {
+    // Session creation uses the environment's source HTTP policy. XCTest gives
+    // each instance a separate database and caches, including in the RootView test.
+    private func sessionState() throws -> AppState {
+        try AppState(environment: AppEnvironment.live())
+    }
+
     private func descriptor(_ url: URL, id: UUID = UUID(), key: String = "fixture") throws -> WebHomeDescriptor {
         let json = "{\"sites\":[{\"key\":\"\(key)\",\"name\":\"Fixture\",\"type\":3,\"api\":\"csp_Arbitrary\",\"homePage\":\"\(url.absoluteString)\"}]}"
         let site = try ConfigurationParser().parse(Data(json.utf8)).sites[0]
@@ -99,7 +105,7 @@ final class WebHomeContractTests: XCTestCase {
 
     func testDesktopRootKeepsNavigationAccessibleAcrossWebRoutesAndResize() async throws {
         let server = try WebHomeFixtureServer(), origin = try await server.start(); defer { server.close() }
-        let d = try descriptor(origin), state = AppState(environment: nil)
+        let d = try descriptor(origin), state = try sessionState()
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, baseURL: origin, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site), home: SiteHome(categories: [], recommendations: []))
         let host = NSHostingController(rootView: RootView().environmentObject(state).environmentObject(state.navigation))
@@ -131,7 +137,7 @@ final class WebHomeContractTests: XCTestCase {
     func testHistorySDKUsesConfigurationScopeAndLatestNavigationRecord() async throws {
         let server = try WebHomeFixtureServer(), url = try await server.start()
         defer { server.close() }
-        let d = try descriptor(url), state = AppState(environment: nil)
+        let d = try descriptor(url), state = try sessionState()
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site), home: SiteHome(categories: [], recommendations: []))
         state.watchHistory.replace([
@@ -156,7 +162,7 @@ final class WebHomeContractTests: XCTestCase {
     }
 
     func testPlayerSDKReportsIdleAndRejectsUnavailableOrUnknownControl() async throws {
-        let d = try descriptor(URL(string: "https://home.fixture.invalid/")!), state = AppState(environment: nil)
+        let d = try descriptor(URL(string: "https://home.fixture.invalid/")!), state = try sessionState()
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site), home: SiteHome(categories: [], recommendations: []))
         let session = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor)); defer { session.close() }
@@ -633,7 +639,7 @@ final class WebHomeContractTests: XCTestCase {
         }
         let input = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path))) as! [String: String]
         let url = try XCTUnwrap(URL(string: try XCTUnwrap(input["url"])))
-        let page = try descriptor(url), state = AppState(environment: nil)
+        let page = try descriptor(url), state = try sessionState()
         let record = StoredConfiguration(id: page.configurationID, name: "Synthetic acceptance host", sourceKind: .pasted, baseURL: url, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: page.site), home: SiteHome(categories: [], recommendations: []))
         let session = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor))
@@ -715,7 +721,7 @@ final class WebHomeContractTests: XCTestCase {
 
     func testPanUsesDeclaredPushReceiverAndKeepsOpaqueShareID() async throws {
         let d = try descriptor(URL(string: "https://fixture.invalid/home")!)
-        let state = AppState(environment: nil), receiver = WebHomePushProbe()
+        let state = try sessionState(), receiver = WebHomePushProbe()
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, baseURL: d.configurationURL, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site),
             home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
@@ -732,7 +738,7 @@ final class WebHomeContractTests: XCTestCase {
 
     func testDetailFailureHasRedactedDiagnosticsAndCanRecover() async throws {
         let d = try descriptor(URL(string: "https://fixture.invalid/home")!)
-        let state = AppState(environment: nil), receiver = WebHomePushProbe(fails: true)
+        let state = try sessionState(), receiver = WebHomePushProbe(fails: true)
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, baseURL: d.configurationURL, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site),
             home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
@@ -754,7 +760,7 @@ final class WebHomeContractTests: XCTestCase {
 
     func testWebHomeRejectsInvalidPushInputAndExpiredConfiguration() async throws {
         let d = try descriptor(URL(string: "https://fixture.invalid/home")!)
-        let state = AppState(environment: nil), receiver = WebHomePushProbe()
+        let state = try sessionState(), receiver = WebHomePushProbe()
         func seed(_ id: UUID) {
             let record = StoredConfiguration(id: id, name: "Fixture", sourceKind: .pasted, baseURL: d.configurationURL, rawData: Data("{}".utf8))
             state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site), home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
@@ -813,7 +819,7 @@ final class WebHomeContractTests: XCTestCase {
 
     func testRealWebRequestHandsOffToNativeDetailAfterDocumentCloses() async throws {
         let server = try WebHomeFixtureServer(), origin = try await server.start(); defer { server.close() }
-        let d = try descriptor(origin), state = AppState(environment: nil), receiver = WebHomePushProbe()
+        let d = try descriptor(origin), state = try sessionState(), receiver = WebHomePushProbe()
         let record = StoredConfiguration(id: d.configurationID, name: "Fixture", sourceKind: .pasted, baseURL: origin, rawData: Data("{}".utf8))
         state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: d.site), home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
         let session = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor)), view = session.makeWebView()
