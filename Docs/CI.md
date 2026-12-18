@@ -14,7 +14,7 @@ fixtures, not installation of the CI toolchain.
 
 ## Candidate 0.9.5
 
-The Android job prepares the locked Python inputs in a fresh checkout. It uses JDK 17,
+The Android job prepares the locked Python inputs in a fresh checkout. It invokes the Android runner image SDK manager using its installed command-line tools path. It uses JDK 17,
 Android platform 37.0, Build Tools 37.0.0, NDK 29.0.14206865, CMake 3.22.1,
 Python 3.10 for packaging and the pinned PatchELF 0.19.3 build.
 It checks QuickJS and Python in the unsigned APK, then runs the APK inventory tests

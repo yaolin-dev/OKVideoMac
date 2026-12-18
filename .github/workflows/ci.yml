@@ -120,7 +120,9 @@ jobs:
           java-version: '17.0.19+10'
       - name: Prepare pinned Android and Python packaging tools
         run: |
-          sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1'
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;29.0.14206865' 'cmake;3.22.1'
           bash Tools/CI/build-patchelf.sh "$RUNNER_TEMP/bridge-patchelf"
           echo "OKVIDEO_PATCHELF=$RUNNER_TEMP/bridge-patchelf/src/patchelf" >> "$GITHUB_ENV"
       - name: Restore locked Gradle dependencies
