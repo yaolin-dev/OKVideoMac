@@ -1,5 +1,7 @@
 # OKVideoMac
 
+当前发布候选为 **0.9.4（Build 246）**。Java 站点的配置、搜索和播放统一使用标准 Android 引擎。[兼容性说明](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)
+
 最新稳定版本为 **0.9.4（Build 208）**。本版修复音量拖动、字幕和音轨切换卡顿，并完善可选崩溃诊断。见[正式验证及 SHA-256](Docs/RELEASE_VALIDATION_0.9.4.md)。
 
 [English](README.md) | 简体中文

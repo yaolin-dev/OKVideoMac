@@ -152,3 +152,5 @@ artifact after DMG notarization and stapling. It references the immutable DMG
 URL and embeds release notes. Publish it with the existing 16-asset layout;
 the ZIP remains an internal identity carrier. Local acceptance artifacts and
 test signing keys remain ineligible for publication.
+
+本地兼容候选 0.9.4 / 246 使用独立冻结源码，产物名为 `OKVideoMac-0.9.4.dmg`、`OKVideoMac-0.9.4-macOS-arm64.zip` 和 `OKVideoMac-0.9.4-build246-SOURCE_RELEASE_INDEX.json`。本地候选不会覆盖已发布的 208 资产或 tag。

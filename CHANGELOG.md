@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Verify finite Matroska byte ranges and EOF before repairing omitted HTTP range metadata in the original bridge. Keep seek completion tied to actual playback and release optimistic targets on failure.
+
 ## [0.9.4] - 2026-11-13
 
 - Keep playback responsive when dragging volume by isolating audio preferences and saving the final value after the gesture.
