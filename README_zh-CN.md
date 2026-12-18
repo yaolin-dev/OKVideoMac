@@ -1,8 +1,6 @@
 # OKVideoMac
 
-当前发布候选为 **0.9.5（Build 247）**。本次改进 HLS 断流恢复、拖动定位和脚本兼容性，详见 [0.9.5 变更与限制](Docs/RELEASE_NOTES_0.9.5.md)。Java 站点的配置、搜索和播放统一使用标准 Android 引擎。[兼容性说明](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)
-
-最新稳定版本为 **0.9.4（Build 208）**。本版修复音量拖动、字幕和音轨切换卡顿，并完善可选崩溃诊断。见[正式验证及 SHA-256](Docs/RELEASE_VALIDATION_0.9.4.md)。
+最新稳定版本为 **0.9.5（Build 247）**。本次改进 HLS 断流恢复、拖动定位和脚本兼容性，详见 [0.9.5 变更与限制](Docs/RELEASE_NOTES_0.9.5.md)。Java 站点的配置、搜索和播放统一使用标准 Android 引擎。[兼容性说明](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)
 
 [English](README.md) | 简体中文
 
@@ -18,7 +16,7 @@
 使用 Swift 和 SwiftUI/AppKit 构建。Android 是部分 Java/Dex Provider 按需使用的
 可选兼容层。
 
-最新稳定版本为 **0.9.4（Build 208）**，已完成 Developer ID 签名和 Apple 公证。
+最新稳定版本为 **0.9.5（Build 247）**，已完成 Developer ID 签名和 Apple 公证。
 
 **原生 macOS · Xtream · IPTV/VOD · M3U/XMLTV · libmpv · 多站搜索 · QuickJS/Node Spider**
 
@@ -26,13 +24,21 @@
 
 ### [下载最新稳定版本 →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)
 
-**0.9.4（Build 208）** · macOS 12.0+ · 仅支持 Apple Silicon（arm64）。
+**0.9.5（Build 247）** · macOS 12.0+ · 仅支持 Apple Silicon（arm64）。
 
-下载已签名、公证的 [v0.9.4 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.4/OKVideoMac-0.9.4.dmg)，Staple、Gatekeeper、最终 DMG、安装与启动 smoke 均通过。
+下载已签名、公证的 [v0.9.5 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.5/OKVideoMac-0.9.5.dmg)，Staple、Gatekeeper、最终 DMG、安装与启动 smoke 均通过。
 
 打开 DMG，将 `OKVideoMac.app` 拖入 Applications，无需关闭 Gatekeeper 或 SIP。校验和、发布说明、源码、许可证、SBOM 随发布提供。
 
 > 本项目是播放器与源客户端，不内置第三方内容源、账号、Cookie、解析服务或 DRM 密钥。
+
+## 0.9.5 新增与修复
+
+- 改进 HLS 点播中断后的恢复、累计重试限制和连续拖动。
+- 扩展 Node 二次模块和静态配套配置的兼容性。
+- Android 桥接更新至 0.3.81（93），补齐 QuickJS、Python 和构建依赖校验。
+
+[0.9.5 发布说明](Docs/RELEASE_NOTES_0.9.5.md) · [验证及校验和](Docs/RELEASE_VALIDATION_0.9.5.md)
 
 ## 0.9.4 新增与修复
 
@@ -367,6 +373,8 @@ Managed Runtime 安装与 Android Emulator Session 分开；安装和 Session �
 
 ## 文档
 
+- [0.9.5 发布说明](Docs/RELEASE_NOTES_0.9.5.md)
+- [0.9.5 正式验证及校验和](Docs/RELEASE_VALIDATION_0.9.5.md)
 - [0.9.4 发布说明](Docs/RELEASE_NOTES_0.9.4.md)
 - [0.9.4 正式验证及校验和](Docs/RELEASE_VALIDATION_0.9.4.md)
 - [0.9.3 发布说明](Docs/RELEASE_NOTES_0.9.3.md)

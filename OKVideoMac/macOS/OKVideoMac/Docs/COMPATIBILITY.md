@@ -437,10 +437,10 @@ Android 使用 `OKVideoFongMiCompat` 专用 AVD，运行前核验设备名称与
 0.9.2（198）已正式发布，tag `v0.9.2` 固定 `2bee29fa0f33fb2bec2ccfc30c7c2191323140cc`，汇总公开 0.9.1（182）之后至桌面 Build 195 的修复，以及 SBOM 和媒体测试夹具修正。本轮本地环境 macOS 14.8.9，CI macOS 15.8.2；旧测试／性能数据保持原范围，不宣称本轮覆盖旧系统或完整硬件矩阵。
 
 - 对照版本：0.9.5（Build 247）
-- 目标 tag `v0.9.5`。[候选变更及验证范围](../../../../Docs/RELEASE_NOTES_0.9.5.md)。以下历史数据只适用于标注的构建。
+- 正式 tag `v0.9.5`。[变更及验证范围](../../../../Docs/RELEASE_NOTES_0.9.5.md)。以下历史数据只适用于标注的构建。
 - 最近更新：2026-12-18
-- 当前正式版本：0.9.4（Build 208），Apple Silicon / arm64 / macOS 12.0+
-- 正式 tag `v0.9.4`。见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.4.md)。
+- 当前正式版本：0.9.5（Build 247），Apple Silicon / arm64 / macOS 12.0+
+- 见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.5.md)。
 
 历史 0.9.0（155）已正式发布，汇总设置、TMDB、DASH、直播预览、弹幕和稳定性修复。用户曾确认该 0.9.0 候选在 macOS 27.0.1 正常，本机自动化、正式签名产物与安装验证使用 macOS 14.8.9。macOS 12.5.1 历史 SwiftUI 弹窗崩溃未据此宣称解决；以下历史性能测量保持原范围。
 

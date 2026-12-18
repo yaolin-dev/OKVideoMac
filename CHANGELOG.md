@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.9.5] - Release candidate
+## [0.9.5] - 2026-12-18
 
 - Recover interrupted HLS VOD segments with a shared retry limit. Adapted from [#15](https://github.com/yaolin-dev/OKVideoMac/pull/15) by @alamo68.
 - Keep the last seek and pause intent across recovery. Allow a manual retry when a provider returns an empty playback address.

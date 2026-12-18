@@ -1,13 +1,13 @@
 # OKVideoMac 0.9.5（Build 247）Release Notes
 
-这是基于本地 Build 246 的发布候选。最新稳定版仍为 [0.9.4（Build 208）](RELEASE_VALIDATION_0.9.4.md)。支持 Apple Silicon、macOS 12.0 及以上。
+0.9.5 已正式发布，支持 Apple Silicon、macOS 12.0 及以上。对应构建提交为 `72b6f25ae29540631beecd521bbe4c9849f6ea26`。见[正式验证记录](RELEASE_VALIDATION_0.9.5.md)。
 
 ## 播放与操作
 
 - HLS 点播遇到短时服务错误或分片中断时，尝试恢复同一分片。明文和 AES-128 分片共用各自分片内的重试额度。对缺少长度的明文响应增加中断处理。持续故障、无法识别的提前结束或服务端拒绝仍可能造成播放中断。
 - 感谢 @alamo68 的 [PR #15](https://github.com/yaolin-dev/OKVideoMac/pull/15)。本版移植了分片恢复、缓冲和起播定位改动，并补充累计重试限制和无长度明文场景。
 - 验证部分 MP4、Matroska 代理响应的范围与文件尾。连续拖动以最后一次为准，保留暂停意图，避免失败跳转覆盖历史。文件未返回可用地址时可手动重试。
-- 改进画面适配、配置导入诊断和网页交互。外部服务的状态、登录和额外授权仍会影响结果。
+- 播放器提供「适应窗口」和「裁剪填满」，保持视频原有宽高比。配置导入兼容 JSON 注释和尾随逗号等部分常见写法，改进错误诊断与网页交互。外部服务的状态、登录和额外授权仍会影响结果。见 [Issue #14](https://github.com/yaolin-dev/OKVideoMac/issues/14)。
 
 ## 脚本和运行环境
 
@@ -17,6 +17,6 @@
 
 ## English summary
 
-This candidate adds bounded recovery for interrupted HLS video on demand, improves seek and resume handling, and supports a verified secondary Node module with statically parsed configuration. Legacy scripts remain supported. The Android bridge adds network and Wi-Fi state declarations and legacy storage permissions. Compatibility depends on the provider and Android permissions.
+This release adds bounded recovery for interrupted HLS video on demand, improves seek and resume handling, and supports a verified secondary Node module with statically parsed configuration. Legacy scripts remain supported. The Android bridge adds network and Wi-Fi state declarations and legacy storage permissions. Compatibility depends on the provider and Android permissions.
 
 [发布检查](RELEASE_READINESS_0.9.5.md) · [依赖与许可](../OKVideoMac/THIRD_PARTY_NOTICES.md)
