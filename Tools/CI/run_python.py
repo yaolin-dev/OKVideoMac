@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -84,13 +85,33 @@ def load_suite(name):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return loader.loadTestsFromModule(module)
+    if name == 'android-inventory':
+        os.environ['OKVIDEO_INVENTORY_TEST_UNSIGNED'] = '1'
+        return loader.discover(str(ROOT / 'Tools/SourceAudit'), pattern='test_python_inventory.py')
+    if name == 'audit-source':
+        # The Android job runs the APK-dependent module beside its original wheels.
+        complete = loader.discover(str(ROOT / 'Tools/SourceAudit'), pattern='test_*.py')
+        offline = unittest.TestSuite()
+        inventory = []
+        def partition(suite):
+            for case in suite:
+                if isinstance(case, unittest.TestSuite):
+                    partition(case)
+                elif case.__class__.__module__ == 'test_python_inventory':
+                    inventory.append(case.id())
+                else:
+                    offline.addTest(case)
+        partition(complete)
+        if not inventory or sorted(identities(complete)) != sorted(list(identities(offline)) + inventory):
+            raise RuntimeError('Source and APK audits must cover all discovered cases')
+        return offline
     folder, pattern = ('Tools/SourceAudit', 'test_*.py') if name == 'audit' else ('Tools/CI', '*_test.py')
     return loader.discover(str(ROOT / folder), pattern=pattern)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', choices=['audit', 'crash-configuration', 'ci'], required=True)
+    parser.add_argument('--suite', choices=['audit', 'audit-source', 'android-inventory', 'crash-configuration', 'ci'], required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)

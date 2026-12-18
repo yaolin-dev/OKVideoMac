@@ -36,7 +36,7 @@ def main():
             'Tools/SourceAudit/AcceptanceLauncher.swift', '-o', launcher])
         run('adhoc-fixture-launcher', ['/usr/bin/codesign', '--force', '--sign', '-', launcher])
         os.environ['OKVIDEO_ACCEPTANCE_TEST_LAUNCHER'] = str(launcher)
-        for suite in ['ci', 'audit', 'crash-configuration']:
+        for suite in ['ci', 'audit-source', 'crash-configuration']:
             run(suite, [sys.executable, 'Tools/CI/run_python.py', '--suite', suite, '--output', args.output / suite])
             result = json.loads((args.output / suite / 'summary.json').read_text())
             if result['status'] != 'passed' or result['total'] <= 0 or result['skipped']:

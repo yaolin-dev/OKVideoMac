@@ -15,7 +15,7 @@
     "OKVideoPersistenceTests.EPGImportResourceTests/testReleaseProductionResourceGate": "Explicit independent 9C.4 Release production resource gate",
     "OKVideoCoreTests.TMDBAvailabilityTests/testLiveBothLinkProbesUsingApplicationClient": "Opt-in live link probes",
     "OKVideoCoreTests.TMDBCapturedTests/testDirectRealProviderReplayWithoutSavedBindings": "Private provider/API captures are required for replay acceptance",
-    "OKVideoCoreTests.TMDBCapturedTests/testRealLanxiangNormalAndColorAutomaticallyMatchInSeparateEmptyStores": "Opt-in captured provider acceptance",
+    "OKVideoCoreTests.TMDBCapturedTests/testCapturedNormalAndDecoratedTitlesMatchInSeparateEmptyStores": "Opt-in captured provider acceptance",
     "OKVideoCoreTests.TMDBCapturedTests/testRemainingRealDirectorAliasDoesNotInventChineseTranslation": "Private unedited provider and TMDB captures required",
     "OKVideoCoreTests.TMDBCapturedTests/testRemainingRealUniqueTitleMatchesBeforeSourceLinesOnlyWhenRelaxed": "Private captures required",
     "OKVideoCoreTests.TMDBClientTests/testLiveDirectThroughSystemNetworkConfiguration": "Opt-in live network check",

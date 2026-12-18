@@ -1,4 +1,5 @@
 import copy
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -6,10 +7,11 @@ import unittest
 from generate_sbom import spdx, cyclonedx
 from python_inventory import REPO, python_inventory, verify_python_documents
 
-APK = REPO / 'OKVideoMac/Helpers/AndroidDexBridge/app/build/outputs/apk/release/app-release.apk'
+APK_DIR = REPO / 'OKVideoMac/Helpers/AndroidDexBridge/app/build/outputs/apk/release'
+APK = APK_DIR / ('app-release-unsigned.apk' if os.environ.get('OKVIDEO_INVENTORY_TEST_UNSIGNED') == '1'
+                 else 'app-release.apk')
 
 
-@unittest.skipUnless(APK.is_file(), 'Build the signed Android Release APK first')
 class PythonInventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

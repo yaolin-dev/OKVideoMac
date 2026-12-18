@@ -12,6 +12,18 @@ notary credentials, service accounts, private providers or GitHub secrets.
 Dependency downloads still require network access; “offline” describes the audit
 fixtures, not installation of the CI toolchain.
 
+## Candidate 0.9.5
+
+The Android job prepares the locked Python inputs in a fresh checkout. It uses JDK 17,
+Android platform 37.0, Build Tools 37.0.0, NDK 29.0.14206865, CMake 3.22.1,
+Python 3.10 for packaging and the pinned PatchELF 0.19.3 build.
+It checks QuickJS and Python in the unsigned APK, then runs the APK inventory tests
+against that build and its original wheels. The macOS offline job runs the rest of
+SourceAudit. Both jobs must pass without skips. No signing keys are used in CI.
+For a distribution build, run `Tools/CI/run_python.py --suite audit` with an
+isolated output directory, the signed APK and the native fixture launcher.
+This runs the complete set, including the APK inventory checks.
+
 ## Checks and scope
 
 [Build 204 CI run 43029952922](https://github.com/yaolin-dev/OKVideoMac/actions/runs/43029952922) passed all seven jobs for `5b3c2206fd77af20a1a207b0219846928a27e1a7`. Its downloaded machine reports confirm the results below. The local Release host passed 181 App cases and 15 real-media cases. See [release validation](RELEASE_VALIDATION_0.9.3.md).

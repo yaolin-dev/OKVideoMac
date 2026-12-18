@@ -93,6 +93,15 @@ def main():
             verify = [sys.executable, str(scripts / f'verify-android-{runtime}.py'), str(apk)]
             if command(verify, args.output / f'{runtime}-apk.log', 180):
                 raise RuntimeError(f'Android {runtime} verification failed')
+        inventory = args.output / 'android-inventory'
+        audit = [sys.executable, str(checkout / 'Tools/CI/run_python.py'), '--suite', 'android-inventory',
+                 '--output', str(inventory.resolve())]
+        if command(audit, args.output / 'android-inventory.log', 180):
+            raise RuntimeError('Python inventory tests failed; see android-inventory/tests.log')
+        result = json.loads((inventory / 'summary.json').read_text())
+        if result['status'] != 'passed' or result['total'] < 3 or result['skipped']:
+            raise RuntimeError('Incomplete APK inventory tests')
+        report['inventoryTests'] = result['total']
         apksigner = sdk / 'build-tools/37.0.0/apksigner'
         verification = subprocess.run([str(apksigner), 'verify', str(apk)], capture_output=True, text=True, timeout=30)
         if verification.returncode == 0:
@@ -111,7 +120,7 @@ def main():
     report['elapsedSeconds'] = round(time.monotonic() - started, 3)
     (args.output / 'summary.json').write_text(json.dumps(report, indent=2) + '\n')
     text = f"### Android Release JVM and unsigned bridge\n\nStatus: **{report['status']}**\n\n"
-    text += f"{report['tests']} JVM tests passed; no skips. Unsigned APK is only an input to the App compile check.\n" if report['status'] == 'passed' else report.get('error', 'Missing result') + '\n'
+    text += f"{report['tests']} JVM tests and {report['inventoryTests']} APK inventory tests passed; no skips. Unsigned APK is for CI only.\n" if report['status'] == 'passed' else report.get('error', 'Missing result') + '\n'
     if report.get('lintMetadataDiagnostics'):
         text += '\nAGP lint reported Kotlin dependency metadata incompatibility. Full dependency lint coverage is not established; see gradle.log.\n'
     (args.output / 'summary.md').write_text(text)
