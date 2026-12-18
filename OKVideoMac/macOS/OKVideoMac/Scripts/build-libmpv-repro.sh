@@ -97,12 +97,21 @@ if [[ -z "$LIBMPV" ]] || ! lipo -info "$LIBMPV" | grep -q arm64; then
   echo "Repro libmpv is missing or not arm64." >&2
   exit 1
 fi
-for library in libavcodec libavfilter libavformat libavutil libswresample libswscale; do
-  if ! otool -L "$LIBMPV" | grep -q "$FFMPEG_PREFIX/lib/$library"; then
-    echo "Repro libmpv did not link against repro $library." >&2
-    exit 1
-  fi
-done
+# macOS aliases /tmp to /private/tmp. Compare resolved library paths so the
+# locked build remains verifiable when pkg-config canonicalizes its prefix.
+python3 - "$LIBMPV" "$FFMPEG_PREFIX" <<'PY'
+from pathlib import Path
+import subprocess, sys
+library, prefix = sys.argv[1:]
+dependencies = {
+    Path(line.strip().split(' (compatibility version ', 1)[0]).resolve()
+    for line in subprocess.check_output(['otool', '-L', library], text=True).splitlines()[1:]
+}
+for name in ('libavcodec', 'libavfilter', 'libavformat', 'libavutil', 'libswresample', 'libswscale'):
+    expected = (Path(prefix) / 'lib' / (name + '.dylib')).resolve(strict=True)
+    if expected not in dependencies:
+        raise SystemExit('Repro libmpv did not link against repro ' + name)
+PY
 
 BRIDGE="$PREFIX/lib/libOKMPVBridge.dylib"
 SMOKE="$PREFIX/bin/mpv-bridge-smoke"

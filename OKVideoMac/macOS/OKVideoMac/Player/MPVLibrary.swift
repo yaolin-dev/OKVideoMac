@@ -49,6 +49,15 @@ let mpvEventWakeup: MPVRenderUpdateCallback = { context in
 }
 
 final class MPVLibrary {
+    typealias StreamOpen = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Int32
+    typealias StreamRead = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UInt64) -> Int64
+    typealias StreamSeek = @convention(c) (UnsafeMutableRawPointer?, Int64) -> Int64
+    typealias StreamSize = @convention(c) (UnsafeMutableRawPointer?) -> Int64
+    typealias StreamClose = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    typealias StreamAdd = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, UnsafeMutableRawPointer?, StreamOpen?) -> Int32
+    typealias StreamInfoInit = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, StreamRead?, StreamSeek?, StreamSize?, StreamClose?, StreamClose?) -> Void
+    let streamAdd: StreamAdd?
+    let streamInfoInit: StreamInfoInit?
     typealias Create = @convention(c) () -> OpaquePointer?
     typealias Initialize = @convention(c) (OpaquePointer?) -> Int32
     typealias RequestLogMessages = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32
@@ -190,6 +199,8 @@ final class MPVLibrary {
         self.handle = handle
         do {
             create = try Self.symbol("okmpv_create", handle: handle)
+            streamAdd = try? Self.symbol("okmpv_stream_add_ro", handle: handle)
+            streamInfoInit = try? Self.symbol("okmpv_stream_info_init", handle: handle)
             initialize = try Self.symbol("okmpv_initialize", handle: handle)
             wakeup = try Self.symbol("okmpv_wakeup", handle: handle)
             setWakeupCallback = try Self.symbol("okmpv_set_wakeup_callback", handle: handle)

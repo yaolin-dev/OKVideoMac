@@ -26,6 +26,60 @@ struct PictureInPictureSession: Equatable {
     mutating func finish() { generation = UUID(); owner = nil; phase = .inline }
 }
 
+/// Temporary presentation only. SwiftUI keeps its original render host and
+/// danmaku hosting tree alive; the same native views move into the system panel.
+final class PlayerPictureInPictureContentView: NSView {
+    private let video: NSView
+    private let danmaku: PlayerDanmakuViewport?
+    private weak var originalParent: NSView?
+    private let originalIndex: Int
+    private let originalFrame: NSRect
+    private let originalMask: NSView.AutoresizingMask
+    private let filledParent: Bool
+    private(set) var isPresentationActive = true
+
+    init(video: NSView, danmaku: PlayerDanmakuViewport?) {
+        self.video = video; self.danmaku = danmaku
+        originalParent = danmaku?.superview
+        originalIndex = danmaku?.superview?.subviews.firstIndex(where: { $0 === danmaku }) ?? 0
+        originalFrame = danmaku?.frame ?? .zero
+        originalMask = danmaku?.autoresizingMask ?? []
+        filledParent = danmaku?.frame == danmaku?.superview?.bounds
+        super.init(frame: video.bounds)
+        // The system's remote host changes size independently of the source
+        // window. Its child must follow that viewport, just as the video did.
+        autoresizingMask = [.width, .height]
+        wantsLayer = true; layer?.backgroundColor = NSColor.black.cgColor
+        video.removeFromSuperview(); video.frame = bounds
+        video.autoresizingMask = [.width, .height]; addSubview(video)
+        if let danmaku {
+            danmaku.finishFullscreen()
+            danmaku.removeFromSuperview(); danmaku.frame = bounds
+            danmaku.autoresizingMask = [.width, .height]; addSubview(danmaku)
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layout() {
+        super.layout()
+        video.frame = bounds
+        if danmaku?.superview === self { danmaku?.frame = bounds }
+    }
+    func restoreDanmaku() {
+        guard isPresentationActive else { return }
+        isPresentationActive = false
+        guard let danmaku else { return }
+        danmaku.removeFromSuperview()
+        guard let parent = originalParent else { return }
+        danmaku.frame = filledParent ? parent.bounds : originalFrame
+        danmaku.autoresizingMask = originalMask
+        let next = originalIndex < parent.subviews.count ? parent.subviews[originalIndex] : nil
+        parent.addSubview(danmaku, positioned: next == nil ? .above : .below, relativeTo: next)
+        danmaku.needsLayout = true
+        danmaku.layoutSubtreeIfNeeded()
+        originalParent = nil
+    }
+}
+
 @MainActor
 final class PlayerPictureInPictureCoordinator: ObservableObject {
     // AppKit may detach the surface while SwiftUI is destroying its view graph.
@@ -55,6 +109,8 @@ final class PlayerPictureInPictureCoordinator: ObservableObject {
     let isAvailable: Bool
     private weak var host: MPVRenderHostView?
     private weak var sourceWindow: NSWindow?
+    private weak var danmakuViewport: PlayerDanmakuViewport?
+    private var composition: PlayerPictureInPictureContentView?
     private var bridge: OKNativePiPBridge?
     private var content: NSViewController?
     private var timeout: DispatchWorkItem?
@@ -80,6 +136,14 @@ final class PlayerPictureInPictureCoordinator: ObservableObject {
     func detach(_ host: MPVRenderHostView) {
         guard self.host === host else { return }
         end(); self.host = nil; canEnter = false
+    }
+    func attachDanmakuViewport(_ viewport: PlayerDanmakuViewport) {
+        if danmakuViewport !== viewport, composition != nil { end() }
+        danmakuViewport = viewport
+    }
+    func detachDanmakuViewport(_ viewport: PlayerDanmakuViewport) {
+        guard danmakuViewport === viewport else { return }
+        end(); danmakuViewport = nil
     }
     func refreshReadiness() {
         let ready = isAvailable && host?.surface.isReadyForPictureInPicture == true
@@ -138,7 +202,10 @@ final class PlayerPictureInPictureCoordinator: ObservableObject {
         let content = NSViewController()
         self.content = content
         host.surface.setPictureInPicturePresentation(true)
-        content.view = host.surface
+        let overlay = danmakuViewport?.window === window ? danmakuViewport : nil
+        let composition = PlayerPictureInPictureContentView(video: host.surface, danmaku: overlay)
+        self.composition = composition
+        content.view = composition
         if bridge.present(content, window: window, rect: sourceRect, aspect: aspect, playing: isPlaying, title: title) != nil {
             failAndRestore(); return
         }
@@ -197,8 +264,10 @@ final class PlayerPictureInPictureCoordinator: ObservableObject {
         if let sourceWindow { WindowTransitionCoordinator.state(for: sourceWindow).cancel(transitionKey) }
         if session.isPresented { session.finish() }
         bridge?.invalidate(); bridge = nil
+        composition?.restoreDanmaku()
         host?.surface.setPictureInPicturePresentation(false)
         host?.restoreSurface()
+        composition = nil
         content = nil; sourceWindow = nil
         refreshReadiness()
     }

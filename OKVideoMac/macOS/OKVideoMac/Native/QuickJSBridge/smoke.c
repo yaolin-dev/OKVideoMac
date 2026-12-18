@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 static char *duplicate(const char *value) {
     size_t count = strlen(value);
@@ -63,7 +64,26 @@ static int require_result(
     return 0;
 }
 
+static void *create_thread_runtime(void *unused) {
+    (void)unused;
+    char *error = NULL;
+    OKQJSRuntime *runtime = okqjs_create(64 * 1024 * 1024, request_callback, module_callback, log_callback, NULL, &error);
+    if (runtime == NULL || okqjs_load(runtime, "globalThis.spider={home:()=>({ok:true})};", "thread.js", 1000, &error) != 0) {
+        fprintf(stderr, "thread runtime failed: %s\n", error);
+        if (runtime != NULL) okqjs_destroy(runtime);
+        runtime = NULL;
+    }
+    okqjs_free_string(error);
+    return runtime;
+}
+
 int main(void) {
+    pthread_t worker;
+    void *created = NULL;
+    if (pthread_create(&worker, NULL, create_thread_runtime, NULL) != 0 || pthread_join(worker, &created) != 0 || created == NULL) return 1;
+    int thread_failed = require_result(created, "home", "[]", "{\"ok\":true}");
+    okqjs_destroy(created);
+    if (thread_failed) return 1;
     char *error = NULL;
     OKQJSRuntime *runtime = okqjs_create(
         64 * 1024 * 1024,

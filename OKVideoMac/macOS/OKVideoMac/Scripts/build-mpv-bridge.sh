@@ -73,6 +73,8 @@ required_symbols=(
   okmpv_initialize
   okmpv_set_wakeup_callback
   okmpv_get_property_string
+  okmpv_stream_add_ro
+  okmpv_stream_info_init
   okmpv_set_property_string
   okmpv_event_size
   okmpv_render_create

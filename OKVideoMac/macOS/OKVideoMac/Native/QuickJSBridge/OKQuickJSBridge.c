@@ -375,12 +375,11 @@ static int install_host_api(OKQJSRuntime *state, char **error_message) {
         "const out=[];for(const part of path.split('/')){"
         "if(!part||part==='.')continue;if(part==='..'){out.pop()}else{out.push(part)}}"
         "return origin+'/'+out.join('/')};"
-        "globalThis.getProxy=()=> 'http://127.0.0.1:9978/proxy?do=js';"
-        "const localValues=new Map();"
+        "globalThis.getProxy=()=>__ok_request({__ok_op:'proxyURL'});"
         "globalThis.local={"
-        "get:(rule,key)=>localValues.get(String(rule||'')+'\\0'+String(key||''))||'',"
-        "set:(rule,key,value)=>{localValues.set(String(rule||'')+'\\0'+String(key||''),String(value||''))},"
-        "delete:(rule,key)=>{localValues.delete(String(rule||'')+'\\0'+String(key||''))}};"
+        "get:(rule,key)=>__ok_request({__ok_op:'local.get',rule:String(rule==null?'':rule),key:String(key==null?'':key)}),"
+        "set:(rule,key,value)=>__ok_request({__ok_op:'local.set',rule:String(rule==null?'':rule),key:String(key==null?'':key),value:String(value==null?'':value)}),"
+        "delete:(rule,key)=>__ok_request({__ok_op:'local.delete',rule:String(rule==null?'':rule),key:String(key==null?'':key)})};"
         "globalThis.delay=(milliseconds)=>{__ok_delay(milliseconds);return Promise.resolve();};"
         "globalThis.base64Encode=(input)=>{"
         "let value=unescape(encodeURIComponent(String(input))),out='',i=0;"
@@ -481,6 +480,9 @@ int okqjs_load(
         replace_error(error_message, "QuickJS runtime or script is missing");
         return -1;
     }
+    // Swift actors serialize calls but may resume on a different OS thread.
+    // QuickJS requires refreshing the stack origin on each thread handoff.
+    JS_UpdateStackTop(state->runtime);
     set_deadline(state, timeout_milliseconds);
     const char *name = source_name != NULL ? source_name : "<spider>";
     size_t script_length = strlen(script);
@@ -624,6 +626,7 @@ char *okqjs_invoke(
         return NULL;
     }
 
+    JS_UpdateStackTop(state->runtime);
     set_deadline(state, timeout_milliseconds);
     JSContext *context = state->context;
     JSValue global = JS_GetGlobalObject(context);
@@ -641,6 +644,22 @@ char *okqjs_invoke(
     }
 
     JSValue function = JS_GetPropertyStr(context, spider, method);
+    const char *alias = NULL;
+    int used_alias = 0;
+    if (strcmp(method, "sniffer") == 0) alias = "manualVideoCheck";
+    else if (strcmp(method, "isVideo") == 0) alias = "isVideoFormat";
+    else if (strcmp(method, "home") == 0) alias = "homeContent";
+    else if (strcmp(method, "homeVod") == 0) alias = "homeVideoContent";
+    else if (strcmp(method, "category") == 0) alias = "categoryContent";
+    else if (strcmp(method, "detail") == 0) alias = "detailContent";
+    else if (strcmp(method, "search") == 0) alias = "searchContent";
+    else if (strcmp(method, "play") == 0) alias = "playerContent";
+    else if (strcmp(method, "live") == 0) alias = "liveContent";
+    if (!JS_IsFunction(context, function) && alias != NULL) {
+        JS_FreeValue(context, function);
+        function = JS_GetPropertyStr(context, spider, alias);
+        used_alias = 1;
+    }
     if (!JS_IsFunction(context, function)) {
         JS_FreeValue(context, function);
         JS_FreeValue(context, spider);
@@ -681,6 +700,11 @@ char *okqjs_invoke(
     }
     for (uint32_t index = 0; index < count; index++) {
         values[index] = JS_GetPropertyUint32(context, arguments, index);
+    }
+    if (used_alias && strcmp(method, "detail") == 0 && count > 0 && !JS_IsArray(context, values[0])) {
+        JSValue ids = JS_NewArray(context);
+        JS_SetPropertyUint32(context, ids, 0, values[0]);
+        values[0] = ids;
     }
 
     JSValue result = JS_Call(context, function, spider, (int)count, values);
@@ -731,6 +755,7 @@ void okqjs_destroy(OKQJSRuntime *state) {
     if (state == NULL) {
         return;
     }
+    if (state->runtime != NULL) JS_UpdateStackTop(state->runtime);
     if (state->context != NULL) {
         JS_SetContextOpaque(state->context, NULL);
         JS_FreeContext(state->context);

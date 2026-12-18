@@ -28,7 +28,13 @@ mkdir -p "$DESTINATION/lib" "$DESTINATION/include" "$DESTINATION/licenses"
 cp -R "$SOURCE/include/mpv" "$DESTINATION/include/"
 cp "$SOURCE/lib/libmpv.2.dylib" "$DESTINATION/lib/libmpv.dylib"
 install_name_tool -id '@rpath/libmpv.dylib' "$DESTINATION/lib/libmpv.dylib"
-cp "$PROJECT_DIR/../../THIRD_PARTY_LICENSES/"* "$DESTINATION/licenses/"
+# This directory supplies the flat native-runtime notices. Nested Python
+# notices are packaged separately under Resources/Legal/THIRD_PARTY_LICENSES.
+for license in "$PROJECT_DIR/../../THIRD_PARTY_LICENSES/"*; do
+  if [[ -f "$license" ]]; then
+    cp "$license" "$DESTINATION/licenses/"
+  fi
+done
 python3 "$SCRIPT_DIR/mpv-coreaudio-provenance.py" record \
   --source "$REPRO_ROOT/src/mpv-0.41.0" --library "$DESTINATION/lib/libmpv.dylib" \
   --receipt "$DESTINATION/coreaudio-build.json"

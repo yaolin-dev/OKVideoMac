@@ -3,6 +3,7 @@
 #include <mpv/client.h>
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
+#include <mpv/stream_cb.h>
 
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
@@ -22,6 +23,24 @@ struct OKMPVClient {
 struct OKMPVRenderContext {
     mpv_render_context *context;
 };
+
+/* The host supplies a bounded, cancellable byte source. libmpv still owns
+ * container parsing, decoding, buffering and rendering. */
+int okmpv_stream_add_ro(OKMPVClient *client, const char *protocol, void *context,
+                      mpv_stream_cb_open_ro_fn open_fn) {
+    if (client == NULL) return MPV_ERROR_INVALID_PARAMETER;
+    return mpv_stream_cb_add_ro(client->handle, protocol, context, open_fn);
+}
+
+void okmpv_stream_info_init(mpv_stream_cb_info *info, void *cookie,
+                           mpv_stream_cb_read_fn read_fn, mpv_stream_cb_seek_fn seek_fn,
+                           mpv_stream_cb_size_fn size_fn, mpv_stream_cb_close_fn close_fn,
+                           mpv_stream_cb_cancel_fn cancel_fn) {
+    memset(info, 0, sizeof(*info));
+    info->cookie = cookie;
+    info->read_fn = read_fn; info->seek_fn = seek_fn; info->size_fn = size_fn;
+    info->close_fn = close_fn; info->cancel_fn = cancel_fn;
+}
 
 static char *join_http_headers(
     int header_count,

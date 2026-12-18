@@ -127,28 +127,38 @@ enum MPVTVBoxPlaybackPolicy {
         for media: ResolvedMedia,
         omitFormatHint: Bool = false,
         startPosition: TimeInterval? = nil,
-        networkOptions: [(String, String)] = []
+        startPaused: Bool = false,
+        networkOptions: [(String, String)] = [],
+        sourceOverride: String? = nil
     ) -> [String] {
         let source: String
-        if media.compatibilityPolicy == .nativeXtreamLive, let selection = media.hlsStartupSelection {
+        if let sourceOverride { source = sourceOverride }
+        else if media.compatibilityPolicy == .nativeXtreamLive, let selection = media.hlsStartupSelection {
             source = "lavf://data:application/vnd.apple.mpegurl;base64," + Data(selection.playlist.utf8).base64EncodedString()
         } else { source = media.url.absoluteString }
         var command = ["loadfile", source, "replace"]
         var options = media.transportProfile == .tvBox
-            ? fileOptions(for: media, omitFormatHint: omitFormatHint)
+            ? fileOptions(for: media, omitFormatHint: omitFormatHint,
+                          usesByteSource: source.hasPrefix("okvideo-bytes://"))
             : []
         if media.transportProfile == .tvBox {
             // File-local options cannot leak the prior episode's bookmark.
             // Keep decoding paused until file-loaded; start is applied by mpv
             // while opening the media, rather than by a second visible seek.
             let position = startPosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
-            options.append("start=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), position))
+            // Clearing a previous start offset must not seek past the first HLS keyframe.
+            if position == 0 && isRemoteHLS(media) && !source.hasPrefix("okvideo-bytes://") {
+                options.append("start=none")
+            } else {
+                options.append("start=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), position))
+            }
             options.append("pause=yes")
         }
         if media.transportProfile != .tvBox, let start = media.playbackStartOffset, start.isFinite, start > 0 {
             options.append("start=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), start))
             options.append("pause=yes")
         }
+        if startPaused, !options.contains("pause=yes") { options.append("pause=yes") }
         if let limit = media.playbackDurationLimit, limit.isFinite, limit > 0 {
             options.append("end=" + String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), limit))
         }
@@ -188,12 +198,20 @@ enum MPVTVBoxPlaybackPolicy {
         return nil
     }
 
+    static var bridgePort: Int {
+        #if OKVIDEO_PERFORMANCE_TEST
+        ProcessInfo.processInfo.environment["OKVIDEO_SEEK_BRIDGE_PORT"].flatMap(Int.init) ?? 19_978
+        #else
+        19_978
+        #endif
+    }
+
     static func isBridgeSession(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == "http",
               ["127.0.0.1", "localhost", "::1"].contains(
                 url.host?.lowercased() ?? ""
               ),
-              url.port == 19_978 else {
+              url.port == bridgePort else {
             return false
         }
         return url.path.hasPrefix("/proxy/media/")
@@ -220,21 +238,33 @@ enum MPVTVBoxPlaybackPolicy {
             && formatHint(for: media) == nil
     }
 
+    private static func isRemoteHLS(_ media: ResolvedMedia) -> Bool {
+        media.transportProfile == .tvBox && media.compatibilityPolicy == .existing
+            && media.siteKey != "live" && formatHint(for: media) == "hls"
+            && ["http", "https"].contains(media.url.scheme?.lowercased() ?? "")
+    }
+
     private static func fileOptions(
         for media: ResolvedMedia,
-        omitFormatHint: Bool
+        omitFormatHint: Bool,
+        usesByteSource: Bool
     ) -> [String] {
-        // Retain the byte budget. Jitter-prone Quark file relays refill sooner
-        // and accumulate three media seconds before initial/seek recovery.
-        // mpv still handles cached seeks, EOF and demuxer capacity boundaries.
+        // A stream callback is not automatically classified as network I/O.
+        // Keep finite bridge files on the existing bounded network buffering
+        // policy, including cached seeks that later need a remote refill.
+        // mpv still owns seek positions, EOF and demuxer capacity boundaries.
         let bridgeSession = isBridgeSession(media.url)
-        let cloudFile = usesCloudFileBuffering(media)
-        var options = MPVPlaybackPerformanceProfile.balanced.mpvOptions.map { option in
-            let value = bridgeSession && option.name == "cache" ? "yes"
-                : cloudFile && option.name == "demuxer-hysteresis-secs" ? "30" : option.value
-            return "\(option.name)=\(value)"
+        let bufferedFile = usesCloudFileBuffering(media) || usesByteSource
+        // Keep the 60-second cache. Refill in short bursts only for HTTP HLS VOD.
+        let refillAt = bufferedFile ? "30" : (isRemoteHLS(media) ? "55" : nil)
+        var options = MPVPlaybackPerformanceProfile.balanced.mpvOptions.map { option -> String in
+            if bridgeSession && option.name == "cache" { return "cache=yes" }
+            if let refillAt, option.name == "demuxer-hysteresis-secs" {
+                return "demuxer-hysteresis-secs=\(refillAt)"
+            }
+            return "\(option.name)=\(option.value)"
         }
-        if cloudFile {
+        if bufferedFile {
             options += ["cache-pause=yes", "cache-pause-initial=yes", "cache-pause-wait=3"]
         }
         if !omitFormatHint, let hint = formatHint(for: media) {
@@ -245,7 +275,34 @@ enum MPVTVBoxPlaybackPolicy {
 }
 
 enum MPVPlaybackErrorPolicy {
-    static func userFacingMessage(nativeMessage: String) -> String {
+    static func isFinalReadFailure(_ reason: String?) -> Bool {
+        guard let reason else { return false }
+        // Auth/session refresh and rate limits are owned by the host. The
+        // reader never retries those statuses. Do not replay other failures.
+        return !["http_401", "http_403", "http_404", "http_410", "http_408", "http_429"].contains(reason)
+    }
+    static func userFacingMessage(nativeMessage: String, byteSourceFailure: String? = nil) -> String {
+        if let failure = byteSourceFailure {
+            if failure.hasPrefix("http_"), let status = Int(failure.dropFirst(5)), (400...599).contains(status) {
+                return L10n.string("player.error.media-http", fallback: "The media request failed (HTTP %lld).", status)
+            }
+            switch failure {
+            case "empty_playback_address": return PlaybackPreparationIssue.emptyAddress.localizedDescription
+            case "plugin": return L10n.string("player.error.media-plugin", fallback: "The source plugin could not load the media.")
+            case "unsupported": return L10n.string("player.error.media-unsupported", fallback: "This media request is unsupported.")
+            case "dns": return L10n.string("player.error.media-dns", fallback: "The media host name could not be resolved.")
+            case "tls": return L10n.string("player.error.media-tls", fallback: "The secure connection to the media host failed.")
+            case "non_media_response":
+                return L10n.string("player.error.media-response", fallback: "The source returned text or an error page instead of media.")
+            case "open_timeout", "read_timeout":
+                return L10n.string("player.error.media-read-timeout", fallback: "The media connection or data read timed out.")
+            case "range_transport_failed", "truncated_range":
+                return L10n.string("player.error.media-read-interrupted", fallback: "The media connection ended before the requested data arrived.")
+            case "range_representation_changed", "invalid_range_response", "range_overflow", "noncontiguous_range", "range_redirect_changed":
+                return L10n.string("player.error.media-range-changed", fallback: "The source returned inconsistent media ranges. Restart playback to request a fresh link.")
+            default: break
+            }
+        }
         if nativeMessage == "no audio or video data played" {
             return L10n.string("player.error.no-media-data", fallback: "This source returned no playable audio or video data.")
         }
@@ -541,14 +598,25 @@ final class PlayerPlaybackStartSignal {
 }
 
 enum PlayerSeekCompletionPolicy {
+    static func recordTimelinePosition(_ position: TimeInterval, now: TimeInterval, snapshot: inout PlayerSnapshot) {
+        // A native time event at a failed seek can report the file duration.
+        // Only completion may commit that seek's position to resume/history.
+        guard position.isFinite, position >= 0, snapshot.seekTransaction?.awaitsNativeCompletion != true else { return }
+        if case .failed = snapshot.status { return }
+        snapshot.position = position
+        snapshot.positionSampleUptime = now
+    }
     static func accepts(target: TimeInterval, position: TimeInterval,
                         nativeSeeking: Bool, pausedForCache: Bool,
-                        seekRestarted: Bool) -> Bool {
+                        seekRestarted: Bool, nativeEOF: Bool = false, readFailed: Bool = false) -> Bool {
         // Completion belongs to the current native seek lifecycle. Its fresh
         // position may be a keyframe, or may already have advanced after the
         // decoder resumed. Target equality must not keep healthy playback busy.
         seekRestarted && target.isFinite && position.isFinite && target >= 0 && position >= 0
-            && !nativeSeeking && !pausedForCache
+            && !nativeSeeking && !pausedForCache && !nativeEOF && !readFailed
+            // Allow sparse keyframes, while rejecting a restart from a different
+            // part of the file. This is a sanity bound, not a seek precision goal.
+            && abs(position - target) <= 45
     }
 }
 
@@ -556,8 +624,42 @@ struct PlayerSeekActivityOwner {
     private var owner: (request: UInt64, seek: UInt64)?
     private var started = false
     private var restarted = false
-    mutating func begin(request: UInt64, seek: UInt64) {
-        owner = (request, seek); started = false; restarted = false
+    private var previousTarget: TimeInterval?
+    private var lastSample: TimeInterval?
+    private var forwardSamples = 0
+
+    mutating func begin(request: UInt64, seek: UInt64, superseding: TimeInterval? = nil) {
+        self = Self()
+        owner = (request, seek)
+        previousTarget = superseding
+    }
+    func generation(request: UInt64) -> UInt64? {
+        owner?.request == request ? owner?.seek : nil
+    }
+    func hasStarted(request: UInt64, seek: UInt64) -> Bool {
+        generation(request: request) == seek && started
+    }
+    func matchesTarget(_ target: TimeInterval, position: TimeInterval) -> Bool {
+        guard let previousTarget, abs(previousTarget - target) > 2 else { return true }
+        return abs(position - previousTarget) > 1 || abs(position - target) <= 1
+    }
+
+    // Some native streams omit the restart event. Require fresh, advancing
+    // samples while still near the target, before they scroll past it.
+    mutating func confirmsProgress(request: UInt64, seek: UInt64, target: TimeInterval,
+                                   position: TimeInterval, eligible: Bool) -> Bool {
+        guard hasStarted(request: request, seek: seek) else { return false }
+        guard eligible, abs(position - target) <= 2, matchesTarget(target, position: position) else {
+            lastSample = nil
+            forwardSamples = 0
+            return false
+        }
+        defer { lastSample = position }
+        guard let lastSample else { return false }
+        let delta = position - lastSample
+        if delta < 0 || delta > 1 { forwardSamples = 0 }
+        else if delta > 0 { forwardSamples += 1 }
+        return forwardSamples >= 2
     }
     mutating func markStarted(request: UInt64, seek: UInt64) {
         guard owner?.request == request, owner?.seek == seek else { return }
@@ -570,10 +672,54 @@ struct PlayerSeekActivityOwner {
     func hasRestarted(request: UInt64, seek: UInt64) -> Bool {
         owner?.request == request && owner?.seek == seek && started && restarted
     }
-    mutating func reset() { owner = nil; started = false; restarted = false }
+    mutating func reset() { self = Self() }
+}
+
+/// Media3's load control waits for usable buffered samples after a seek. A
+/// native restart while cache-paused is progress, not a completed seek or an
+/// error. Keep a bounded stall deadline without timing out growing buffers.
+struct PlayerSeekWaitPolicy {
+    let started: TimeInterval
+    private var lastProgress: TimeInterval
+    private var sawRestart = false
+    private var bufferedHighWater: TimeInterval = 0
+    private var deliveredHighWater: UInt64 = 0
+
+    init(started: TimeInterval) { self.started = started; lastProgress = started }
+
+    mutating func expired(now: TimeInterval, restarted: Bool, buffered: TimeInterval?,
+                          delivered: UInt64 = 0) -> Bool {
+        if delivered > deliveredHighWater {
+            deliveredHighWater = delivered
+            lastProgress = now
+        }
+        if restarted {
+            if !sawRestart { sawRestart = true; lastProgress = now }
+            if let buffered, buffered.isFinite, buffered > bufferedHighWater + 0.05 {
+                bufferedHighWater = buffered
+                lastProgress = now
+            }
+        }
+        // Local UI limits; these numbers are not upstream Media3 defaults.
+        return now - started >= 60 || now - lastProgress >= 15
+    }
 }
 
 enum PlayerSeekPolicy {
+    static func allows(nativeSeekable: Bool?, explicitlyUnsupported: Bool = false) -> Bool {
+        nativeSeekable != false && !explicitlyUnsupported
+    }
+
+    static func timeout(_ snapshot: PlayerSnapshot, message: String) -> PlayerSnapshot {
+        var result = snapshot
+        result.isSeeking = false
+        result.seekTransaction?.phase = .failed
+        result.seekTransaction?.failureReason = message
+        // Keep the observed playback state and native completion guard. A late
+        // restart may still complete this seek; timeout is not a media failure.
+        return result
+    }
+
     static func target(
         requested: TimeInterval,
         duration: TimeInterval
@@ -636,6 +782,11 @@ enum MPVPlaybackEndPolicy {
 /// Request ownership is deliberately part of the policy so a late property
 /// notification from a replaced file cannot advance the new playlist.
 enum MPVKeepOpenEOFPolicy {
+    static func ownsSignal(request: UInt64, seek: UInt64, currentRequest: UInt64,
+                           currentSeek: UInt64, nativeEOF: Bool) -> Bool {
+        request == currentRequest && seek == currentSeek && nativeEOF
+    }
+
     static func disposition(
         signalRequestGeneration: UInt64,
         currentRequestGeneration: UInt64,
@@ -772,7 +923,7 @@ struct PlayerPostSeekEndGuard: Equatable {
 
     func permitsHistory(_ snapshot: PlayerSnapshot, requestGeneration: UInt64) -> Bool {
         if case .failed = snapshot.status { return false }
-        guard !snapshot.isSeeking else { return false }
+        guard !snapshot.isSeeking, snapshot.seekTransaction?.awaitsNativeCompletion != true else { return false }
         guard let context, context.requestGeneration == requestGeneration else { return true }
         if isBoundarySeek(requestGeneration: requestGeneration,
             position: snapshot.position, duration: snapshot.duration) { return true }
@@ -893,7 +1044,7 @@ enum PlayerSeekReadDiagnostics {
     static func property(_ name: String, value: String?) -> String {
         guard properties.contains(name), let value, value.utf8.count <= 256 else { return "unknown" }
         if name == "file-format" {
-            return ["matroska", "webm", "matroska,webm", "mov", "mp4", "mov,mp4,m4a,3gp,3g2,mj2", "mpegts", "hls", "dash", "avi", "lavf"].contains(value)
+            return ["mkv", "matroska", "webm", "matroska,webm", "mov", "mp4", "mov,mp4,m4a,3gp,3g2,mj2", "mpegts", "hls", "dash", "avi", "lavf"].contains(value)
                 ? value : "other"
         }
         if ["seekable", "partially-seekable", "eof-reached", "seeking", "paused-for-cache", "demuxer-via-network"].contains(name) {
@@ -914,6 +1065,7 @@ enum PlayerSeekReadDiagnostics {
             ("stream ends prematurely", "short_read"), ("partial file", "partial_file"),
             ("http error", "http_error"), ("failed to seek", "seek_failed"),
             ("seek failed", "seek_failed"), ("not seekable", "not_seekable"),
+            ("cannot seek in this stream", "not_seekable"), ("force-seekable", "not_seekable"),
             ("invalid data", "invalid_data"), ("moov atom not found", "missing_index"),
             ("index", "index_warning"), ("connection reset", "connection_reset"),
             ("timed out", "timeout"), ("end of file", "eof"),
@@ -991,6 +1143,8 @@ final class MPVPlayerClient: PlayerClient {
 
     let compatibilityPolicy: PlaybackCompatibilityPolicy
     private let library: MPVLibrary
+    private let byteSources = MPVByteSourceRegistry()
+    private var byteSourceURL: String?
     private let queue = DispatchQueue(
         label: "com.okvideomac.player.libmpv",
         qos: .userInitiated
@@ -1016,7 +1170,8 @@ final class MPVPlayerClient: PlayerClient {
     private var isReplacingMedia = false
     private var didEmitEndedForCurrentMedia = false
     private var pendingStartPosition: TimeInterval?
-    private var pendingSubtitles: [URL] = []
+    private var pendingStartPaused = false
+    private var pendingSubtitles: [PlaybackSubtitle] = []
     private let subtitlePreferences = PlayerSubtitlePreferenceStore()
     private var subtitleTracks: [Int: (key: String, settings: PlayerSubtitleSettings)] = [:]
     private var subtitleLoadedEncodings: [String: SubtitleTextEncoding] = [:]
@@ -1041,7 +1196,7 @@ final class MPVPlayerClient: PlayerClient {
     private var seekActivityOwner = PlayerSeekActivityOwner()
     private var pendingEOFSignal: (
         requestGeneration: UInt64,
-        seekGeneration: UInt64?
+        seekGeneration: UInt64
     )?
     private var completedUserSeekGeneration: UInt64?
     private var renderContextCount = 0
@@ -1064,6 +1219,7 @@ final class MPVPlayerClient: PlayerClient {
         compatibilityPolicy: PlaybackCompatibilityPolicy = .existing,
         audioPreference: PlaybackAudioPreference = .init(),
         hardwareDecoding: Bool = true,
+        initialViewport: PlayerViewport = .init(),
         mediaProxyResolver: (@Sendable (ResolvedMedia) -> MediaProxyDecision?)? = nil,
         mediaNetworkPlanProvider: @escaping @Sendable (ResolvedMedia) -> MediaPlaybackNetworkPlan = { MediaPlaybackNetworkPlan.current(for: $0) }
     ) throws {
@@ -1148,6 +1304,7 @@ final class MPVPlayerClient: PlayerClient {
                 library.initialize(created),
                 operation: L10n.string("player.operation.initialize", fallback: "Initialize libmpv")
             )
+            try byteSources.install(library: library, client: created)
             PlayerExperimentLogger.lifecycle(
                 "initialize performance_profile=\(performanceProfile.rawValue)"
                     + " render_control=\(renderControlMode.rawValue)",
@@ -1155,6 +1312,7 @@ final class MPVPlayerClient: PlayerClient {
                 mode: teardownMode
             )
             _ = "terminal-default".withCString { library.requestLogMessages?(created, $0) }
+            try applyViewport(initialViewport, client: created)
             try installPropertyObservers(client: created)
         } catch {
             library.destroy(created)
@@ -1172,6 +1330,7 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     deinit {
+        byteSources.cancelAll()
         let fallbackClient: OpaquePointer?
         lifecycleLock.lock()
         if lifecycleState != .shutdown, renderContextCount == 0 {
@@ -1208,8 +1367,7 @@ final class MPVPlayerClient: PlayerClient {
             media,
             startPosition: startPosition,
             requestID: requestID,
-            aspectRatio: nil,
-            panscan: 0
+            viewport: nil
         )
     }
 
@@ -1217,8 +1375,8 @@ final class MPVPlayerClient: PlayerClient {
         _ media: ResolvedMedia,
         startPosition: TimeInterval?,
         requestID: UUID,
-        aspectRatio: String?,
-        panscan: Double
+        viewport: PlayerViewport?,
+        startPaused: Bool = false
     ) async throws {
         try Task.checkCancellation()
         guard media.compatibilityPolicy == compatibilityPolicy else {
@@ -1264,6 +1422,8 @@ final class MPVPlayerClient: PlayerClient {
                 }
                 let previousRequestID = self.currentRequestID
                 let previousMedia = self.currentMedia
+                let previousByteSource = self.byteSourceURL
+                var preparedByteSource: String?
                 let previousNetworkOptions = self.currentNetworkOptions
                 let previousTransportProfile = self.currentMediaTransportProfile
                 let previousSnapshot = self.snapshot
@@ -1274,6 +1434,7 @@ final class MPVPlayerClient: PlayerClient {
                 let previousSubtitleWarning = self.subtitleWarning
                 let previousDidEmitEnded = self.didEmitEndedForCurrentMedia
                 let previousDidEmitFileLoaded = self.didEmitFileLoadedForCurrentMedia
+                let previousStartPaused = self.pendingStartPaused
                 self.endSeekReadDiagnostics()
                 self.playbackRequestGeneration &+= 1
                 self.replacingMediaRequestID = self.activeMediaRequestID
@@ -1281,8 +1442,7 @@ final class MPVPlayerClient: PlayerClient {
                 self.pendingLoad = (identifier, supportsCancellation, continuation)
                 do {
                     try self.applyViewport(
-                        aspectRatio: aspectRatio,
-                        panscan: panscan,
+                        viewport ?? self.viewport,
                         client: client
                     )
                     if let proxyDecision {
@@ -1296,6 +1456,7 @@ final class MPVPlayerClient: PlayerClient {
                     self.pendingStartPosition = startPosition.flatMap {
                         $0.isFinite && $0 > 0 ? $0 : nil
                     }
+                    self.pendingStartPaused = startPaused
                     self.subtitleTracks = [:]
                     self.subtitleLoadedEncodings = [:]
                     self.appliedSubtitleKey = nil
@@ -1304,7 +1465,7 @@ final class MPVPlayerClient: PlayerClient {
                     self.snapshot.subtitleSettings = PlayerSubtitleSettings()
                     try self.applySubtitleFont(.original, client: client)
                     try self.subtitleProperty("sub-codepage", "auto", client: client)
-                    self.pendingSubtitles = media.subtitles
+                    self.pendingSubtitles = media.subtitleTracks
                     self.currentMediaTransportProfile = media.transportProfile
                     self.currentMedia = media
                     self.currentNetworkOptions = proxyDecision?.mpvOptions ?? []
@@ -1320,6 +1481,8 @@ final class MPVPlayerClient: PlayerClient {
                     self.startupTimelinePosition = nil
                     self.diagnosticsGeneration = UUID()
                     self.playbackStartSignal.reset(requestID: requestID, requiresTimelineProgress: media.transportProfile == .tvBox)
+                    self.snapshot.nativeFailureCode = nil
+                    self.snapshot.mediaReadFailureIsFinal = false
                     self.snapshot.position = 0
                     self.snapshot.positionSampleUptime = nil
                     self.snapshot.duration = 0
@@ -1330,6 +1493,7 @@ final class MPVPlayerClient: PlayerClient {
                     self.snapshot.seekTarget = nil
                     self.snapshot.seekTransaction = nil
                     self.snapshot.isSeekable = nil
+                    self.snapshot.canVerifySeekRange = false
                     self.snapshot.mediaInfo = nil
                     self.snapshot.mediaNetworkRoute = networkPlan.route
                     self.snapshot.mediaProxyPreference = networkPlan.enabled
@@ -1342,14 +1506,22 @@ final class MPVPlayerClient: PlayerClient {
                         requestID: requestID,
                         playerID: self.renderOwnerID
                     )
+                    preparedByteSource = self.byteSources.prepare(media, headers: networkPlan.headers(media.headers).dictionary,
+                        startPosition: self.pendingStartPosition)
                     try self.command(
                         MPVTVBoxPlaybackPolicy.loadCommand(
                             for: media, startPosition: self.pendingStartPosition,
-                            networkOptions: self.currentNetworkOptions
+                            startPaused: startPaused,
+                            networkOptions: self.currentNetworkOptions,
+                            sourceOverride: preparedByteSource
                         ),
                         client: client
                     )
+                    self.byteSourceURL = preparedByteSource
+                    self.byteSources.accept(preparedByteSource)
                 } catch {
+                    self.byteSources.abort(preparedByteSource)
+                    self.byteSourceURL = previousByteSource
                     PlayerStartupTraceStore.shared.cancel(
                         requestID: requestID
                     )
@@ -1372,6 +1544,7 @@ final class MPVPlayerClient: PlayerClient {
                     self.replacingMediaRequestID = nil
                     self.isReplacingMedia = false
                     self.pendingStartPosition = nil
+                    self.pendingStartPaused = previousStartPaused
                     self.pendingSubtitles = []
                     self.emitSnapshot()
                     self.completeLoad(.failure(error))
@@ -1383,12 +1556,14 @@ final class MPVPlayerClient: PlayerClient {
                     guard self.pendingLoad?.identifier == identifier else {
                         return
                     }
-                    let error = AppError.playback(
-                        L10n.string("player.load.timeout", fallback: "libmpv media loading timed out after %lld seconds.", loadTimeoutSeconds)
-                    )
+                    let error = AppError.playback(MPVPlaybackErrorPolicy.userFacingMessage(
+                        nativeMessage: L10n.string("player.load.timeout", fallback: "libmpv media loading timed out after %lld seconds.", loadTimeoutSeconds),
+                        byteSourceFailure: self.byteSources.failureReason(self.byteSourceURL)
+                    ))
                     self.snapshot.status = .failed(error.localizedDescription)
                     self.emitSnapshot()
                     self.completeLoad(.failure(error))
+                    self.byteSources.cancelAll()
                     _ = try? self.command(["stop"], client: client)
                 }
             }
@@ -1412,6 +1587,7 @@ final class MPVPlayerClient: PlayerClient {
                   loadIdentifier == nil || pending.identifier == loadIdentifier,
                   let client = self.client else { return }
             self.completeLoad(.failure(CancellationError()))
+            self.byteSources.cancelAll()
             _ = try? self.command(["stop"], client: client)
         }
     }
@@ -1438,6 +1614,7 @@ final class MPVPlayerClient: PlayerClient {
 
     func stop() async {
         playbackStartSignal.cancel()
+        byteSources.cancelAll()
         PlayerExperimentLogger.lifecycle(
             "stop begin",
             playerID: renderOwnerID,
@@ -1459,6 +1636,7 @@ final class MPVPlayerClient: PlayerClient {
                 self.completeLoad(.failure(CancellationError()))
                 self.diagnosticsGeneration = UUID()
                 do {
+                    self.byteSources.cancelAll()
                     try self.command(["stop"], client: client)
                     self.clearTransientPlaybackActivity()
                     self.snapshot.mediaInfo = nil
@@ -1504,8 +1682,19 @@ final class MPVPlayerClient: PlayerClient {
                 requested: position,
                 duration: self.snapshot.duration
             ) else {
-                throw AppError.playback(L10n.string("player.seek.invalid-position", fallback: "The seek position is invalid."))
+                throw PlayerSeekPreflightError(
+                    underlying: AppError.playback(L10n.string("player.seek.invalid-position", fallback: "The seek position is invalid.")),
+                    retained: self.snapshot.seekTransaction
+                )
             }
+            guard PlayerSeekPolicy.allows(nativeSeekable: self.propertyString("seekable", client: client).map { $0 == "yes" }) else {
+                throw PlayerSeekPreflightError(
+                    underlying: AppError.playback(L10n.string("player.seek.unsupported", fallback: "This stream does not support seeking. Playback can continue.")),
+                    retained: self.snapshot.seekTransaction
+                )
+            }
+            let superseded = self.snapshot.seekTarget
+            self.pendingEOFSignal = nil
             self.snapshot.isSeeking = true
             self.snapshot.seekTarget = target
             self.snapshot.seekTransaction = .init(id: transactionID, target: target)
@@ -1529,31 +1718,15 @@ final class MPVPlayerClient: PlayerClient {
                 mode: self.teardownMode
             )
             self.completedUserSeekGeneration = nil
-            self.seekActivityOwner.begin(request: requestGeneration, seek: seekGeneration)
+            self.seekActivityOwner.begin(request: requestGeneration, seek: seekGeneration, superseding: superseded)
+            self.byteSources.beginSeek(self.byteSourceURL, generation: seekGeneration)
             self.emitSnapshot()
             do {
                 self.beginSeekReadDiagnostics(request: requestGeneration, seek: seekGeneration)
                 self.logSeekReadState(phase: "seek_read_before")
                 try self.command(Self.seekCommand(to: target, duration: self.snapshot.duration, demuxerFormat: self.propertyString("file-format", client: client)), client: client)
-                self.queue.asyncAfter(deadline: .now() + .seconds(15)) { [weak self] in
-                    guard let self, self.isRunning, self.currentRequestID != nil,
-                          self.snapshot.seekTransaction?.id == transactionID,
-                          self.playbackRequestGeneration
-                            == requestGeneration,
-                          self.postSeekEndGuard.activeSeekGeneration(
-                            requestGeneration: requestGeneration
-                          ) == seekGeneration,
-                          self.completedUserSeekGeneration
-                            != seekGeneration,
-                          self.snapshot.isSeeking else { return }
-                    self.refreshUserSeekCompletion()
-                    guard self.snapshot.seekTarget != nil else { return }
-                    self.logSeekObservation(phase: "seek_ui_deadline")
-                    self.snapshot.isSeeking = false
-                    self.snapshot.seekTransaction?.phase = .failed
-                    self.snapshot.status = .failed(L10n.string("player.seek.wait-timeout", fallback: "Seeking is taking too long. Retry this position or choose another position."))
-                    self.emitSnapshot()
-                }
+                self.monitorSeekWait(transactionID: transactionID, request: requestGeneration,
+                    seek: seekGeneration, policy: PlayerSeekWaitPolicy(started: ProcessInfo.processInfo.systemUptime))
             } catch {
                 self.snapshot.seekTransaction?.phase = .failed
                 self.logSeekObservation(phase: "seek_command_failed")
@@ -1571,7 +1744,34 @@ final class MPVPlayerClient: PlayerClient {
         }
     }
 
-    static func seekCommand(to position: TimeInterval, duration: TimeInterval? = nil, demuxerFormat: String? = nil) -> [String] {
+    private func monitorSeekWait(transactionID: UUID, request: UInt64, seek: UInt64,
+                                 policy: PlayerSeekWaitPolicy) {
+        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            guard let self, self.isRunning, let client = self.client, self.currentRequestID != nil,
+                  self.snapshot.seekTransaction?.id == transactionID,
+                  self.playbackRequestGeneration == request,
+                  self.seekActivityOwner.generation(request: request) == seek,
+                  self.completedUserSeekGeneration != seek, self.snapshot.isSeeking else { return }
+            self.refreshUserSeekCompletion()
+            guard self.snapshot.isSeeking, self.snapshot.seekTarget != nil else { return }
+            var next = policy
+            let expired = next.expired(now: ProcessInfo.processInfo.systemUptime,
+                restarted: self.seekActivityOwner.hasRestarted(request: request, seek: seek),
+                buffered: self.propertyString("demuxer-cache-duration", client: client).flatMap(Double.init),
+                delivered: self.seekActivityOwner.hasStarted(request: request, seek: seek)
+                    ? self.byteSources.seekProgress(self.byteSourceURL, generation: seek) : 0)
+            if expired {
+                self.logSeekObservation(phase: "seek_ui_deadline")
+                self.snapshot = PlayerSeekPolicy.timeout(self.snapshot,
+                    message: L10n.string("player.seek.wait-timeout", fallback: "Seeking is taking too long. Retry this position or choose another position."))
+                self.emitSnapshot()
+            } else {
+                self.monitorSeekWait(transactionID: transactionID, request: request, seek: seek, policy: next)
+            }
+        }
+    }
+
+    static func seekCommand(to position: TimeInterval, duration: TimeInterval? = nil, demuxerFormat: String? = nil, restorePosition: Bool = false) -> [String] {
         let targetValue = String(
             format: "%.3f",
             locale: Locale(identifier: "en_US_POSIX"),
@@ -1580,7 +1780,7 @@ final class MPVPlayerClient: PlayerClient {
         let isEnd = duration.map { $0.isFinite && $0 > 0 && position >= $0 } ?? false
         // Keep the established transport policy: DASH needs a common exact
         // audio/video target; ordinary sources use their indexed keyframes.
-        let exact = isEnd || demuxerFormat?.lowercased() == "dash"
+        let exact = restorePosition || isEnd || demuxerFormat?.lowercased() == "dash"
         return ["seek", targetValue, exact ? "absolute+exact" : "absolute+keyframes"]
     }
 
@@ -1820,13 +2020,21 @@ final class MPVPlayerClient: PlayerClient {
         )
     }
 
+    // Accessed only on the native command queue, including media loads.
+    private var viewport = PlayerViewport()
+
     func setAspectRatio(_ ratio: String?) async throws {
-        let value = ratio?.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await setStringProperty(
-            "video-aspect-override",
-            value: value?.isEmpty == false ? value! : "-1",
-            operation: L10n.string("player.operation.set-aspect-ratio", fallback: "Set aspect ratio")
-        )
+        try await perform { client in
+            try self.applyViewport(PlayerViewport(contentMode: self.viewport.contentMode, aspectRatio: ratio), client: client)
+        }
+    }
+
+    func setViewport(_ viewport: PlayerViewport) async throws {
+        try await perform { client in
+            let previous = self.viewport
+            do { try self.applyViewport(viewport, client: client) }
+            catch { try? self.applyViewport(previous, client: client); throw error }
+        }
     }
 
     func setHardwareDecoding(enabled: Bool) async throws {
@@ -1871,6 +2079,7 @@ final class MPVPlayerClient: PlayerClient {
 
     func shutdown() async {
         playbackStartSignal.cancel()
+        byteSources.cancelAll()
         guard beginShutdown() else {
             await waitForShutdownCompletion()
             return
@@ -2058,12 +2267,20 @@ final class MPVPlayerClient: PlayerClient {
             .max { subtitleScore($0) < subtitleScore($1) }
     }
 
+    static func subtitleLoadCommand(_ subtitle: PlaybackSubtitle) -> [String] {
+        var flags = ["auto"]
+        if subtitle.isForced { flags.append("forced") }
+        if subtitle.isDefault { flags.append("default") }
+        return ["sub-add", subtitle.url.absoluteString, flags.joined(separator: "+"), subtitle.name, subtitle.language]
+    }
+
     private static func subtitleScore(_ track: MediaTrack) -> Int {
         let title = track.title.lowercased()
         let language = track.language?.lowercased() ?? ""
         let combined = title + " " + language
-        let forced = combined.contains("forced") || combined.contains("强制")
+        let forced = track.isForced == true || combined.contains("forced") || combined.contains("强制")
         var score = forced ? -10_000 : 0
+        if track.isDefault == true { score += 500 }
 
         if combined.contains("cmn-hans")
             || combined.contains("zh-hans")
@@ -2225,8 +2442,14 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func refreshDisplayDimensions(client: OpaquePointer) {
-        snapshot.videoWidth = max(0, propertyString("dwidth", client: client).flatMap(Int.init) ?? 0)
-        snapshot.videoHeight = max(0, propertyString("dheight", client: client).flatMap(Int.init) ?? 0)
+        let width = max(0, propertyString("dwidth", client: client).flatMap(Int.init) ?? 0)
+        let height = max(0, propertyString("dheight", client: client).flatMap(Int.init) ?? 0)
+        // GPU output applies the remaining rotation after aspect scaling.
+        // Use output rotation: a filter may already have rotated the pixels.
+        let rotation = propertyString("video-out-params/rotate", client: client).flatMap(Int.init) ?? 0
+        let swapsAxes = rotation % 180 != 0 && rotation % 90 == 0
+        snapshot.videoWidth = swapsAxes ? height : width
+        snapshot.videoHeight = swapsAxes ? width : height
     }
 
     private func refreshMediaInfo(client: OpaquePointer) {
@@ -2414,31 +2637,20 @@ final class MPVPlayerClient: PlayerClient {
         )
     }
 
-    private func applyViewport(
-        aspectRatio: String?,
-        panscan: Double,
-        client: OpaquePointer
-    ) throws {
-        let trimmedRatio = aspectRatio?.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        )
-        try setPropertyString(
-            "video-aspect-override",
-            value: trimmedRatio?.isEmpty == false ? trimmedRatio! : "-1",
-            client: client,
-            operation: L10n.string("player.operation.set-load-aspect", fallback: "Set loading aspect ratio")
-        )
-        let boundedPanscan = min(max(panscan, 0), 1)
-        try "panscan".withCString { namePointer in
-            try library.checked(
-                library.setPropertyDouble(
-                    client,
-                    namePointer,
-                    boundedPanscan
-                ),
-                operation: L10n.string("player.operation.set-load-fill", fallback: "Set loading image fill")
-            )
+    private func applyViewport(_ viewport: PlayerViewport, client: OpaquePointer) throws {
+        guard viewport.aspectRatio?.contains("\0") != true else {
+            throw AppError.playback(L10n.string("player.property.invalid-character", fallback: "The player property contains an invalid character."))
         }
+        // Apply one complete display policy on the native queue. Fitting never
+        // changes the source aspect; manual correction is a separate setting.
+        for (name, value) in [("keepaspect", "yes"), ("video-unscaled", "no"),
+                              ("video-zoom", "0"), ("video-pan-x", "0"), ("video-pan-y", "0"),
+                              ("video-aspect-override", viewport.aspectRatio ?? "-1"),
+                              ("panscan", viewport.contentMode == .fill ? "1" : "0")] {
+            try setPropertyString(name, value: value, client: client,
+                operation: L10n.string("player.operation.set-viewport", fallback: "Set video display mode"))
+        }
+        self.viewport = viewport
     }
 
     private func setPropertyString(
@@ -2508,7 +2720,8 @@ final class MPVPlayerClient: PlayerClient {
             (23, "current-tracks/video/demux-fps", NativeFormat.double),
             (24, "current-tracks/audio/demux-samplerate", NativeFormat.int64),
             (25, "current-tracks/audio/demux-channels", NativeFormat.string),
-            (26, "seekable", NativeFormat.flag)
+            (26, "seekable", NativeFormat.flag),
+            (27, "video-out-params/rotate", NativeFormat.int64)
         ]
         for (identifier, name, format) in observations {
             try name.withCString { pointer in
@@ -2594,22 +2807,24 @@ final class MPVPlayerClient: PlayerClient {
             // the same display size can leave the per-media reset at zero.
             refreshDisplayDimensions(client: client)
             snapshot.isSeekable = propertyString("seekable", client: client).map { $0 == "yes" }
+            if byteSources.canVerifyRange(byteSourceURL) { snapshot.canVerifySeekRange = true }
             if let limit = currentMedia?.playbackDurationLimit { snapshot.duration = limit }
             pendingEOFSignal = nil
-            // One native boundary owns autoplay. TVBox has already applied
-            // its start position while paused; there is no post-start seek.
+            // Restore the captured play intent at the native load boundary.
+            // Waiting for the host's async continuation before pausing permits
+            // playback to move away from a paused seek/recovery checkpoint.
             try? "pause".withCString { namePointer in
                 try library.checked(
-                    library.setPropertyFlag(client, namePointer, 0),
+                    library.setPropertyFlag(client, namePointer, pendingStartPaused ? 1 : 0),
                     operation: L10n.string("player.operation.start-new-media", fallback: "Start new media")
                 )
             }
-            snapshot.status = currentMediaTransportProfile == .tvBox
-                ? (snapshot.isPausedForCache ? .buffering : .loading) : .playing
+            snapshot.status = pendingStartPaused ? .paused : (currentMediaTransportProfile == .tvBox
+                ? (snapshot.isPausedForCache ? .buffering : .loading) : .playing)
             if currentMediaTransportProfile != .tvBox, let position = pendingStartPosition {
-                // Resume and quality switching use the same demuxer-aware
-                // seek policy as the timeline, including synchronized DASH
-                // audio/video landing at the requested position.
+                // A saved checkpoint is an exact position. Keyframe seeking can
+                // repeatedly move MKV playback backwards on every recovery.
+                // Ordinary timeline scrubbing retains its indexed seek policy.
                 let requestGeneration = playbackRequestGeneration
                 let seekGeneration = postSeekEndGuard.begin(
                     requestGeneration: requestGeneration,
@@ -2620,7 +2835,8 @@ final class MPVPlayerClient: PlayerClient {
                         Self.seekCommand(
                             to: position,
                             duration: snapshot.duration,
-                            demuxerFormat: propertyString("file-format", client: client)
+                            demuxerFormat: propertyString("file-format", client: client),
+                            restorePosition: true
                         ),
                         client: client
                     )
@@ -2633,7 +2849,7 @@ final class MPVPlayerClient: PlayerClient {
             }
             pendingStartPosition = nil
             for subtitle in pendingSubtitles {
-                do { try command(["sub-add", subtitle.absoluteString, "auto"], client: client) }
+                do { try command(Self.subtitleLoadCommand(subtitle), client: client) }
                 catch {
                     subtitleDiagnostic.loadFailures += 1
                     subtitleWarning = L10n.string("player.subtitle.load-warning", fallback: "Some external subtitles failed to load. Reload them or export diagnostics.")
@@ -2676,8 +2892,25 @@ final class MPVPlayerClient: PlayerClient {
                 let nativeMessage = event.error < 0
                     ? library.errorString(for: event.error)
                     : L10n.string("player.error.ended-before-load", fallback: "libmpv ended before media loading completed.")
+                if byteSources.needsFallback(byteSourceURL), let currentMedia, let client {
+                    // An unrecognized/streaming representation keeps the
+                    // established HTTP path. Auth, non-media responses and
+                    // changed byte ranges never trigger this fallback.
+                    snapshot.canVerifySeekRange = byteSources.canVerifyRange(byteSourceURL)
+                    byteSources.abort(byteSourceURL)
+                    byteSourceURL = nil
+                    do {
+                        try command(MPVTVBoxPlaybackPolicy.loadCommand(
+                            for: currentMedia, startPosition: pendingStartPosition,
+                            startPaused: pendingStartPaused,
+                            networkOptions: currentNetworkOptions
+                        ), client: client)
+                        return
+                    } catch { /* Report the native failure below. */ }
+                }
                 if currentMediaTransportProfile == .tvBox,
                    tvBoxFormatFallbackAvailable,
+                   byteSources.failureReason(byteSourceURL) == nil,
                    let currentMedia,
                    let client {
                     // Some TVBox spiders report a generic or stale format.
@@ -2700,6 +2933,7 @@ final class MPVPlayerClient: PlayerClient {
                                 for: currentMedia,
                                 omitFormatHint: true,
                                 startPosition: pendingStartPosition,
+                                startPaused: pendingStartPaused,
                                 networkOptions: currentNetworkOptions
                             ),
                             client: client
@@ -2716,7 +2950,8 @@ final class MPVPlayerClient: PlayerClient {
                     }
                 }
                 let message = MPVPlaybackErrorPolicy.userFacingMessage(
-                    nativeMessage: nativeMessage
+                    nativeMessage: nativeMessage,
+                    byteSourceFailure: byteSources.failureReason(byteSourceURL)
                 )
                 PlayerExperimentLogger.failure(
                     "phase=end_file reason=\(event.endFileReason)"
@@ -2726,6 +2961,7 @@ final class MPVPlayerClient: PlayerClient {
                     requestID: currentRequestID,
                     mode: teardownMode
                 )
+                snapshot.nativeFailureCode = event.error
                 snapshot.status = .failed(message)
                 clearTransientPlaybackActivity()
                 isReplacingMedia = false
@@ -2739,7 +2975,7 @@ final class MPVPlayerClient: PlayerClient {
             let eofSignal = pendingEOFSignal.flatMap {
                 $0.requestGeneration == requestGeneration ? $0 : nil
             }
-            let eofSeekGeneration = eofSignal?.seekGeneration.map(String.init)
+            let eofSeekGeneration = eofSignal.map { String($0.seekGeneration) }
                 ?? "none"
             pendingEOFSignal = nil
             logSeekReadState(phase: "seek_read_end_file")
@@ -2784,7 +3020,8 @@ final class MPVPlayerClient: PlayerClient {
                 emitMediaReleasedIfNeeded()
                 let nativeMessage = library.errorString(for: event.error)
                 let message = MPVPlaybackErrorPolicy.userFacingMessage(
-                    nativeMessage: nativeMessage
+                    nativeMessage: nativeMessage,
+                    byteSourceFailure: byteSources.failureReason(byteSourceURL)
                 )
                 PlayerExperimentLogger.failure(
                     "phase=end_file reason=\(event.endFileReason)"
@@ -2794,6 +3031,7 @@ final class MPVPlayerClient: PlayerClient {
                     requestID: currentRequestID,
                     mode: teardownMode
                 )
+                snapshot.nativeFailureCode = event.error
                 snapshot.status = .failed(message)
                 clearTransientPlaybackActivity()
                 emitSnapshot()
@@ -2802,11 +3040,15 @@ final class MPVPlayerClient: PlayerClient {
                 )
             case .premature:
                 emitMediaReleasedIfNeeded()
-                let message = postSeekEndGuard.isProtecting(
+                let nativeMessage = postSeekEndGuard.isProtecting(
                     requestGeneration: requestGeneration
                 )
                     ? L10n.string("player.error.ended-during-seek", fallback: "The media ended unexpectedly while seeking. Try again or switch sources.")
                     : L10n.string("player.error.ended-prematurely", fallback: "The media disconnected before playback finished. Try again or switch sources.")
+                let message = MPVPlaybackErrorPolicy.userFacingMessage(
+                    nativeMessage: nativeMessage,
+                    byteSourceFailure: byteSources.failureReason(byteSourceURL)
+                )
                 PlayerExperimentLogger.failure(
                     "phase=premature_end_file"
                         + " reason=\(event.endFileReason)"
@@ -2824,8 +3066,8 @@ final class MPVPlayerClient: PlayerClient {
         case NativeEvent.propertyChange:
             processProperty(event)
         case NativeEvent.seek:
-            if snapshot.seekTransaction?.phase == .pending {
-                if let generation = postSeekEndGuard.activeSeekGeneration(requestGeneration: playbackRequestGeneration) {
+            if snapshot.seekTransaction?.awaitsNativeCompletion == true {
+                if let generation = seekActivityOwner.generation(request: playbackRequestGeneration) {
                     seekActivityOwner.markStarted(request: playbackRequestGeneration, seek: generation)
                 }
                 refreshUserSeekCompletion()
@@ -2850,7 +3092,7 @@ final class MPVPlayerClient: PlayerClient {
             )
             logSeekObservation(phase: "seek_playback_restart")
             logSeekReadState(phase: "seek_read_restart")
-            if snapshot.seekTransaction?.phase == .pending {
+            if snapshot.seekTransaction?.awaitsNativeCompletion == true {
                 if let activeSeekGeneration {
                     seekActivityOwner.markRestarted(request: playbackRequestGeneration, seek: activeSeekGeneration)
                 }
@@ -2891,17 +3133,34 @@ final class MPVPlayerClient: PlayerClient {
         waiters.forEach { $0.resume() }
     }
 
-    private func refreshUserSeekCompletion() {
-        guard snapshot.seekTransaction?.phase == .pending, !isReplacingMedia,
+    private func refreshUserSeekCompletion(timelineSample: Bool = false) {
+        guard snapshot.seekTransaction?.awaitsNativeCompletion == true, !isReplacingMedia else { return }
+        if byteSources.failureReason(byteSourceURL) != nil {
+            logSeekReadState(phase: "seek_read_failed")
+            emitPrematureEndIfNeeded(message: L10n.string("player.error.ended-during-seek", fallback: "The media ended unexpectedly while seeking. Try again or switch sources."))
+            return
+        }
+        guard
               let client, let target = snapshot.seekTarget,
-              let generation = postSeekEndGuard.activeSeekGeneration(requestGeneration: playbackRequestGeneration),
+              let generation = seekActivityOwner.generation(request: playbackRequestGeneration),
               let position = propertyString("time-pos", client: client).flatMap(Double.init),
               let seeking = propertyString("seeking", client: client),
-              let cachePause = propertyString("paused-for-cache", client: client),
+              let cachePause = propertyString("paused-for-cache", client: client) else { return }
+        let eof = propertyString("eof-reached", client: client) != "no"
+        let restarted = seekActivityOwner.hasRestarted(request: playbackRequestGeneration, seek: generation)
+        var recovered = false
+        if timelineSample && !restarted {
+            recovered = seekActivityOwner.confirmsProgress(request: playbackRequestGeneration, seek: generation,
+                target: target, position: position, eligible: !eof && seeking == "no" && cachePause == "no"
+                    && propertyString("pause", client: client) == "no")
+        }
+        guard seekActivityOwner.matchesTarget(target, position: position),
               PlayerSeekCompletionPolicy.accepts(target: target, position: position,
                 nativeSeeking: seeking != "no", pausedForCache: cachePause != "no",
-                seekRestarted: seekActivityOwner.hasRestarted(request: playbackRequestGeneration, seek: generation)) else { return }
+                seekRestarted: restarted || recovered, nativeEOF: eof) else { return }
+        if recovered { postSeekEndGuard.markPlaybackRestart(requestGeneration: playbackRequestGeneration) }
         snapshot.seekTransaction?.phase = .completed
+        snapshot.seekTransaction?.failureReason = nil
         snapshot.position = position
         snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
         snapshot.isSeeking = false
@@ -2919,12 +3178,21 @@ final class MPVPlayerClient: PlayerClient {
         case "time-pos":
             // Queued time-pos events can predate a completed seek. While its
             // guard is active, sample native time instead of replaying them.
-            let fresh = postSeekEndGuard.isProtecting(requestGeneration: playbackRequestGeneration)
-                ? client.flatMap { propertyString("time-pos", client: $0).flatMap(Double.init) } : nil
-            let position = max(0, fresh ?? event.doubleValue)
-            snapshot.position = position
-            snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
-            if snapshot.seekTransaction?.phase == .pending { refreshUserSeekCompletion() }
+            let position: TimeInterval
+            if snapshot.seekTransaction?.awaitsNativeCompletion == true {
+                refreshUserSeekCompletion(timelineSample: true)
+                guard snapshot.seekTransaction?.phase == .completed else { break }
+                position = snapshot.position
+            } else {
+                if postSeekEndGuard.isProtecting(requestGeneration: playbackRequestGeneration) {
+                    guard let client, let fresh = propertyString("time-pos", client: client).flatMap(Double.init),
+                          fresh.isFinite, fresh >= 0 else { break }
+                    position = fresh
+                } else {
+                    position = max(0, event.doubleValue)
+                }
+                PlayerSeekCompletionPolicy.recordTimelinePosition(position, now: ProcessInfo.processInfo.systemUptime, snapshot: &snapshot)
+            }
             if snapshot.seekTransaction?.phase == .completed {
                 seekRecovery?.progress(position: position, now: ProcessInfo.processInfo.systemUptime,
                     playing: snapshot.status == .playing && !snapshot.isPausedForCache && !snapshot.isSeeking)
@@ -2970,10 +3238,7 @@ final class MPVPlayerClient: PlayerClient {
             if event.flagValue != 0 {
                 let signal = (
                     requestGeneration: playbackRequestGeneration,
-                    seekGeneration: postSeekEndGuard
-                        .activeSeekGeneration(
-                            requestGeneration: playbackRequestGeneration
-                        )
+                    seekGeneration: postSeekEndGuard.latestSeekGeneration
                 )
                 pendingEOFSignal = signal
                 // Property changes in the same native poll batch may still
@@ -2990,14 +3255,14 @@ final class MPVPlayerClient: PlayerClient {
             if snapshot.isPausedForCache {
                 snapshot.status = .buffering
             } else if snapshot.status == .buffering {
-                snapshot.status = .playing
+                snapshot.status = client.map { propertyString("pause", client: $0) == "yes" } == true ? .paused : .playing
             }
-            if snapshot.seekTransaction?.phase == .pending { refreshUserSeekCompletion() }
+            if snapshot.seekTransaction?.awaitsNativeCompletion == true { refreshUserSeekCompletion() }
         case "seekable":
             guard !isReplacingMedia else { return }
             snapshot.isSeekable = event.flagValue != 0
         case "seeking":
-            if snapshot.seekTransaction?.phase == .pending {
+            if snapshot.seekTransaction?.awaitsNativeCompletion == true {
                 if snapshot.seekTarget != nil { refreshUserSeekCompletion() }
                 else if let client {
                     // Read current native state instead of trusting a queued
@@ -3018,10 +3283,8 @@ final class MPVPlayerClient: PlayerClient {
             snapshot.isMuted = event.flagValue != 0
         case "speed":
             snapshot.speed = event.doubleValue
-        case "dwidth":
-            snapshot.videoWidth = max(0, Int(event.int64Value))
-        case "dheight":
-            snapshot.videoHeight = max(0, Int(event.int64Value))
+        case "dwidth", "dheight", "video-out-params/rotate":
+            if let client { refreshDisplayDimensions(client: client) }
         case "idle-active":
             if event.flagValue != 0, !isReplacingMedia {
                 emitMediaReleasedIfNeeded()
@@ -3060,6 +3323,9 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func emitSnapshot() {
+        if case .failed = snapshot.status {
+            snapshot.mediaReadFailureIsFinal = MPVPlaybackErrorPolicy.isFinalReadFailure(byteSources.failureReason(byteSourceURL))
+        }
         snapshot.historyProgressIsReliable = postSeekEndGuard.permitsHistory(snapshot,
             requestGeneration: playbackRequestGeneration)
         guard snapshot != lastEmittedSnapshot else { return }
@@ -3071,7 +3337,7 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func scheduleKeepOpenEOFArbitration(
-        _ signal: (requestGeneration: UInt64, seekGeneration: UInt64?)
+        _ signal: (requestGeneration: UInt64, seekGeneration: UInt64)
     ) {
         queue.async { [weak self] in
             self?.handleKeepOpenEOFSignal(signal)
@@ -3079,12 +3345,15 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func handleKeepOpenEOFSignal(
-        _ signal: (requestGeneration: UInt64, seekGeneration: UInt64?)
+        _ signal: (requestGeneration: UInt64, seekGeneration: UInt64)
     ) {
         guard pendingEOFSignal?.requestGeneration
                 == signal.requestGeneration,
               pendingEOFSignal?.seekGeneration == signal.seekGeneration,
-              !didEmitEndedForCurrentMedia else { return }
+              !didEmitEndedForCurrentMedia, let client,
+              MPVKeepOpenEOFPolicy.ownsSignal(request: signal.requestGeneration, seek: signal.seekGeneration,
+                  currentRequest: playbackRequestGeneration, currentSeek: postSeekEndGuard.latestSeekGeneration,
+                  nativeEOF: propertyString("eof-reached", client: client) == "yes") else { return }
         let requestGeneration = playbackRequestGeneration
         let protectsUserSeek = postSeekEndGuard.isProtecting(
             requestGeneration: requestGeneration
@@ -3112,7 +3381,7 @@ final class MPVPlayerClient: PlayerClient {
                 + " disposition=\(String(describing: disposition))"
                 + " signal_generation=\(signal.requestGeneration)"
                 + " request_generation=\(requestGeneration)"
-                + " seek_generation=\(signal.seekGeneration.map(String.init) ?? "none") "
+                + " seek_generation=\(signal.seekGeneration) "
                 + seekObservationFields(),
             playerID: renderOwnerID,
             requestID: currentRequestID,
@@ -3211,7 +3480,8 @@ final class MPVPlayerClient: PlayerClient {
         }.joined(separator: " ")
         PlayerExperimentLogger.performance(
             "phase=\(phase) request_generation=\(playbackRequestGeneration) seek_generation=\(postSeekEndGuard.latestSeekGeneration)"
-                + " entry_route=\(PlayerSeekReadDiagnostics.route(currentMedia?.url)) " + fields,
+                + " entry_route=\(PlayerSeekReadDiagnostics.route(currentMedia?.url))"
+                + " byte_source_failure=\(byteSources.failureReason(byteSourceURL) ?? "none") " + fields,
             playerID: renderOwnerID, requestID: currentRequestID, mode: teardownMode
         )
     }
@@ -3232,9 +3502,19 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func emitEndedIfNeeded(origin: PlaybackEndOrigin) {
+        if let failure = byteSources.failureReason(byteSourceURL) {
+            emitPrematureEndIfNeeded(message: MPVPlaybackErrorPolicy.userFacingMessage(
+                nativeMessage: L10n.string("player.error.ended-prematurely", fallback: "The media disconnected before playback finished. Try again or switch sources."),
+                byteSourceFailure: failure
+            ))
+            return
+        }
         guard !didEmitEndedForCurrentMedia else { return }
         didEmitEndedForCurrentMedia = true
-        if origin == .userSeekBoundary { snapshot.seekTransaction?.phase = .completed }
+        if origin == .userSeekBoundary {
+            snapshot.seekTransaction?.phase = .completed
+            snapshot.seekTransaction?.failureReason = nil
+        }
         clearTransientPlaybackActivity()
         snapshot.status = .ended
         if snapshot.duration > 0 {
@@ -3248,6 +3528,9 @@ final class MPVPlayerClient: PlayerClient {
 
     private func emitPrematureEndIfNeeded(message: String) {
         guard !didEmitEndedForCurrentMedia else { return }
+        let message = MPVPlaybackErrorPolicy.userFacingMessage(
+            nativeMessage: message, byteSourceFailure: byteSources.failureReason(byteSourceURL)
+        )
         didEmitEndedForCurrentMedia = true
         clearTransientPlaybackActivity()
         snapshot.status = .failed(message)
@@ -3261,7 +3544,10 @@ final class MPVPlayerClient: PlayerClient {
     }
 
     private func clearTransientPlaybackActivity() {
-        if snapshot.seekTransaction?.phase == .pending { snapshot.seekTransaction?.phase = .failed }
+        if snapshot.seekTransaction?.awaitsNativeCompletion == true {
+            snapshot.seekTransaction?.phase = .failed
+            snapshot.seekTransaction?.failureReason = nil
+        }
         endSeekReadDiagnostics()
         postSeekEndGuard.reset()
         seekActivityOwner.reset()
@@ -3419,7 +3705,9 @@ final class MPVPlayerClient: PlayerClient {
                         ? "\(trackType.rawValue) \(identifier)"
                         : rawTitle,
                     language: rawLanguage.isEmpty ? nil : rawLanguage,
-                    isSelected: selected != 0
+                    isSelected: selected != 0,
+                    isForced: propertyString("track-list/\(index)/forced", client: client).map { $0 == "yes" },
+                    isDefault: propertyString("track-list/\(index)/default", client: client).map { $0 == "yes" }
                 )
             )
         }
@@ -3468,7 +3756,13 @@ final class PlayerLifecycleController {
     private var rememberedSubtitlePosition: Double = 100
     private var rememberedSubtitleBorderSize: Double = 3
     private var rememberedAudioDelay: TimeInterval = 0
-    private var rememberedAspectRatio: String?
+    static let contentModeKey = "player.contentMode"
+    private(set) var rememberedViewport: PlayerViewport
+    private var viewportRevision: UInt64 = 0
+    private var viewportApplication: Task<Void, Error>?
+    #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+    var viewportCommandSuspensionForTesting: (() async throws -> Void)?
+    #endif
     static let hardwareDecodingKey = "player.hardwareDecoding"
     private let hardwareDefaults: UserDefaults?
     private(set) var rememberedHardwareDecoding: Bool
@@ -3479,6 +3773,8 @@ final class PlayerLifecycleController {
     init(mode: PlayerTeardownMode = .configured(), audioPreferences: PlaybackAudioPreferenceStore? = nil,
          hardwareDefaults: UserDefaults? = nil) {
         self.hardwareDefaults = hardwareDefaults
+        rememberedViewport = PlayerViewport(contentMode: hardwareDefaults?.string(forKey: Self.contentModeKey)
+            .flatMap(PlayerContentMode.init(rawValue:)) ?? .fit)
         rememberedHardwareDecoding = hardwareDefaults?.object(forKey: Self.hardwareDecodingKey) as? Bool ?? true
         self.mode = mode
         self.audioPreferences = audioPreferences ?? PlaybackAudioPreferenceStore()
@@ -3489,7 +3785,7 @@ final class PlayerLifecycleController {
         continuation = captured
 
         do {
-            let player = try MPVPlayerClient(teardownMode: mode, audioPreference: self.audioPreference, hardwareDecoding: rememberedHardwareDecoding)
+            let player = try MPVPlayerClient(teardownMode: mode, audioPreference: self.audioPreference, hardwareDecoding: rememberedHardwareDecoding, initialViewport: rememberedViewport)
             currentClient = player
             startForwardingEvents(from: player)
         } catch {
@@ -3699,6 +3995,7 @@ final class PlayerLifecycleController {
         _ media: ResolvedMedia,
         startPosition: TimeInterval?,
         requestID: UUID,
+        startPaused: Bool = false,
         waitForRenderSurface: ((UUID) async throws -> Void)? = nil
     ) async throws {
         let generation = claimPlaybackIntent(requestID: requestID)
@@ -3728,8 +4025,8 @@ final class PlayerLifecycleController {
                 media,
                 startPosition: startPosition,
                 requestID: requestID,
-                aspectRatio: self.rememberedAspectRatio,
-                panscan: PlayerViewportPolicy.panscan(siteKey: media.siteKey)
+                viewport: self.rememberedViewport,
+                startPaused: startPaused
             )
             guard self.ownsPlaybackIntent(
                 requestID: requestID, generation: generation
@@ -3909,8 +4206,35 @@ final class PlayerLifecycleController {
     }
 
     func setAspectRatio(_ ratio: String?) async throws {
-        rememberedAspectRatio = ratio
-        try await requireClient().setAspectRatio(ratio)
+        try await setViewport(PlayerViewport(contentMode: rememberedViewport.contentMode, aspectRatio: ratio))
+    }
+
+    func setViewport(_ viewport: PlayerViewport) async throws {
+        rememberedViewport = viewport
+        viewportRevision &+= 1
+        hardwareDefaults?.set(viewport.contentMode.rawValue, forKey: Self.contentModeKey)
+        if let viewportApplication { try await viewportApplication.value; return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.viewportApplication = nil }
+            while !self.isShuttingDown, let player = self.currentClient {
+                let revision = self.viewportRevision
+                let viewport = self.rememberedViewport
+                do {
+                    #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+                    try await self.viewportCommandSuspensionForTesting?()
+                    #endif
+                    try await player.setViewport(viewport)
+                } catch {
+                    if self.isShuttingDown { return }
+                    if self.currentClient !== player || self.viewportRevision != revision { continue }
+                    throw error
+                }
+                if self.currentClient === player && self.viewportRevision == revision { return }
+            }
+        }
+        viewportApplication = task
+        try await task.value
     }
 
     func setHardwareDecoding(enabled: Bool) async throws {
@@ -4104,20 +4428,15 @@ final class PlayerLifecycleController {
         try await player.setSubtitlePosition(rememberedSubtitlePosition)
         try await player.setSubtitleBorderSize(rememberedSubtitleBorderSize)
         try await player.setAudioDelay(rememberedAudioDelay)
-        try await player.setAspectRatio(rememberedAspectRatio)
+        while true {
+            let revision = viewportRevision
+            try await player.setViewport(rememberedViewport)
+            if revision == viewportRevision { break }
+        }
         while true {
             let revision = hardwareRevision
             try await player.setHardwareDecoding(enabled: rememberedHardwareDecoding)
             if revision == hardwareRevision { break }
         }
-    }
-}
-
-enum PlayerViewportPolicy {
-    static func panscan(siteKey: String) -> Double {
-        // Window geometry follows mpv's decoded display size. Keep panscan at
-        // zero so adapting the outer window never crops subtitles or station
-        // logos that are part of the encoded image.
-        0
     }
 }

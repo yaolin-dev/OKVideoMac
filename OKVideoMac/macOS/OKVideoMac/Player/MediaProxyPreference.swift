@@ -27,10 +27,14 @@ struct MediaPlaybackNetworkPlan {
             return Self(enabled: enabled, decision: nil, route: url.isFileURL ? .localFile : .otherProtocol, bridgePolicy: nil)
         }
         let local = SystemMediaProxyResolver.isLoopback(url.host ?? "")
-        let bridge = local && url.port == 19978 && (url.path.hasPrefix("/proxy/media/")
+        let bridge = local && url.port == MPVTVBoxPlaybackPolicy.bridgePort && (url.path.hasPrefix("/proxy/media/")
             || url.path.hasPrefix("/v1/media-sessions/") || url.path == "/v1/media")
         // Only /v1/media is a host-owned remote fetch. Session URLs usually
         // wrap opaque source downloads; the local first hop proves no route.
+        if media.sourceRequestContext?.requiresRelay == true && (!local || bridge) {
+            return Self(enabled: enabled, decision: .direct, route: .providerManaged,
+                bridgePolicy: bridgeConfiguration(enabled: enabled, settings: settings))
+        }
         let remoteBridge = bridge && url.path == "/v1/media"
         let nestedURL = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value
         let routingURL = remoteBridge ? nestedURL.flatMap { URL(string: $0) } : nil
@@ -118,20 +122,32 @@ enum MediaBridgeNetworkPreparation {
     }()
 
     static func prepare(_ media: ResolvedMedia, plan suppliedPlan: MediaPlaybackNetworkPlan? = nil,
+                        sourceEndpoint: URL? = nil,
                         send: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil) async throws -> ResolvedMedia {
         let plan = suppliedPlan ?? MediaPlaybackNetworkPlan.current(for: media)
         try plan.validate()
         var prepared = media
         prepared.mediaProxyPreference = plan.enabled
         guard let policy = plan.bridgePolicy else { return prepared }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:19978/v1/media-network")!)
+        let bridgePort = MPVTVBoxPlaybackPolicy.bridgePort
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(bridgePort)/v1/media-network")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["url": media.url.absoluteString,
+        var payload: [String: Any] = ["url": media.url.absoluteString,
             "policy": policy, "headers": plan.headers(media.headers).dictionary,
             // mpv keeps the request side open while receiving media. Opt in
             // on this independent capability, never via reusable HTTP headers.
-            "cancelOnDisconnect": true])
+            "cancelOnDisconnect": true]
+        if media.sourceRequestContext?.requiresRelay == true {
+            guard let sourceEndpoint, sourceEndpoint.host == "127.0.0.1", sourceEndpoint.port == bridgePort,
+                  sourceEndpoint.path.hasPrefix("/v1/source-network/"), UUID(uuidString: sourceEndpoint.lastPathComponent) != nil else {
+                throw AppError.playback("源网络上下文尚未就绪，请重试播放")
+            }
+            payload["sourceNetworkToken"] = sourceEndpoint.lastPathComponent
+            // An in-memory HLS master would bypass the scoped child relay.
+            prepared.hlsStartupSelection = nil
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let data: Data
         let response: URLResponse
         if let send { (data, response) = try await send(request) }
@@ -141,11 +157,29 @@ enum MediaBridgeNetworkPreparation {
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["ok"] as? Bool == true, let path = object["path"] as? String,
               path.range(of: #"^/proxy/media/[a-fA-F0-9-]{36}$"#, options: .regularExpression) != nil,
-              let url = URL(string: "http://127.0.0.1:19978" + path) else {
+              let url = URL(string: "http://127.0.0.1:\(bridgePort)" + path) else {
             throw AppError.playback(L10n.string("player.network.bridge-failed", fallback: "Unable to apply the media network setting. Retry playback."))
         }
         prepared.url = url
         prepared.mediaNetworkRouteOverride = plan.route
+        if media.sourceRequestContext?.requiresRelay == true {
+            for index in prepared.subtitleTracks.indices {
+                let subtitle = prepared.subtitleTracks[index].url
+                guard ["http", "https"].contains(subtitle.scheme?.lowercased() ?? ""),
+                      !SystemMediaProxyResolver.isLoopback(subtitle.host ?? "") else { continue }
+                var child = media
+                child.url = subtitle
+                child.subtitleTracks = []
+                child.hlsStartupSelection = nil
+                if subtitle.scheme?.lowercased() != media.url.scheme?.lowercased()
+                    || subtitle.host?.lowercased() != media.url.host?.lowercased()
+                    || (subtitle.port ?? (subtitle.scheme == "https" ? 443 : 80)) != (media.url.port ?? (media.url.scheme == "https" ? 443 : 80)) {
+                    let allowed = Set(["user-agent", "referer", "origin", "accept", "accept-language"])
+                    child.headers = HTTPHeaders(media.headers.dictionary.filter { allowed.contains($0.key.lowercased()) })
+                }
+                prepared.subtitleTracks[index].url = try await prepare(child, plan: plan, sourceEndpoint: sourceEndpoint, send: send).url
+            }
+        }
         return prepared
     }
 }

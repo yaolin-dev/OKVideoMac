@@ -1,6 +1,9 @@
 import AppKit
 import Darwin
 import OpenGL
+#if DEBUG || OKVIDEO_PERFORMANCE_TEST
+import OpenGL.GL3
+#endif
 import QuartzCore
 import SwiftUI
 
@@ -629,6 +632,7 @@ final class MPVOpenGLView: NSOpenGLView {
     private(set) var renderUpdatesForTesting = 0
     private(set) var skippedFramesForTesting = 0
     private(set) var renderedFramesForTesting = 0
+    var captureFrameForTesting: ((NSBitmapImageRep) -> Void)?
     private(set) var lastPresentedPixelSizeForTesting: NSSize?
     var readinessDiagnosticsForTesting: String {
         "canPresent=\(canPresent) contextMatches=\(openGLContext === renderOpenGLContext) renderContext=\(renderContext != nil) needsDisplay=\(needsDisplay) renders=\(renderedFramesForTesting) updates=\(renderUpdatesForTesting) closing=\(window.map { WindowTransitionCoordinator.state(for: $0).isClosing } ?? false)"
@@ -910,6 +914,17 @@ final class MPVOpenGLView: NSOpenGLView {
             hasPendingRenderFrame = false
 #if DEBUG || OKVIDEO_PERFORMANCE_TEST
             renderedFramesForTesting += 1
+            if let capture = captureFrameForTesting,
+               let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil,
+                    pixelsWide: Int(framebufferSize.width), pixelsHigh: Int(framebufferSize.height),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: Int(framebufferSize.width) * 4, bitsPerPixel: 32) {
+                glReadBuffer(GLenum(GL_BACK))
+                glReadPixels(0, 0, GLsizei(framebufferSize.width), GLsizei(framebufferSize.height),
+                    GLenum(GL_RGBA), GLenum(GL_UNSIGNED_BYTE), bitmap.bitmapData)
+                captureFrameForTesting = nil
+                capture(bitmap)
+            }
             let rendered = ProcessInfo.processInfo.systemUptime
 #endif
             openGLContext.flushBuffer()
