@@ -185,7 +185,15 @@ def safe_relative(name: str) -> PurePosixPath:
 
 
 def filtered_fongmi_archive(source: Path, output: Path, commit: str) -> None:
-    selected = ("LICENSE.md", "catvod/build.gradle", "catvod/src/main")
+    selected = ("LICENSE.md", "catvod/build.gradle", "catvod/src/main",
+                "quickjs/build.gradle", "quickjs/src/main",
+                "nodejs/build.gradle", "nodejs/src/main",
+                "chaquo/build.gradle", "chaquo/src/main", "chaquo/requirements.txt", "chaquo/runtime/native.lock.json",
+                "scripts/sync_python_runtime.py",
+                "buildSrc/src/main/groovy/com/fongmi/gradle/PreparePythonAarTask.groovy",
+                "buildSrc/src/main/groovy/com/fongmi/gradle/PythonAppAssetsTask.groovy",
+                "buildSrc/src/main/groovy/com/fongmi/gradle/VerifyPythonWheelsTask.groovy",
+                "app/src/main/java/com/fongmi/android/tv/ui/dialog/SpiderDialog.java")
     destination_prefix = f"FongMi-TV-catvod-{commit}"
     temporary = output.with_suffix(output.suffix + ".tmp")
     with tarfile.open(source, "r:gz") as upstream:
@@ -319,7 +327,7 @@ def make_source_release(args: argparse.Namespace) -> None:
         for entry, local in resolved_inputs:
             if bool(entry.get("include_in_bundle", True)):
                 shutil.copy2(local, sources / str(entry["filename"]))
-            if entry["id"] == "fongmi-tv-upstream":
+            if entry["id"] in {"fongmi-tv-upstream", "fongmi-tv-upstream-host-extensions"}:
                 commit_id = str(entry["version"])
                 filtered_name = f"FongMi-TV-catvod-{commit_id}.tar.gz"
                 filtered_fongmi = sources / filtered_name
@@ -351,6 +359,8 @@ def make_source_release(args: argparse.Namespace) -> None:
             "OKVideoMac/Helpers/AndroidDexBridge/THIRD_PARTY_NOTICES.md",
             "OKVideoMac/Helpers/AndroidDexBridge/app/gradle.lockfile",
             "OKVideoMac/Helpers/AndroidDexBridge/gradle/wrapper/gradle-wrapper.properties",
+            "OKVideoMac/Helpers/AndroidDexBridge/quickjs/build.gradle",
+            "OKVideoMac/Helpers/AndroidDexBridge/quickjs/upstream-lock.json",
             "OKVideoMac/macOS/OKVideoMac/Patches/mpv-0.41.0-coreaudio-init-cleanup.patch",
             "OKVideoMac/macOS/OKVideoMac/Patches/mpv-0.41.0-coreaudio-late-hotplug.patch",
             "OKVideoMac/macOS/OKVideoMac/Patches/mpv-0.41.0-coreaudio-disposed-unit.patch",
@@ -361,6 +371,7 @@ def make_source_release(args: argparse.Namespace) -> None:
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-libmpv.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-libmpv-repro.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-third-party-native.sh",
+            "OKVideoMac/macOS/OKVideoMac/Patches/ffmpeg-7.1.4-hls-vod-recovery.patch",
             "OKVideoMac/macOS/OKVideoMac/Scripts/create-repro-experiment-app.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/test-lgpl-replacement.sh",
             "OKVideoMac/macOS/OKVideoMac/Scripts/build-quickjs.sh",
@@ -479,8 +490,12 @@ def make_source_release(args: argparse.Namespace) -> None:
             "macos_deployment_target": "12.0",
             "xcode": "16.2 (actual release builder; 14.2 remains the supported macOS 12 baseline)",
             "macos_sdk": "15.2",
-            "gradle": "8.9",
-            "android_gradle_plugin": "8.7.3",
+            "gradle": "9.6.0",
+            "android_gradle_plugin": "9.5.1",
+            "android_compile_sdk": "37.0",
+            "android_build_tools": "37.0.0",
+            "android_ndk": "29.0.14206865",
+            "android_cmake": "3.22.1",
             "java": "17",
             "mpv_build_system": "Meson (exact options in build-libmpv.sh)",
         },
@@ -498,6 +513,7 @@ def make_source_release(args: argparse.Namespace) -> None:
             "android_apk": {
                 "project_source": project_archive.name,
                 "dependency_lock": "OKVideoMac/Helpers/AndroidDexBridge/app/gradle.lockfile",
+                "quickjs_runtime_sources": "OKVideoMac/Helpers/AndroidDexBridge/quickjs/upstream-lock.json",
                 "fongmi_upstream_commit": "5fdff00a602dc56e8ba756174daef20edab024f2",
                 "fongmi_filtered_source": fongmi_subset_name,
                 "fongmi_filtered_source_sha256": subset_sha,

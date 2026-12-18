@@ -3,6 +3,7 @@ import copy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from generate_sbom import android_inventory, android_bridge_version, spdx, cyclonedx
 from verify_sbom import verify_android_bridge_documents
 
@@ -18,6 +19,11 @@ class AndroidSBOMMetadataTests(unittest.TestCase):
         self.gradle.write_text('versionName = "9.8.7"\n')
         self.apk = self.root / "test.apk"
         self.apk.write_bytes(b"synthetic APK identity")
+        # These cases exercise aggregate versions and hashes. The separate
+        # Python inventory suite verifies actual APK payloads and licenses.
+        python_inventory = patch("generate_sbom.python_inventory", return_value=[])
+        self.addCleanup(python_inventory.stop)
+        python_inventory.start()
         self.items = android_inventory(self.lock, self.root / "cache", self.apk)
         self.spdx = spdx("test", "9.8.7", self.items, "2026-11-04T00:00:00Z", "bridge")
         self.cdx = cyclonedx("test", "9.8.7", self.items, "2026-11-04T00:00:00Z", "bridge")
@@ -35,6 +41,11 @@ class AndroidSBOMMetadataTests(unittest.TestCase):
         item = android_inventory(self.lock, self.root / "cache", self.apk)[0]
         self.assertEqual(item["version"], "9.8.8")
         self.assertTrue(item["purl"].endswith("@9.8.8"))
+
+    def test_invalid_python_payload_stops_aggregate_generation(self):
+        with patch("generate_sbom.python_inventory", side_effect=ValueError("invalid Python payload")):
+            with self.assertRaisesRegex(ValueError, "invalid Python payload"):
+                android_inventory(self.lock, self.root / "cache", self.apk)
 
     def test_legacy_spdx_version_is_rejected(self):
         self.spdx["packages"][0]["versionInfo"] = "0.3.14"

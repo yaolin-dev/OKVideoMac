@@ -17,7 +17,8 @@ import gzip
 MANIFEST = "LOCAL_ACCEPTANCE_SNAPSHOT.json"
 # Untracked reports/user samples are not build inputs. Never sweep arbitrary
 # personal files into an artifact; new implementation files use these roots.
-UNTRACKED_ROOTS = ("OKVideoMac/macOS/OKVideoMac/", "OKVideoMac/Helpers/", "Tools/SourceAudit/")
+UNTRACKED_ROOTS = ("OKVideoMac/macOS/OKVideoMac/", "OKVideoMac/Helpers/", "Tools/SourceAudit/",
+                   "OKVideoMac/THIRD_PARTY_LICENSES/Python/")
 REGRESSION_INPUTS = {"Tools/CI/run_app_regressions.py", "Tools/CI/critical-user-flows.json",
                      "Tools/CI/app_regressions_test.py", "Tools/CI/run_media_journeys.py",
                      "Tools/CI/media-user-flows.json", "Tools/CI/media_journeys_test.py"}
@@ -25,6 +26,12 @@ UPDATE_INPUTS = {"ThirdParty/sparkle-lock.json", "ThirdParty/approved-macho-path
                  "OKVideoMac/THIRD_PARTY_LICENSES/Sparkle-LICENSE.txt",
                  "OKVideoMac/THIRD_PARTY_LICENSES/libxml2-MIT.txt", "Docs/AUTOMATIC_UPDATES.md",
                  "Docs/LIVE_CHANNEL_PREVIEW.md"}
+UPDATE_INPUTS.update("OKVideoMac/THIRD_PARTY_LICENSES/" + name for name in (
+    "FongMi-QuickJS-wrapper-MIT.txt", "FongMi-QuickJS-NG-MIT.txt",
+    "Chicory-Apache-2.0.txt", "FongMi-QuickJS-Web-Notices.txt", "jsoup-MIT.txt",
+    "desugar-jdk-libs-GPL-Classpath.txt", "desugar-jdk-libs-ADDITIONAL_LICENSE_INFO.txt",
+    "R8-BSD-3-Clause.txt", "Acorn-MIT.txt", "NanoHTTPD-BSD-3-Clause.txt",
+))
 RELEASE_DOCUMENT_PATTERN = re.compile(
     r"Docs/RELEASE_(?:NOTES|READINESS)_\d+\.\d+\.\d+\.md\Z"
 )
@@ -151,11 +158,20 @@ def validate(repo: Path) -> dict:
             continue
         if relative.as_posix() == "OKVideoMac/Helpers/AndroidDexBridge/local.properties":
             continue
+        if relative.as_posix().startswith("OKVideoMac/Helpers/AndroidDexBridge/quickjs/.cxx/"):
+            continue  # CMake intermediates rebuilt from the captured JNI sources.
         # prepare-crash-reporter.sh generates this ignored binary input from
         # the pinned upstream revision. Like Gradle products, it is rebuilt
         # after capture and never enters the frozen source archive.
         if relative.as_posix().startswith(
                 "OKVideoMac/macOS/OKVideoMac/Packages/OKCrashDiagnostics/Vendor/CrashReporter.xcframework/"):
+            continue
+        # This adapter is rebuilt from captured Java source. Only its two
+        # fixed outputs are allowed; sibling inputs remain subject to capture.
+        if relative.as_posix() in {
+                "OKVideoMac/macOS/OKVideoMac/Vendor/Build/FongMiCompanion/adapter.jar",
+                "OKVideoMac/macOS/OKVideoMac/Vendor/Build/FongMiCompanion/adapter.sha256",
+        } and path.is_file() and not path.is_symlink():
             continue
         if path.is_file() and relative.as_posix() not in captured:
             raise ValueError("Uncaptured file added to snapshot source tree")

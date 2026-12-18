@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release": "OKVideoMac 0.3.41 (62)",
+  "release": "OKVideoMac 0.9.4 (212)",
   "inputs": [
     {
       "id": "mpv",
@@ -41,6 +41,33 @@
         "LICENSE.md",
         "catvod/build.gradle",
         "catvod/src/main"
+      ]
+    },
+    {
+      "id": "fongmi-tv-upstream-host-extensions",
+      "version": "5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+      "url": "https://codeload.github.com/FongMi/TV/tar.gz/5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+      "filename": "FongMi-TV-5bf18d6ae8b0ccd9b753ef98f932838de2eb7254.tar.gz",
+      "sha256": "4028ece2311483746c5ac8affb67faf9e14156be41d88cebf2aedeb74df21c00",
+      "license": "GPL-3.0",
+      "include_in_bundle": false,
+      "filtered_paths": [
+        "LICENSE.md",
+        "catvod/build.gradle",
+        "catvod/src/main",
+        "quickjs/build.gradle",
+        "quickjs/src/main",
+        "app/src/main/java/com/fongmi/android/tv/ui/dialog/SpiderDialog.java",
+        "chaquo/build.gradle",
+        "chaquo/src/main",
+        "chaquo/requirements.txt",
+        "chaquo/runtime/native.lock.json",
+        "scripts/sync_python_runtime.py",
+        "buildSrc/src/main/groovy/com/fongmi/gradle/PreparePythonAarTask.groovy",
+        "buildSrc/src/main/groovy/com/fongmi/gradle/PythonAppAssetsTask.groovy",
+        "buildSrc/src/main/groovy/com/fongmi/gradle/VerifyPythonWheelsTask.groovy",
+        "nodejs/build.gradle",
+        "nodejs/src/main"
       ]
     },
     {
@@ -97,6 +124,691 @@
       "filename": "Sentry-4f135c52afeeb1d6937eb93824c7ec1cddcaa372.tar.gz",
       "sha256": "7003e75f9b9f2868b8b80541502ac99d27bfe681bbc18fe220f8086be0f92b20",
       "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "fongmi-quickjs-wrapper",
+      "version": "7fb3bb181d28f66d7057d171ff9f537b5a77f6c9",
+      "url": "https://codeload.github.com/FongMi/quickjs-wrapper/tar.gz/7fb3bb181d28f66d7057d171ff9f537b5a77f6c9",
+      "filename": "FongMi-quickjs-wrapper-7fb3bb181d28f66d7057d171ff9f537b5a77f6c9.tar.gz",
+      "sha256": "4124f63c40b8e87c78b60cc6c9c5083001c8281c9f052a904ff724595f24b707",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "fongmi-quickjs",
+      "version": "0b213e90cc56a950856abed2ee7dc85aaa160e7b",
+      "url": "https://codeload.github.com/FongMi/quickjs/tar.gz/0b213e90cc56a950856abed2ee7dc85aaa160e7b",
+      "filename": "FongMi-quickjs-0b213e90cc56a950856abed2ee7dc85aaa160e7b.tar.gz",
+      "sha256": "1edce6b0c0a1e1ad24c3259844a67736d704c4022f73822815f26b582dfe4e8b",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "fongmi-chicory",
+      "version": "6bc7cf8bb6c1a8284d8346c32ea32a15c526d096",
+      "url": "https://codeload.github.com/FongMi/chicory/tar.gz/6bc7cf8bb6c1a8284d8346c32ea32a15c526d096",
+      "filename": "FongMi-chicory-6bc7cf8bb6c1a8284d8346c32ea32a15c526d096.tar.gz",
+      "sha256": "c85d7f3ddf1898d5672488162108059762398800dda3c8d5922740aa7e4cbb92",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "desugar-jdk-libs",
+      "version": "2.1.5",
+      "commit": "73170c345e6a762fc6a1f0301bb15218850023ef",
+      "url": "https://codeload.github.com/google/desugar_jdk_libs/tar.gz/73170c345e6a762fc6a1f0301bb15218850023ef",
+      "filename": "desugar-jdk-libs-73170c345e6a762fc6a1f0301bb15218850023ef.tar.gz",
+      "sha256": "4cd2faa88ecb2450522fd4f0dcd11d6df878d7197b2276fb35532c50267f7a64",
+      "license": "GPL-2.0-only WITH Classpath-exception-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "jsoup-sources",
+      "version": "1.24.1",
+      "url": "https://repo.maven.apache.org/maven2/org/jsoup/jsoup/1.24.1/jsoup-1.24.1-sources.jar",
+      "filename": "jsoup-1.24.1-sources.jar",
+      "sha256": "c3fb396a945371e62dd3749e18e8cf235532353d5c98ff67681914a36a61e92e",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-build-FongMi-python-android",
+      "version": "4cabf1d1bce37d1fc517d939c54b8087af8f9cd3",
+      "filename": "FongMi-Python-4cabf1d1bce37d1fc517d939c54b8087af8f9cd3.tar.gz",
+      "url": "https://codeload.github.com/FongMi/python-android/tar.gz/4cabf1d1bce37d1fc517d939c54b8087af8f9cd3",
+      "sha256": "f817fb896682365be659f0ea5e2e236579092db52ee2d28acb85370da853da77",
+      "license": "GPL-3.0-only",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-build-chaquo-chaquopy",
+      "version": "1f63c93d8beaf7062fbe51888ab9235475df3bb8",
+      "filename": "Chaquopy-1f63c93d8beaf7062fbe51888ab9235475df3bb8.tar.gz",
+      "url": "https://codeload.github.com/chaquo/chaquopy/tar.gz/1f63c93d8beaf7062fbe51888ab9235475df3bb8",
+      "sha256": "b1d8e9ac7d77418fe43c80ad5a13966686029c4f1c39f4a6945d2c2363c4f585",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-build-beeware-cpython-android-source-deps",
+      "version": "5521f2c16ee87dd7f9d081421351f675fac2ee45",
+      "filename": "CPython-Android-Deps-5521f2c16ee87dd7f9d081421351f675fac2ee45.tar.gz",
+      "url": "https://codeload.github.com/beeware/cpython-android-source-deps/tar.gz/5521f2c16ee87dd7f9d081421351f675fac2ee45",
+      "sha256": "34139b32c0ea68cdde8ec2e01c68b08cf1b67630e504092ce66578173b9c4acb",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-pyquery",
+      "version": "2.1.0",
+      "url": "https://files.pythonhosted.org/packages/c5/d8/955aef5c4ba7e01c67779a9856c4030aa89b6600b78544eae8a22a91185b/pyquery-2.1.0.tar.gz",
+      "filename": "pyquery-2.1.0.tar.gz",
+      "sha256": "75238388750fc6e254b7a52f771027b9beb3a6202b88048bef52a00b0abeadbb",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-cachetools",
+      "version": "7.2.1",
+      "url": "https://files.pythonhosted.org/packages/31/44/71476a5812da1ddf2c9a3efd31ae76d01480a1cf03ed13ac28aa8f2402e4/cachetools-7.2.1.tar.gz",
+      "filename": "cachetools-7.2.1.tar.gz",
+      "sha256": "b1a7537025c06abf96fcc1443e496af9a3fb95e774e70e1f0af226f73f7f2dcc",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-requests",
+      "version": "2.34.2",
+      "url": "https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179abd6d00ebd70bff6273f37fb3e0cc209f48b39d00cbf/requests-2.34.2.tar.gz",
+      "filename": "requests-2.34.2.tar.gz",
+      "sha256": "f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-ujson",
+      "version": "5.11.0",
+      "url": "https://files.pythonhosted.org/packages/43/d9/3f17e3c5773fb4941c68d9a37a47b1a79c9649d6c56aefbed87cc409d18a/ujson-5.11.0.tar.gz",
+      "filename": "ujson-5.11.0.tar.gz",
+      "sha256": "e204ae6f909f099ba6b6b942131cee359ddda2b6e4ea39c12eb8b991fe2010e0",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-lxml",
+      "version": "5.3.0",
+      "url": "https://files.pythonhosted.org/packages/e7/6b/20c3a4b24751377aaa6307eb230b66701024012c29dd374999cc92983269/lxml-5.3.0.tar.gz",
+      "filename": "lxml-5.3.0.tar.gz",
+      "sha256": "4e109ca30d1edec1ac60cdbe341905dc3b8f55b16855e03a54aaf59e51ec8c6f",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-cryptography",
+      "version": "50.0.2",
+      "url": "https://files.pythonhosted.org/packages/9d/af/182eb91b0df3fe75c4d9f26fe70684569566745f6ba7e5c9c73a862c5252/cryptography-50.0.2.tar.gz",
+      "filename": "cryptography-50.0.2.tar.gz",
+      "sha256": "7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5",
+      "license": "Apache-2.0 OR BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-cffi",
+      "version": "2.0.0",
+      "url": "https://files.pythonhosted.org/packages/eb/56/b1ba7935a17738ae8453301356628e8147c79dbb825bcbc73dc7401f9846/cffi-2.0.0.tar.gz",
+      "filename": "cffi-2.0.0.tar.gz",
+      "sha256": "44d1b5909021139fe36001ae048dbdde8214afa20200eda0f64c068cac5d5529",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-pycryptodome",
+      "version": "3.21.0",
+      "url": "https://files.pythonhosted.org/packages/13/52/13b9db4a913eee948152a079fe58d035bd3d1a519584155da8e786f767e6/pycryptodome-3.21.0.tar.gz",
+      "filename": "pycryptodome-3.21.0.tar.gz",
+      "sha256": "f7787e0d469bdae763b876174cf2e6c0f7be79808af26b1da96f1a64bcf47297",
+      "license": "BSD-2-Clause AND Unlicense",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-pycparser",
+      "version": "3.11",
+      "url": "https://files.pythonhosted.org/packages/da/a8/c5fdbeee588bb8ada9458774f43adf1bdd30bd59157055142183e769a024/pycparser-3.11.tar.gz",
+      "filename": "pycparser-3.11.tar.gz",
+      "sha256": "d875f09c3507d00e1aba0eecc6dcadc1352f30fff09dc6bff2f1c2935e97c2bc",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-pywasm",
+      "version": "1.0.8",
+      "url": "https://files.pythonhosted.org/packages/40/ad/a8e9f90870697df8c91d26141317704f24844981edf2dcdfa9f6ac4e4aee/pywasm-1.0.8.tar.gz",
+      "filename": "pywasm-1.0.8.tar.gz",
+      "sha256": "bdfb0b03394c601254caee415f3982107887a04ec7f40751ed878130d2ab7e15",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-certifi",
+      "version": "2026.10.23",
+      "url": "https://files.pythonhosted.org/packages/fd/11/b524cbd9bbdaca58608e4cf4053fd463417549e1959fa8d3aa18319f9555/certifi-2026.10.23.tar.gz",
+      "filename": "certifi-2026.10.23.tar.gz",
+      "sha256": "a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd",
+      "license": "MPL-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-charset-normalizer",
+      "version": "3.5.2",
+      "url": "https://files.pythonhosted.org/packages/33/1c/f41d4e74c28ab327ff3acd36053f7ea506c55872d7a90b0fa71aa3ab0c89/charset_normalizer-3.5.2.tar.gz",
+      "filename": "charset_normalizer-3.5.2.tar.gz",
+      "sha256": "39de2a259fc954455c57274dc94c79d5842774e1247a016aff30bc0efed0f4ef",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-beautifulsoup4",
+      "version": "4.15.0",
+      "url": "https://files.pythonhosted.org/packages/43/65/318323f98dbee45d42dff61d8f047181bc6f2268a9068cfad035a46be5af/beautifulsoup4-4.15.0.tar.gz",
+      "filename": "beautifulsoup4-4.15.0.tar.gz",
+      "sha256": "288e3ca7d54b06f2ac191970bc275c1939cb46d450b255bf6718b04aa37ab4f7",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-cssselect",
+      "version": "1.5.0",
+      "url": "https://files.pythonhosted.org/packages/8e/5a/6d6fcf922709391fac986f0a03ad4546f4f45b94d10aeb6c1ee041599993/cssselect-1.5.0.tar.gz",
+      "filename": "cssselect-1.5.0.tar.gz",
+      "sha256": "3cbe82dd7acbee9ba9e5723b5f9e4749826912f1fb31cd7f92aabed5fde15b15",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-numpy",
+      "version": "1.26.2",
+      "url": "https://files.pythonhosted.org/packages/dd/2b/205ddff2314d4eea852e31d53b8e55eb3f32b292efc3dd86bd827ab9019d/numpy-1.26.2.tar.gz",
+      "filename": "numpy-1.26.2.tar.gz",
+      "sha256": "f65738447676ab5777f11e6bbbdb8ce11b785e105f690bc45966574816b6d3ea",
+      "license": "BSD-3-Clause AND MIT AND Zlib",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-typing-extensions",
+      "version": "4.16.0",
+      "url": "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz",
+      "filename": "typing_extensions-4.16.0.tar.gz",
+      "sha256": "dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5",
+      "license": "PSF-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-idna",
+      "version": "3.20",
+      "url": "https://files.pythonhosted.org/packages/f5/08/8eea9d4b8302028f3abb2c0813953f7aec26d33b7a8960ed760e65ff29fa/idna-3.20.tar.gz",
+      "filename": "idna-3.20.tar.gz",
+      "sha256": "a7db850025b95ded1eae8a46181a1a6c56c92c96f0e2b005d9ff8dc0210cab44",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-soupsieve",
+      "version": "2.10",
+      "url": "https://files.pythonhosted.org/packages/71/c3/1b817965ac12dc002d7c9cd7dfffdd7d4fbf9b45763ef2ffe7b86ee94670/soupsieve-2.10.tar.gz",
+      "filename": "soupsieve-2.10.tar.gz",
+      "sha256": "49e9380d7d2905463583bafe285e818c7366a9ed7b3aee221c1ac79c905d8bc0",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-urllib3",
+      "version": "2.8.0",
+      "url": "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz",
+      "filename": "urllib3-2.8.0.tar.gz",
+      "sha256": "63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-python",
+      "version": "3.10.22",
+      "filename": "Python-3.10.22.tgz",
+      "url": "https://www.python.org/ftp/python/3.10.22/Python-3.10.22.tgz",
+      "sha256": "9448b34d16f8e3db0964ac3ed9fb283197747543c2c021f283ffd2c8b7287357",
+      "license": "PSF-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-sqlite",
+      "version": "3.53.4",
+      "filename": "sqlite-autoconf-3530400.tar.gz",
+      "url": "https://www.sqlite.org/2026/sqlite-autoconf-3530400.tar.gz",
+      "sha256": "0e9483900e92cd5de8fd48d16bf9200145a61f7fd5be542a5ac81d8a9516eb9c",
+      "license": "Public domain",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-bzip2",
+      "version": "1.0.8",
+      "filename": "bzip2-1.0.8.tar.gz",
+      "url": "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz",
+      "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
+      "license": "bzip2-1.0.6",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-tomli",
+      "version": "2.5.0",
+      "url": "https://files.pythonhosted.org/packages/b0/78/9ad63712633ed3ab5cc1a648d863d7e7da371e9425e209555a0fe711b695/tomli-2.5.0.tar.gz",
+      "filename": "tomli-2.5.0.tar.gz",
+      "sha256": "264507556cd8b8c8e7c6ee037cdf443a463f03f4c958e57195e3d369711b8ff6",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-platformdirs",
+      "version": "4.4.0",
+      "url": "https://files.pythonhosted.org/packages/23/e8/21db9c9987b0e728855bd57bff6984f67952bea55d6f75e055c46b5383e8/platformdirs-4.4.0.tar.gz",
+      "filename": "platformdirs-4.4.0.tar.gz",
+      "sha256": "ca753cf4d81dc309bc67b0ea38fd15dc97bc30ce419a7f58d13eb3bf14c4febf",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-yapf",
+      "version": "0.43.0",
+      "url": "https://files.pythonhosted.org/packages/23/97/b6f296d1e9cc1ec25c7604178b48532fa5901f721bcf1b8d8148b13e5588/yapf-0.43.0.tar.gz",
+      "filename": "yapf-0.43.0.tar.gz",
+      "sha256": "00d3aa24bfedff9420b2e0d5d9f5ab6d9d4268e72afbf59bb3fa542781d5218e",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-chaquopy-libxslt",
+      "version": "1.1.32",
+      "filename": "libxslt-1.1.32.tar.xz",
+      "url": "https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.32.tar.xz",
+      "sha256": "b7da90eaa6b0dae9e9a3769e29a757342eef0edb9a7b431424814375414422af",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-libffi",
+      "version": "3.4.4",
+      "filename": "libffi-3.4.4.tar.gz",
+      "url": "https://github.com/libffi/libffi/releases/download/v3.4.4/libffi-3.4.4.tar.gz",
+      "sha256": "d66c56ad259a82cf2a9dfc408b32bf5da52371500b84745f7fb8b645712df676",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-chaquopy-libxml2",
+      "version": "2.9.8",
+      "filename": "libxml2-2.9.8.tar.xz",
+      "url": "https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.8.tar.xz",
+      "sha256": "dcca21d624bbbe094fcc104e1f15f2eacfb65aecd0e38ed220aeca56b62c81e2",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-xz",
+      "version": "5.4.6",
+      "filename": "xz-5.4.6.tar.gz",
+      "url": "https://github.com/tukaani-project/xz/releases/download/v5.4.6/xz-5.4.6.tar.gz",
+      "sha256": "aeba3e03bf8140ddedf62a0a367158340520f6b384f75ca6045ccc6c0d43fd5c",
+      "license": "Public-domain liblzma and bundled tool notices",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-chaquopy-libffi",
+      "version": "3.3",
+      "filename": "libffi-3.3.tar.gz",
+      "url": "https://sourceware.org/pub/libffi/libffi-3.3.tar.gz",
+      "sha256": "72fba7922703ddfa7a028d513ac15a85c8d54c8d67f55fa5a4802885dc652056",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-chaquopy-openblas",
+      "version": "0.2.20",
+      "filename": "OpenBLAS-v0.2.20.tar.gz",
+      "url": "https://codeload.github.com/OpenMathLib/OpenBLAS/tar.gz/refs/tags/v0.2.20",
+      "sha256": "5ef38b15d9c652985774869efd548b8e3e972e1e99475c673b25537ed7bcf394",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-source-openssl",
+      "version": "3.5.9",
+      "filename": "openssl-3.5.9.tar.gz",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz",
+      "sha256": "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-source-android-gcc49",
+      "version": "a9d5e6fb22fe3283eeecfb97211a12c072a7b469",
+      "filename": "Android-GCC-a9d5e6fb22fe3283eeecfb97211a12c072a7b469.tar.gz",
+      "url": "https://android.googlesource.com/toolchain/gcc/+archive/a9d5e6fb22fe3283eeecfb97211a12c072a7b469.tar.gz",
+      "sha256": "2104513893b50a0157b33a3a8120b4084b7a38d70bdfa8a30c9d0d7bab8d0d01",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1 (runtime); GPL compiler sources",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-lxml",
+      "version": "5.3.0",
+      "filename": "FongMi-Python-v1.1.0-lxml-5.3.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/lxml-5.3.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "a03773e22d08f73887dcc2909f536b4630297a965ae7f045b7c48e81becfdffa",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-ujson",
+      "version": "5.11.0",
+      "filename": "Python-wheel-ujson-5.11.0-0-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://chaquo.com/pypi-13.1/ujson/ujson-5.11.0-0-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "6ec5eb9e25f4177257b2348d3a68708e2cba07fa3da4171d872979aca0fe969f",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-pyquery",
+      "version": "2.1.0",
+      "filename": "Python-wheel-pyquery-2.1.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/2f/d2/5eab7f15bdb63c5281f625a003e999ef3f843c35972c936b07ea868cb854/pyquery-2.1.0-py3-none-any.whl",
+      "sha256": "74c9e65ea0cfbcf644a8c3fd438a3dedbcbbd497b9cb366a4f360dba72f8aebb",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-requests",
+      "version": "2.34.2",
+      "filename": "Python-wheel-requests-2.34.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
+      "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-cachetools",
+      "version": "7.2.1",
+      "filename": "Python-wheel-cachetools-7.2.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/f0/c9/2a61d784caf0d869a3326728c57c7203f50cc53f3cca2ee76bf924769eb4/cachetools-7.2.1-py3-none-any.whl",
+      "sha256": "63aa53dfe7473c10cccdd5a01dedf76ef2c4b73a58840d9396e7d0752cbdac3b",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-pycryptodome",
+      "version": "3.21.0",
+      "filename": "FongMi-Python-v1.1.0-pycryptodome-3.21.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/pycryptodome-3.21.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "ce077e6c3571159c456b168d9e39b91f09eb6ff17df19c213c68faedcf89961e",
+      "license": "BSD-2-Clause AND Unlicense",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-cryptography",
+      "version": "50.0.2",
+      "filename": "FongMi-Python-v1.1.0-cryptography-50.0.2-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/cryptography-50.0.2-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "af100d72bb66c69d9e4edb4b8926a863bf283ff74c40b505aa17fe3211ffc695",
+      "license": "Apache-2.0 OR BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-cffi",
+      "version": "2.0.0",
+      "filename": "FongMi-Python-v1.1.0-cffi-2.0.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/cffi-2.0.0-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "f5caf207d710addd99883edbc6e5770efc96cf7cb7bd234cf59c7f40f0da944a",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-pycparser",
+      "version": "3.11",
+      "filename": "Python-wheel-pycparser-3.11-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/90/11/0e6f11117525ff0eec40ebac3d313376f102df93ca44ad9e893ee85e4f89/pycparser-3.11-py3-none-any.whl",
+      "sha256": "51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-libffi",
+      "version": "3.3",
+      "filename": "Python-wheel-chaquopy_libffi-3.3-3-py3-none-android_24_arm64_v8a.whl",
+      "url": "https://chaquo.com/pypi-13.1/chaquopy-libffi/chaquopy_libffi-3.3-3-py3-none-android_24_arm64_v8a.whl",
+      "sha256": "86873c2f8e5e43b07b72233bf35e06ad8dae41ba98e0556202d61d00d7ad952f",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-pywasm",
+      "version": "1.0.8",
+      "filename": "FongMi-Python-v1.1.0-pywasm-1.0.8-py3-none-any.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/pywasm-1.0.8-py3-none-any.whl",
+      "sha256": "f59608c11e049cdcb878db8110e6265dc3485f46d16a8999d049e3c153289bea",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-numpy",
+      "version": "1.26.2",
+      "filename": "FongMi-Python-v1.1.0-numpy-1.26.2-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/numpy-1.26.2-2-cp310-cp310-android_24_arm64_v8a.whl",
+      "sha256": "b30090fbf14844919b53e2f6133981f1f62972a1c5ddb8e3550a8884f68e3bd3",
+      "license": "BSD-3-Clause AND MIT AND Zlib",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-openblas",
+      "version": "0.2.20",
+      "filename": "Python-wheel-chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl",
+      "url": "https://chaquo.com/pypi-13.1/chaquopy-openblas/chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl",
+      "sha256": "1e8e67a4f9e2fcde384890678bafbf7ffefe7b2cb4887e5c2996ba7607f4324c",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-libgfortran",
+      "version": "4.9",
+      "filename": "FongMi-Python-v1.1.0-chaquopy_libgfortran-4.9-4-py3-none-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/chaquopy_libgfortran-4.9-4-py3-none-android_24_arm64_v8a.whl",
+      "sha256": "39d754488c0e26662a354dbe7572cef8b4fbf51bae9430830cfe5ac1a048f395",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-beautifulsoup4",
+      "version": "4.15.0",
+      "filename": "Python-wheel-beautifulsoup4-4.15.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/88/c6/92fcd42f1ba33e1184263f25bfabf3d27c383410470f169e4b8163bf9c17/beautifulsoup4-4.15.0-py3-none-any.whl",
+      "sha256": "d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-certifi",
+      "version": "2026.10.23",
+      "filename": "Python-wheel-certifi-2026.10.23-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/32/d1/a3652fe2c19134d0d15922177821d863cbd7e842d53a21bbe7e8e3a1b5ac/certifi-2026.10.23-py3-none-any.whl",
+      "sha256": "e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1",
+      "license": "MPL-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-libcxx",
+      "version": "180000",
+      "filename": "Python-wheel-chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl",
+      "url": "https://chaquo.com/pypi-13.1/chaquopy-libcxx/chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl",
+      "sha256": "811547210b01eefb0fb850fd35bd27b53a00a76b9466b8c03e049b7e8175004b",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-libxml2",
+      "version": "2.9.8",
+      "filename": "FongMi-Python-v1.1.0-chaquopy_libxml2-2.9.8-4-py3-none-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/chaquopy_libxml2-2.9.8-4-py3-none-android_24_arm64_v8a.whl",
+      "sha256": "9ef0c8a879ce28a6fb8eb3dbc69b32110cce06070133950bdaff6d9782e44082",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-chaquopy-libxslt",
+      "version": "1.1.32",
+      "filename": "FongMi-Python-v1.1.0-chaquopy_libxslt-1.1.32-4-py3-none-android_24_arm64_v8a.whl",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/chaquopy_libxslt-1.1.32-4-py3-none-android_24_arm64_v8a.whl",
+      "sha256": "71da8f8cfe4dcc104da87cb8421b7d3bb9d3cb8857c75541c1da7a1ed6855a62",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-charset-normalizer",
+      "version": "3.5.2",
+      "filename": "Python-wheel-charset_normalizer-3.5.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/fc/ad/d07d7862a62ffa6d79d68074d14823243dd235a77c45262acbf6adeb28bf/charset_normalizer-3.5.2-py3-none-any.whl",
+      "sha256": "b6b751274acb69d77b3323d6b7dbaa3c7fdfc1eb829b7eb61d262f32e1af9685",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-cssselect",
+      "version": "1.5.0",
+      "filename": "Python-wheel-cssselect-1.5.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/60/e9/6734502f67533a752ea8b1c8f7f227c94eecf300252ba8bf23e3e59d8a36/cssselect-1.5.0-py3-none-any.whl",
+      "sha256": "1d1aded98e82bdde447ded990a191fd6916177c4f0c914fb62eccd58e2ffcdcc",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-idna",
+      "version": "3.20",
+      "filename": "Python-wheel-idna-3.20-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl",
+      "sha256": "ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c",
+      "license": "BSD-3-Clause",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-soupsieve",
+      "version": "2.10",
+      "filename": "Python-wheel-soupsieve-2.10-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/66/87/5ed59e1d0290564e2027ed066c52b059892c4637741337fc0967183c8d4d/soupsieve-2.10-py3-none-any.whl",
+      "sha256": "8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-typing-extensions",
+      "version": "4.16.0",
+      "filename": "Python-wheel-typing_extensions-4.16.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "license": "PSF-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-urllib3",
+      "version": "2.8.0",
+      "filename": "Python-wheel-urllib3-2.8.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl",
+      "sha256": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-yapf",
+      "version": "0.43.0",
+      "filename": "Python-wheel-yapf-0.43.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/37/81/6acd6601f61e31cfb8729d3da6d5df966f80f374b78eff83760714487338/yapf-0.43.0-py3-none-any.whl",
+      "sha256": "224faffbc39c428cb095818cf6ef5511fdab6f7430a10783fdfb292ccf2852ca",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-platformdirs",
+      "version": "4.4.0",
+      "filename": "Python-wheel-platformdirs-4.4.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/40/4b/2028861e724d3bd36227adfa20d3fd24c3fc6d52032f4a93c133be5d17ce/platformdirs-4.4.0-py3-none-any.whl",
+      "sha256": "abd01743f24e5287cd7a5db3752faf1a2d65353f38ec26d98e25a6db65958c85",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-wheel-tomli",
+      "version": "2.5.0",
+      "filename": "Python-wheel-tomli-2.5.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/60/3f/3e3f8fd0919249b0200c80fbc4f9a1e70be19f9883da71dfb7f8b9ab8aca/tomli-2.5.0-py3-none-any.whl",
+      "sha256": "32a7b79ac57a2e83670ce329ccf675798bc5a2094783a63676866b70503f2e2b",
+      "license": "MIT",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-manifest-wheels",
+      "version": "4cabf1d1bce37d1fc517d939c54b8087af8f9cd3",
+      "filename": "FongMi-Python-v1.1.0-wheels-manifest.json",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/wheels-manifest.json",
+      "sha256": "cee4990209d4f823a91f95172e1e22349ca2ed18f271f05e2dd4288c16bee0e0",
+      "license": "Build provenance metadata; GPL-3.0-only build recipes",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-manifest-native-bundles",
+      "version": "4cabf1d1bce37d1fc517d939c54b8087af8f9cd3",
+      "filename": "FongMi-Python-v1.1.0-native-bundles-manifest.json",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/native-bundles-manifest.json",
+      "sha256": "2eba31a2863cd007440610655633c862d3692a942468ebd6dbc0e7e05423ec1e",
+      "license": "Build provenance metadata; GPL-3.0-only build recipes",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-manifest-pure-wheels",
+      "version": "4cabf1d1bce37d1fc517d939c54b8087af8f9cd3",
+      "filename": "FongMi-Python-v1.1.0-pure-wheels-manifest.json",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/pure-wheels-manifest.json",
+      "sha256": "eaf95fcc0a8ae65640c36fbbc98bcc61131414523a8060f9a0dbba8d859e5a79",
+      "license": "Build provenance metadata; GPL-3.0-only build recipes",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-native-arm64",
+      "version": "v1.1.0",
+      "filename": "FongMi-Python-v1.1.0-python-native-arm64-v8a.zip",
+      "url": "https://github.com/FongMi/python-android/releases/download/v1.1.0/python-native-arm64-v8a.zip",
+      "sha256": "c98f2dfca3f2ba5bf03edb28da3d6c5c04a3dd4db2de746e6b5ecae833758945",
+      "license": "PSF-2.0, MIT, Apache-2.0 and component notices",
+      "include_in_bundle": true
+    },
+    {
+      "id": "python-build-patchelf",
+      "version": "0.19.3",
+      "filename": "patchelf-0.19.3.tar.bz2",
+      "url": "https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3.tar.bz2",
+      "sha256": "20dbe23e9dbc4ad769078a867ad002c04297a069ff93c95fb72242dd55d4dd6f",
+      "license": "GPL-3.0-or-later build tool; not bundled into the runtime",
+      "include_in_bundle": true
+    },
+    {
+      "id": "androidx-webkit-source",
+      "version": "1.18.0",
+      "url": "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.18.0/webkit-1.18.0-sources.jar",
+      "filename": "webkit-1.18.0-sources.jar",
+      "sha256": "a40727d856919e4af057708a4f7871c996d9e643171a6d68472dcafbccecd294",
+      "license": "Apache-2.0",
+      "include_in_bundle": true
+    },
+    {
+      "id": "nanohttpd-source",
+      "version": "2.3.1",
+      "url": "https://repo.maven.apache.org/maven2/org/nanohttpd/nanohttpd/2.3.1/nanohttpd-2.3.1-sources.jar",
+      "filename": "nanohttpd-2.3.1-sources.jar",
+      "sha256": "71b57b309dd19ca7bfceb3b0fa97ac9048ab2cb902a2607373633150f1997a67",
+      "license": "BSD-3-Clause",
       "include_in_bundle": true
     }
   ]

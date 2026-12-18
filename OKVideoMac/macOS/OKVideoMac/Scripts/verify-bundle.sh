@@ -17,6 +17,9 @@ APP="$1"
 EXECUTABLE="$APP/Contents/MacOS/OKVideoMac"
 FRAMEWORKS="$APP/Contents/Frameworks"
 BRIDGE_APK="$APP/Contents/Resources/AndroidDexBridge-release.apk"
+if [[ -e "$APP/Contents/Resources/FongMiCompanion.jar" || -e "$APP/Contents/Resources/FongMiCompanion.sha256" ]]; then
+  echo "Unexpected second-engine adapter in Release package." >&2; exit 1
+fi
 NODE_RUNTIME="$APP/Contents/Resources/NodeRuntime/node"
 RELAUNCHER="$APP/Contents/Helpers/OKVideoMacRelauncher"
 LEGAL_ROOT="$APP/Contents/Resources/Legal"
@@ -192,13 +195,8 @@ if [[ ! -f "$BRIDGE_CERTIFICATE_FILE" ]] || [[ ! -x "$APKSIGNER" ]]; then
   exit 1
 fi
 EXPECTED_BRIDGE_CERTIFICATE="$(tr -d '[:space:]' < "$BRIDGE_CERTIFICATE_FILE")"
-ACTUAL_BRIDGE_CERTIFICATE="$($APKSIGNER verify --print-certs "$BRIDGE_APK" |
-  awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {
-    value=$2
-    gsub(/[^0-9A-Fa-f]/, "", value)
-    print tolower(value)
-    exit
-  }')"
+ACTUAL_BRIDGE_CERTIFICATE="$(python3 "$SCRIPT_DIR/verify-android-certificate.py" \
+  --apksigner "$APKSIGNER" --apk "$BRIDGE_APK" --pin "$BRIDGE_CERTIFICATE_FILE")"
 if [[ "$ACTUAL_BRIDGE_CERTIFICATE" != "$EXPECTED_BRIDGE_CERTIFICATE" ]]; then
   echo "Bundled Android Bridge signing identity mismatch." >&2
   exit 1
@@ -223,6 +221,8 @@ if [[ -f "$APP/Contents/Resources/AndroidDexBridge-debug.apk" ]]; then
   echo "A Debug Android bridge must not be included in a formal package." >&2
   exit 1
 fi
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-android-quickjs.py" "$BRIDGE_APK"
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-android-python.py" "$BRIDGE_APK"
 if [[ -x "$APKANALYZER" ]]; then
   BRIDGE_DEBUGGABLE="$("$APKANALYZER" manifest debuggable "$BRIDGE_APK")"
   BRIDGE_TARGET_SDK="$("$APKANALYZER" manifest target-sdk "$BRIDGE_APK")"
@@ -297,6 +297,14 @@ required_legal_files=(
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/mpv-GPL-2.0-or-later.txt"
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/mpv-Copyright.txt"
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/QuickJS-MIT.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/FongMi-QuickJS-wrapper-MIT.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/FongMi-QuickJS-NG-MIT.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/Chicory-Apache-2.0.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/FongMi-QuickJS-Web-Notices.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/jsoup-MIT.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/desugar-jdk-libs-GPL-Classpath.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/desugar-jdk-libs-ADDITIONAL_LICENSE_INFO.txt"
+  "$LEGAL_ROOT/THIRD_PARTY_LICENSES/R8-BSD-3-Clause.txt"
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/Node.js-LICENSE.txt"
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/libass-ISC.txt"
   "$LEGAL_ROOT/THIRD_PARTY_LICENSES/libplacebo-LGPL-2.1-or-later.txt"
@@ -447,9 +455,11 @@ approved_macho_count="$(PYTHONDONTWRITEBYTECODE=1 python3 "$REPOSITORY_ROOT/Tool
 OUTPUT_HASH_MANIFEST="$LEGAL_ROOT/Compliance/BUILD_OUTPUT_SHA256.txt"
 expected_hash_entries=0
 mach_o_entries=0
+mach_o_binaries=()
 while IFS= read -r -d '' packaged_artifact; do
   if file "$packaged_artifact" | grep -q 'Mach-O'; then
     mach_o_entries=$((mach_o_entries + 1))
+    mach_o_binaries+=("$packaged_artifact")
     packaged_relative="${packaged_artifact#"$APP/"}"
     if [[ "$packaged_relative" == "Contents/MacOS/OKVideoMac" ]]; then
       continue
@@ -490,7 +500,7 @@ fi
 
 failure=0
 mach_o_count=0
-while IFS= read -r binary; do
+while IFS= read -r -d '' binary; do
   mach_o_count=$((mach_o_count + 1))
   # The first line printed by otool is the inspected binary's own path. Skip
   # it so an app installed below /Users is not mistaken for an external dylib.
@@ -523,7 +533,9 @@ while IFS= read -r binary; do
     echo "Binary requires a system newer than macOS 12.0: $binary" >&2
     failure=1
   fi
-done < <(find "$APP/Contents" -type f \( -perm -111 -o -name '*.dylib' \))
+# Reuse the content-detected inventory above: restrictive build umasks can
+# produce valid owner-executable binaries which -perm -111 would omit.
+done < <(printf '%s\0' "${mach_o_binaries[@]}")
 
 if [[ "$mach_o_count" -ne "$approved_macho_count" ]]; then
   echo "Unexpected Mach-O inventory count: $mach_o_count (expected $approved_macho_count)" >&2
@@ -542,6 +554,9 @@ fi
 # An installed/system FFmpeg cannot satisfy this check.
 PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-dash-playback.py" \
   --library "$FRAMEWORKS/libmpv.dylib" --ffmpeg "$FRAMEWORKS/libavformat.61.dylib"
+
+# Check the packaged demuxer, including transient failures and retry limits.
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-hls-recovery.py" "$FRAMEWORKS"
 
 # Subtitle assets are release inputs, not optional machine-installed fonts.
 SUBTITLE_FONT="$APP/Contents/Resources/SubtitleFonts/Fonts/NotoSansCJKsc-Regular.otf"

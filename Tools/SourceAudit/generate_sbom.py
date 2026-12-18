@@ -16,6 +16,8 @@ from pathlib import Path
 from urllib.parse import quote
 from approved_inventory import require_approved
 from crash_sdk_inventory import static_sdk_inventory
+from javascript_inventory import javascript_inventory
+from python_inventory import python_inventory
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -30,7 +32,7 @@ NATIVE = {
     "OKVideoMacRelauncher": ("0.5.0", "GPL-3.0-only"),
     "node": ("22.23.0", "MIT"),
     "libOKMPVBridge.dylib": ("0.3.41", "GPL-3.0-only"),
-    "libOKQuickJS.dylib": ("2025-04-26", "GPL-3.0-only AND MIT"),
+    "libOKQuickJS.dylib": ("2025-09-13-2", "GPL-3.0-only AND MIT"),
     "libmpv.dylib": ("0.41.0", "GPL-2.0-or-later"),
     "libavcodec.61.dylib": ("7.1.4", "LGPL-2.1-or-later"),
     "libavfilter.10.dylib": ("7.1.4", "LGPL-2.1-or-later"),
@@ -59,6 +61,10 @@ NATIVE = {
 }
 
 LICENSE_REFS = {
+    "LicenseRef-Python-XZ": (
+        "XZ 5.4.6 liblzma public-domain notice",
+        REPO / "OKVideoMac/THIRD_PARTY_LICENSES/Python/XZ-5.4.6-COPYING.txt",
+    ),
     "LicenseRef-IJG": (
         "Independent JPEG Group notice",
         REPO / "OKVideoMac/THIRD_PARTY_LICENSES/libjpeg-turbo-README.ijg",
@@ -133,10 +139,18 @@ def native_inventory(app: Path) -> list[dict[str, str]]:
 
 def maven_license(group: str, artifact: str) -> str:
     coordinate = f"{group}:{artifact}"
+    if coordinate == "org.nanohttpd:nanohttpd":
+        return "BSD-3-Clause"
+    if group == "com.chaquo.python.runtime":
+        return "MIT"
     if coordinate == "com.googlecode.juniversalchardet:juniversalchardet":
         return "MPL-1.1"
-    if group == "net.engio" or coordinate == "org.slf4j:slf4j-api" or group == "org.brotli":
+    if group in ("net.engio", "org.brotli", "org.jsoup") or coordinate == "org.slf4j:slf4j-api":
         return "MIT"
+    if coordinate == "com.android.tools:desugar_jdk_libs_nio":
+        return "GPL-2.0-only WITH Classpath-exception-2.0"
+    if coordinate == "com.android.tools:desugar_jdk_libs_configuration_nio":
+        return "BSD-3-Clause"
     if group == "org.bouncycastle":
         return "LicenseRef-Bouncy-Castle"
     return "Apache-2.0"
@@ -182,7 +196,43 @@ def android_inventory(lock: Path, cache: Path, apk: Path) -> list[dict[str, str]
             "artifact": "source compiled into classes.dex",
             "sha256": "",
         },
+        {
+            "name": "FongMi-TV-catvod-host-extensions",
+            "version": "5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+            "license": "GPL-3.0-only",
+            "purl": "pkg:github/FongMi/TV@5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+            "artifact": "Net/Local/Task/Dialog/Runtime source compiled into classes.dex",
+            "sha256": "",
+        },
     ]
+    runtime_lock = lock.parent.parent / "quickjs/upstream-lock.json"
+    if runtime_lock.is_file():
+        for source in json.loads(runtime_lock.read_text())["inputs"]:
+            result.append({
+                "name": source["repository"],
+                "version": source["commit"],
+                "license": "Apache-2.0" if source["repository"].endswith("chicory") else "MIT",
+                "purl": f"pkg:github/{source['repository']}@{source['commit']}",
+                "source_url": f"https://github.com/{source['repository']}/tree/{source['commit']}",
+                "artifact": "vendored source compiled into Android DEX/JNI",
+                "sha256": "",
+            })
+        web_lock = runtime_lock.parent / "upstream/web/package-lock.json"
+        for path, source in json.loads(web_lock.read_text())["packages"].items():
+            if not path or source.get("dev"):
+                continue
+            name = path.rsplit("node_modules/", 1)[-1]
+            license_id = "Apache-2.0 AND MIT" if name == "@web3-storage/multipart-parser" else source["license"]
+            result.append({
+                "name": name,
+                "version": source["version"],
+                "license": license_id,
+                "purl": f"pkg:npm/{quote(name, safe='/')}@{source['version']}",
+                "source_url": source["resolved"],
+                "artifact": "upstream bundled Web API JavaScript; package-lock integrity retained",
+                "sha256": "",
+            })
+    result.extend(python_inventory(apk))
     for raw in lock.read_text(encoding="utf-8").splitlines():
         # Gradle records every dependency-free configuration on the single
         # metadata line `empty=<configuration,...>`.  The configuration list
@@ -190,7 +240,11 @@ def android_inventory(lock: Path, cache: Path, apk: Path) -> list[dict[str, str]
         # represents a Maven component and therefore must not enter the SBOM.
         if not raw or raw.startswith("#") or raw.startswith("empty="):
             continue
-        coordinate = raw.split("=", 1)[0]
+        coordinate, configurations = raw.split("=", 1)
+        # The same lock also contains instrumentation/JVM tests and AGP tooling.
+        # Only libraries used to produce the shipped Release APK belong here.
+        if not {"releaseRuntimeClasspath", "coreLibraryDesugaring"}.intersection(configurations.split(",")):
+            continue
         pieces = coordinate.split(":")
         if len(pieces) != 3:
             raise SystemExit(f"Unexpected Gradle lock entry: {raw}")
@@ -277,7 +331,7 @@ def cyclonedx(name: str, version: str, items: list[dict[str, str]], created: str
     components = []
     for index, item in enumerate(items, 1):
         license_value = item["license"]
-        if " AND " in license_value or " OR " in license_value:
+        if " AND " in license_value or " OR " in license_value or " WITH " in license_value:
             licenses = [{"expression": license_value}]
         elif license_value.startswith("LicenseRef-"):
             licenses = [{"license": {"name": license_value}}]
@@ -333,7 +387,7 @@ def main() -> None:
     version = str(info["CFBundleShortVersionString"])
     build = str(info["CFBundleVersion"])
     created = timestamp(REPO)
-    native = native_inventory(app) + static_sdk_inventory(app)
+    native = native_inventory(app) + static_sdk_inventory(app) + javascript_inventory(app)
     android = android_inventory(
         Path(args.gradle_lock).resolve(),
         Path(args.gradle_cache).expanduser().resolve(),
@@ -352,7 +406,7 @@ def main() -> None:
     for filename, document in documents.items():
         write_json(output / filename, document)
     print(f"Generated macOS SBOM: {len(native)} components")
-    print(f"Generated Android SBOM: {len(android)} components ({len(android) - 2} locked Maven modules)")
+    print(f"Generated Android SBOM: {len(android)} components ({sum(':' in item['name'] for item in android)} locked Maven modules)")
 
 
 if __name__ == "__main__":

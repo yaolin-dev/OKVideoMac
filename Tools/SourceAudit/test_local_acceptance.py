@@ -110,6 +110,26 @@ class LocalAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Uncaptured file"):
             acceptance.validate(self.snapshot)
 
+    def testGeneratedCompanionOutputsStayOutOfArchiveAndRejectAdjacentInputs(self):
+        self.freeze()
+        output = self.snapshot / "OKVideoMac/macOS/OKVideoMac/Vendor/Build/FongMiCompanion"
+        output.mkdir(parents=True)
+        for name in ["adapter.jar", "adapter.sha256"]:
+            (output / name).write_bytes(b"generated")
+        archive = self.root / "source.tar.gz"
+        acceptance.archive_snapshot(self.snapshot, archive, "source")
+        with tarfile.open(archive) as tar:
+            self.assertEqual(tar.getnames(), ["source/App.swift", "source/" + acceptance.MANIFEST])
+        extra = output / "Injected.java"
+        extra.write_text("unexpected source")
+        with self.assertRaisesRegex(ValueError, "Uncaptured file"):
+            acceptance.validate(self.snapshot)
+        extra.unlink()
+        (output / "adapter.jar").unlink()
+        (output / "adapter.jar").symlink_to(self.repo / "App.swift")
+        with self.assertRaisesRegex(ValueError, "Uncaptured file"):
+            acceptance.validate(self.snapshot)
+
     def testManifestInventoryTamperRejects(self):
         self.freeze()
         path = self.snapshot / acceptance.MANIFEST
@@ -159,6 +179,13 @@ class LocalAcceptanceTests(unittest.TestCase):
         outputs = [b'App.swift\0', b'', ('\0'.join(untracked) + '\0').encode()]
         with patch.object(acceptance.subprocess, 'check_output', side_effect=outputs):
             self.assertEqual(acceptance.selected_files(self.repo), ['App.swift'] + inputs)
+
+    def testNewParserAndItsLicenseEnterSnapshotTogether(self):
+        license_path = "OKVideoMac/THIRD_PARTY_LICENSES/Acorn-MIT.txt"
+        parser_path = "OKVideoMac/macOS/OKVideoMac/Resources/JavaScriptSyntax/okvideo-acorn.js"
+        untracked = (license_path + "\0" + parser_path + "\0Docs/private-report.md\0").encode()
+        with patch.object(acceptance.subprocess, "check_output", side_effect=[b"", b"", untracked]):
+            self.assertEqual(acceptance.selected_files(self.repo), [license_path, parser_path])
 
     def testAcceptanceCannotBeDistributionOrNotarized(self):
         script = Path(__file__).resolve().parents[2] / "OKVideoMac/macOS/OKVideoMac/Scripts/package-app.sh"

@@ -1,6 +1,6 @@
 # OKVideoMac Third-Party Notices
 
-This is the authoritative third-party index for OKVideoMac 0.9.4 (Build 208). It
+This is the authoritative third-party index for OKVideoMac 0.9.4 (Build 246). It
 covers executable material actually shipped in the macOS App and its embedded
 Android APK. Third-party software remains under its original terms; the
 project's `GPL-3.0-only` license does not relicense it.
@@ -33,6 +33,7 @@ is in `Docs/BINARY_SOURCE_MAPPING.md`. License paths below are relative to
 | zlib | 1.3.2 | [zlib 1.3.2](https://github.com/madler/zlib/tree/v1.3.2); Jean-loup Gailly and Mark Adler | `Zlib` | Dynamic `libz.1.dylib` | No project patch; receipt identifies the version, but exact source/build chain remains partial | `zlib-License.txt` |
 | libc++ / libc++abi | MacPorts 11.1.0 | LLVM Project contributors | `Apache-2.0 WITH LLVM-exception` (with legacy code under the bundled notices) | Dynamic `libc++.1.0.dylib`, `libc++abi.1.dylib` | MacPorts receipt copies from its clang-11 input; that historical build input is incomplete, so provenance is partial | `LLVM-Apache-2.0-WITH-LLVM-exception.txt` |
 | QuickJS | 2025-09-13-2 | [bellard.org QuickJS](https://bellard.org/quickjs/); Fabrice Bellard and Charlie Gordon | `MIT` | Static archive force-loaded into dynamic `libOKQuickJS.dylib` | Upstream unmodified; project bridge is separate GPL project code; provenance verified | `QuickJS-MIT.txt` |
+| Acorn | 8.16.0 | Acorn contributors; retained in the pinned [Node.js 22.23.0 source archive](https://nodejs.org/download/release/v22.23.0/node-v22.23.0.tar.gz) | `MIT` | Bundled `okvideo-acorn.js`, executed only to parse provider source as data | Unmodified archive member; asset, license and corresponding-source input checksums verified during SBOM generation | `Acorn-MIT.txt` |
 | Node.js | 22.23.0 | [official Node.js v22.23.0 distribution](https://nodejs.org/download/release/v22.23.0/); Node.js contributors and bundled authors | `MIT` plus licenses reproduced in the distribution LICENSE | Separate executable process at `Resources/NodeRuntime/node` | Input binary is byte-identical to the official arm64 distribution; package step re-signs it without source modification | `Node.js-LICENSE.txt` |
 | PLCrashReporter | 1.12.2 | [microsoft/plcrashreporter](https://github.com/microsoft/plcrashreporter/tree/0254f941c646b1ed17b243654723d0f071e990d0); Microsoft, Plausible Labs and contributors | `MIT AND Apache-2.0` (protobuf-c/encoding portions) | Upstream static arm64 framework linked into the App executable | Upstream unchanged; exact source commit/archive recorded in `ThirdParty/crash-diagnostics-lock.json` | `PLCrashReporter-LICENSE.txt`, `Apache-2.0.txt` |
 | Sentry Cocoa | 9.30.1 | [getsentry/sentry-cocoa](https://github.com/getsentry/sentry-cocoa/tree/4f135c52afeeb1d6937eb93824c7ec1cddcaa372); Sentry and contributors | `MIT` | Official static XCFramework linked into the App; SDK crash handler disabled; consent-based upload in a bounded subprocess | Upstream unchanged; official binary checksum and matching tagged source commit/archive locked | `Sentry-LICENSE.txt` |
@@ -85,8 +86,8 @@ versions separately.
 
 ## Build tooling distributed in source form
 
-The repository tracks the Gradle 8.9 wrapper JAR. The wrapper properties lock
-the official Gradle 8.9 binary distribution SHA-256. Gradle is Apache-2.0 and
+The repository tracks the Gradle 9.6.0 wrapper JAR. The wrapper properties lock
+the official Gradle 9.6.0 binary distribution SHA-256. Gradle is Apache-2.0 and
 its distribution NOTICE is retained as `Gradle-NOTICE.txt`. Gradle itself is
 build tooling and is not included in the Release App.
 
@@ -101,3 +102,38 @@ framework/helper executables are included in the exact packaged inventory.
 
 - uchardet 0.0.8: https://www.freedesktop.org/wiki/Software/uchardet/. Statically linked into the public GPL player for text subtitle charset detection. Original MPL 1.1 / GPL 2.0-or-later / LGPL 2.1-or-later notices are retained; this combination uses the GPL alternative. The pinned source archive is included with the corresponding source release. See `THIRD_PARTY_LICENSES/uchardet-LICENSE.txt` and `ThirdParty/native-lock.json`.
 - Noto Sans CJK SC Regular 2.004, unmodified: https://github.com/notofonts/noto-cjk/tree/Sans2.004. SIL Open Font License 1.1; see `THIRD_PARTY_LICENSES/NotoSansCJK-OFL.txt`. The exact font and checksum are in `Resources/SubtitleFonts`. No system font installation is performed.
+
+## Bundled Python runtime (Bridge 0.3.56 / Build 157)
+
+FongMi Python host adaptations remain GPL-3.0-only. Chaquopy 17.2.0 is MIT;
+CPython 3.10.22 retains its PSF license and bundled notices. The 28 fixed Python
+requirements and native OpenSSL, SQLite, bzip2, libffi, XZ and NDK C++ components
+are individually recorded in `python-runtime/requirements.lock.json`,
+`native.lock.json`, `cxx-inputs.lock.json` and `licenses.lock.json` under
+`OKVideoMac/Helpers/AndroidDexBridge`. Complete wheel notices and native notices
+are retained under `OKVideoMac/THIRD_PARTY_LICENSES/Python`, copied into the App,
+and hash-checked against the inventory. Both SPDX and CycloneDX include the 36
+Python-related components and bind the original inputs to verified APK payloads.
+The source release retains original wheels/native bundles as build inputs, their
+pinned corresponding sources, copied host sources and all adaptation recipes.
+Excluded self-test trees and the equivalent public OpenSSH format marker adaptation
+are documented in `FONGMI_CATVOD_CHANGES.md`; upstream originals remain in the
+source inputs. Existing third-party license terms and notices are preserved.
+
+## FongMi Node protocol adaptations (Build 158)
+
+The Swift Node route, configuration mapping, sidecar checksum and RSA manifest
+compatibility is aligned with FongMi/TV `5bf18d6ae8b0ccd9b753ef98f932838de2eb7254`
+(`nodejs` module, GPL-3.0-only). The filtered corresponding-source archive retains
+that module and the upstream license. RSA verification uses the system Security
+framework; the existing Node binary is unchanged.
+
+## AndroidX WebKit 1.18.0
+
+The Android bridge uses AndroidX WebKit 1.18.0 for profile-scoped browser storage and complete cookie attributes. Copyright The Android Open Source Project; Apache-2.0. The pinned Google Maven source JAR and its SHA-256 are recorded in `ThirdParty/source-release-lock.json` and included in the corresponding-source archive. License text: `OKVideoMac/THIRD_PARTY_LICENSES/Apache-2.0.txt`. Runtime feature availability is checked before use; no global-cookie fallback is permitted.
+
+## FongMi reference fixtures
+
+The official FongMi 5.8.9 host and the adapter in `Helpers/FongMiCompanion` are retained only as separate developer reference fixtures. The production application uses the original Android engine and does not include the companion adapter or download or launch a second engine. Upstream: https://github.com/FongMi/TV ; reference release: https://github.com/FongMi/Release/releases/tag/5.8.9 ; license: GNU GPL v3. Copied CatVod runtime source is described in the AndroidDexBridge notices above.
+
+NanoHTTPD 2.3.1 (`org.nanohttpd:nanohttpd`) supplies the original bridge's plugin response ABI. Copyright (C) 2012 - 2015 nanohttpd; BSD-3-Clause. Unmodified dependency; license retained in `THIRD_PARTY_LICENSES/NanoHTTPD-BSD-3-Clause.txt`; exact sources JAR is SHA-256 locked and included. No additional server is started.

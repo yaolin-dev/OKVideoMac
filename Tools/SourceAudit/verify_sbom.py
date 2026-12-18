@@ -11,6 +11,8 @@ from pathlib import Path
 from approved_inventory import require_approved
 from crash_sdk_inventory import verify_static_sdk_documents
 from generate_sbom import android_bridge_version
+from javascript_inventory import verify_javascript_documents
+from python_inventory import verify_python_documents
 
 
 def sha256(path: Path) -> str:
@@ -34,6 +36,7 @@ def locked_coordinates(lock: Path) -> set[str]:
         # Gradle records dependency-free configurations as ``empty=<configs>``.
         # This is lock metadata rather than a Maven coordinate.
         if line and not line.startswith("#") and not line.startswith("empty=")
+        and {"releaseRuntimeClasspath", "coreLibraryDesugaring"}.intersection(line.split("=", 1)[1].split(","))
     }
 
 
@@ -74,15 +77,17 @@ def main() -> None:
     verify_android_bridge_documents(android, android_cdx,
         android_bridge_version(Path(args.gradle_lock).resolve()),
         app / "Contents/Resources/AndroidDexBridge-release.apk")
+    python_components = verify_python_documents(app, android, android_cdx)
     cdx = json.loads((sbom / "OKVideoMac-macOS.cdx.json").read_text(encoding="utf-8"))
     verify_static_sdk_documents(app, mac, cdx)
+    javascript_paths = verify_javascript_documents(app, mac, cdx)
     native_packages = [package for package in mac["packages"] if package.get("packageFileName")]
     declared_paths = {package["packageFileName"] for package in native_packages}
     actual_paths = macho_paths(app)
-    if actual_paths != declared_paths:
+    if actual_paths | javascript_paths != declared_paths:
         raise SystemExit(
-            f"Mach-O/SBOM mismatch: missing={sorted(actual_paths-declared_paths)}, "
-            f"stale={sorted(declared_paths-actual_paths)}"
+            f"Bundle/SBOM mismatch: missing={sorted((actual_paths | javascript_paths)-declared_paths)}, "
+            f"stale={sorted(declared_paths-(actual_paths | javascript_paths))}"
         )
     require_approved(actual_paths)
     if len(declared_paths) != len(native_packages):
@@ -109,7 +114,7 @@ def main() -> None:
         )
     if any(package["name"] == "xpp3:xpp3" for package in android["packages"]):
         raise SystemExit("Excluded xpp3 is present in Android SBOM")
-    print(f"SBOM verification passed: {len(actual_paths)} Mach-O; {len(expected_coordinates)} Maven modules; 2 static crash SDKs")
+    print(f"SBOM verification passed: {len(actual_paths)} Mach-O; {len(expected_coordinates)} Maven modules; {python_components} Python components; 2 static crash SDKs; 1 JavaScript parser")
 
 
 if __name__ == "__main__":
