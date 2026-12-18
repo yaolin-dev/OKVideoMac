@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.9.5] - Release candidate
+
+- Recover interrupted HLS VOD segments with a shared retry limit. Adapted from [#15](https://github.com/yaolin-dev/OKVideoMac/pull/15) by @alamo68.
+- Keep the last seek and pause intent across recovery. Allow a manual retry when a provider returns an empty playback address.
+- Support a verified secondary Node module and statically parse bundled companion configuration while preserving legacy scripts.
+- Refresh the standard Android bridge, including QuickJS and Python runtime packaging. See the [permission changes and limitations](Docs/RELEASE_NOTES_0.9.5.md).
+
+
 - Verify finite Matroska byte ranges and EOF before repairing omitted HTTP range metadata in the original bridge. Keep seek completion tied to actual playback and release optimistic targets on failure.
 
 ## [0.9.4] - 2026-11-13
@@ -22,8 +30,6 @@ See [release notes](Docs/RELEASE_NOTES_0.9.4.md) and [release verification and c
 - Bundle Android Bridge 0.3.59 (71). See [release notes](Docs/RELEASE_NOTES_0.9.3.md).
 
 **2026-11-05：0.9.2 / Build 198 已正式发布。** 签名、公证 Accepted、staple、Gatekeeper、安装、准确提交 CI 及 16 项匿名公开下载均通过。完整结果与 SHA-256 见[正式验证](Docs/RELEASE_VALIDATION_0.9.2.md)；下方历史记录保留各自范围。
-
-## [Unreleased]
 
 ## [0.9.2] - 2026-11-05
 

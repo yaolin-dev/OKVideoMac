@@ -19,13 +19,10 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 
 ## 当前版本
 
-- 当前发布候选：0.9.4（Build 246）
-- 222 修复配置中心与播放站点的状态共享，支持向原生 Android 输入框直接粘贴。
-- 221 在 220 基础上修复中文搜索 UTF-8 传输，网页默认缩放 80% 并支持调整；正式 Release 封装与桌面安装已完成。媒体回归 16 项通过、1 项旧版同样失败的控制栏时序检查保留，详情见兼容矩阵。
-- 本地 217 已完成 Release 打包、17 项最终媒体回归、隐私扫描及桌面安装；受限插件配置／详情问题仍未通过。详见兼容矩阵。
-- 216 已完成本地 Release 验收并安装；受限插件的配置和详情仍未通过，完整边界见兼容性记录。
-- 候选沿用已核对的 213／214 工作树，已完成本地 Release 验收与安装；下方记录公开 208 基线，未发布新 tag。
-- 候选 source release index：`OKVideoMac-0.9.4-build246-SOURCE_RELEASE_INDEX.json`。
+- 当前发布候选：0.9.5（Build 247）
+- 目标 tag：`v0.9.5`。候选以 Build 246 为基线，配套 AndroidDexBridge 0.3.81（93）。
+- 候选 source release index：`OKVideoMac-0.9.5-build247-SOURCE_RELEASE_INDEX.json`。
+- [候选变更及限制](../Docs/RELEASE_NOTES_0.9.5.md) · [发布检查](../Docs/RELEASE_READINESS_0.9.5.md)
 
 - 当前稳定版本：0.9.4（Build 208）
 - Tag：`v0.9.4`，固定构建提交 `89455caa1e59fe8f798798b84374420fe0c65112`。
@@ -47,7 +44,7 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 - 搜索框有文字时第一次 Esc 只清空并保持焦点，空框再次 Esc 才退出搜索
 - 0.6.0 历史另行执行的 4 项真实 Android 生命周期测试与 API 35 隔离矩阵通过；
   本轮正式收口不把这些历史实机结果冒充为重跑结果
-- 本轮完整测试与正式发布门禁见[发布就绪记录](../Docs/RELEASE_READINESS_0.9.4.md)；稳定更新保留既有 HTTPS feed 与用户确认流程，见[自动更新](../Docs/AUTOMATIC_UPDATES.md)。
+- 0.9.4 完整测试与正式发布门禁见[发布就绪记录](../Docs/RELEASE_READINESS_0.9.4.md)；稳定更新保留既有 HTTPS feed 与用户确认流程，见[自动更新](../Docs/AUTOMATIC_UPDATES.md)。
 
 ## 0.8.7 正式发布
 

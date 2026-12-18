@@ -1,6 +1,6 @@
 # OKVideoMac
 
-The current release candidate is **0.9.4 (Build 246)**. Java providers use the standard Android engine for configuration, search and playback. [Compatibility](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)
+The current release candidate is **0.9.5 (Build 247)**. It improves HLS recovery, seeking and script compatibility. [0.9.5 changes and limits](Docs/RELEASE_NOTES_0.9.5.md). Java providers use the standard Android engine for configuration, search and playback. [Compatibility](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)
 
 The latest stable release is **0.9.4 (Build 208)**. It improves volume dragging and track switching and expands opt-in crash diagnostics. See [verification and SHA-256](Docs/RELEASE_VALIDATION_0.9.4.md).
 

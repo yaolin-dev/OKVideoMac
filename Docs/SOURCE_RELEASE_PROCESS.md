@@ -153,4 +153,4 @@ URL and embeds release notes. Publish it with the existing 16-asset layout;
 the ZIP remains an internal identity carrier. Local acceptance artifacts and
 test signing keys remain ineligible for publication.
 
-本地兼容候选 0.9.4 / 246 使用独立冻结源码，产物名为 `OKVideoMac-0.9.4.dmg`、`OKVideoMac-0.9.4-macOS-arm64.zip` 和 `OKVideoMac-0.9.4-build246-SOURCE_RELEASE_INDEX.json`。本地候选不会覆盖已发布的 208 资产或 tag。
+0.9.5（Build 247）以干净的 Git 提交为输入。候选 DMG 为 `OKVideoMac-0.9.5.dmg`，内部更新验证归档为 `OKVideoMac-0.9.5-macOS-arm64.zip`，索引为 `OKVideoMac-0.9.5-build247-SOURCE_RELEASE_INDEX.json`。发布前重新核对最终签名、公证后的资产和索引。保留 0.9.4（208）的资产和 tag。
