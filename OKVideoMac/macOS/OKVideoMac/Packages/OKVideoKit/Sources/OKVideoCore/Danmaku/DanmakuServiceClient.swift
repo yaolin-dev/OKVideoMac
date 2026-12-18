@@ -4,6 +4,7 @@ import CryptoKit
 public struct DanmakuSearchResult: Sendable {
     public var sources: [DanmakuSourceDescriptor]
     public var successfulServices: Int
+    public var requestedEpisodeSources: [DanmakuSourceDescriptor] = []
 }
 
 /// Uses the existing bounded, cancellation-aware transport; no shared browser cookies.
@@ -41,32 +42,36 @@ public actor DanmakuServiceClient {
         try Task.checkCancellation()
         return response.body
     }
-    public func search(keyword: String, endpoints: [DanmakuServiceEndpoint], generation: UInt64) async throws -> DanmakuSearchResult {
+    public func search(keyword: String, endpoints: [DanmakuServiceEndpoint], generation: UInt64, episode: String = "", title: String? = nil) async throws -> DanmakuSearchResult {
         var output: [DanmakuSourceDescriptor] = [], successful = 0
+        var episodeSources: [DanmakuSourceDescriptor] = []
         // At most two services at once and four services per automatic/manual request.
         let endpoints = Array(endpoints.prefix(4))
         for start in stride(from: 0, to: endpoints.count, by: 2) {
             try Task.checkCancellation()
             let batch = endpoints[start..<min(start + 2, endpoints.count)]
-            let results = await withTaskGroup(of: [DanmakuSourceDescriptor]?.self) { group in
+            let results = await withTaskGroup(of: ([DanmakuSourceDescriptor], Bool)?.self) { group in
                 for endpoint in batch {
                     group.addTask {
-                        guard let url = endpoint.searchURL(keyword: keyword) else { return nil }
+                        guard let request = endpoint.searchRequest(keyword: endpoint.protocolKind == .fongmi ? title ?? keyword : keyword, episode: episode) else { return nil }
                         do {
-                            let body = try await self.data(url: url, headers: endpoint.headers, limit: 4 * 1_024 * 1_024, timeout: 5)
-                            return try endpoint.decode(body, generation: generation)
+                            let response = try await self.http.send(request)
+                            try Task.checkCancellation()
+                            return (try endpoint.decode(response.body, generation: generation), endpoint.protocolKind == .fongmi && !episode.isEmpty)
                         } catch { return nil }
                     }
                 }
-                var results: [[DanmakuSourceDescriptor]] = []
+                var results: [([DanmakuSourceDescriptor], Bool)] = []
                 for await value in group { if let value { results.append(value) } }
                 return results
             }
-            successful += results.count; output += results.flatMap { $0 }
+            successful += results.count; output += results.flatMap { $0.0 }
+            episodeSources += results.filter { $0.1 }.flatMap { $0.0 }
         }
         try Task.checkCancellation()
         var seen = Set<String>()
-        return DanmakuSearchResult(sources: output.filter { seen.insert($0.id).inserted }, successfulServices: successful)
+        return DanmakuSearchResult(sources: output.filter { seen.insert($0.id).inserted }, successfulServices: successful,
+            requestedEpisodeSources: episodeSources)
     }
     public func load(_ source: DanmakuSourceDescriptor) async throws -> DanmakuTimeline {
         let locator = source.runtime

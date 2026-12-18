@@ -23,19 +23,26 @@ public struct MediaTrack: Codable, Equatable, Identifiable, Sendable {
     public var title: String
     public var language: String?
     public var isSelected: Bool
+    /// Optional so persisted track snapshots from older versions still decode.
+    public var isForced: Bool?
+    public var isDefault: Bool?
 
     public init(
         id: Int,
         type: MediaTrackType,
         title: String,
         language: String? = nil,
-        isSelected: Bool = false
+        isSelected: Bool = false,
+        isForced: Bool? = nil,
+        isDefault: Bool? = nil
     ) {
         self.id = id
         self.type = type
         self.title = title
         self.language = language
         self.isSelected = isSelected
+        self.isForced = isForced
+        self.isDefault = isDefault
     }
 }
 
@@ -45,6 +52,8 @@ public struct PlayerSeekTransaction: Equatable, Sendable {
     public let id: UUID
     public let target: TimeInterval
     public var phase: Phase
+    public var failureReason: String? = nil
+    public var awaitsNativeCompletion: Bool { phase == .pending || (phase == .failed && failureReason != nil) }
     public init(id: UUID, target: TimeInterval, phase: Phase = .pending) {
         self.id = id; self.target = target; self.phase = phase
     }
@@ -55,6 +64,11 @@ public enum PlaybackMediaNetworkRoute: Equatable, Sendable {
 }
 
 public struct PlayerSnapshot: Equatable, Sendable {
+    /// Native terminal code, cleared by each new load. Not parsed from log text.
+    public var nativeFailureCode: Int32? = nil
+    /// The finite reader already exhausted its retries or rejected the response.
+    /// An explicit retry starts a new load with a fresh budget.
+    public var mediaReadFailureIsFinal = false
     public var subtitleSettings = PlayerSubtitleSettings()
     public var mediaNetworkRoute: PlaybackMediaNetworkRoute? = nil
     public var mediaProxyPreference: Bool? = nil
@@ -85,6 +99,8 @@ public struct PlayerSnapshot: Equatable, Sendable {
     public var tracks: [MediaTrack]
     public var mediaInfo: PlaybackMediaInfo? = nil
     public var isSeekable: Bool? = nil
+    /// A recognized local bridge file can revalidate its ranges on explicit user seek.
+    public var canVerifySeekRange = false
     public var videoWidth: Int
     public var videoHeight: Int
 
@@ -147,6 +163,22 @@ public enum PlayerEvent: Equatable, Sendable {
     case error(String, requestID: UUID?)
 }
 
+/// Content fitting is independent from an intentional aspect-ratio correction.
+public enum PlayerContentMode: String, CaseIterable, Sendable {
+    case fit, fill
+}
+
+public struct PlayerViewport: Equatable, Sendable {
+    public var contentMode: PlayerContentMode
+    public var aspectRatio: String?
+    public init(contentMode: PlayerContentMode = .fit, aspectRatio: String? = nil) {
+        self.contentMode = contentMode
+        let ratio = aspectRatio?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.aspectRatio = ratio?.isEmpty == false ? ratio : nil
+    }
+    public var panscan: Double { contentMode == .fill ? 1 : 0 }
+}
+
 public protocol PlayerClient: AnyObject {
     var events: AsyncStream<PlayerEvent> { get }
 
@@ -174,6 +206,7 @@ public protocol PlayerClient: AnyObject {
     func subtitleDiagnostics() async throws -> String
     func setAudioDelay(_ delay: TimeInterval) async throws
     func setAspectRatio(_ ratio: String?) async throws
+    func setViewport(_ viewport: PlayerViewport) async throws
     func setHardwareDecoding(enabled: Bool) async throws
     func screenshot(to url: URL) async throws
     func setMediaInfoVisible(_ visible: Bool)
@@ -181,6 +214,10 @@ public protocol PlayerClient: AnyObject {
 }
 
 public extension PlayerClient {
+    func setViewport(_ viewport: PlayerViewport) async throws {
+        guard viewport.contentMode == .fit else { throw AppError.unsupported("当前播放器不支持裁剪填满") }
+        try await setAspectRatio(viewport.aspectRatio)
+    }
     func setSubtitleEncoding(_ encoding: SubtitleTextEncoding) async throws { throw AppError.unsupported("当前播放器不支持字幕编码切换") }
     func setSubtitleFontStyle(_ style: SubtitleFontStyle) async throws { throw AppError.unsupported("当前播放器不支持字幕字体切换") }
     func subtitleDiagnostics() async throws -> String { throw AppError.unsupported("当前播放器不支持字幕诊断") }

@@ -203,10 +203,16 @@ public enum LiveSourceDocument {
         let okvideoLiveSource: Int
         let data: Data
         let defaults: LiveSourceDefaults
+        let provider: ProviderLiveReference?
+        let mediaURLs: [LiveMediaURLOverride]?
     }
-    public static func attaching(_ defaults: LiveSourceDefaults, to data: Data) throws -> Data {
+    public static func attaching(_ defaults: LiveSourceDefaults, to data: Data,
+                                 provider: ProviderLiveReference? = nil,
+                                 mediaURLs: [LiveMediaURLOverride] = []) throws -> Data {
+        try validateMediaURLs(mediaURLs)
+        try provider?.validate()
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        let output = try encoder.encode(Envelope(okvideoLiveSource: 1, data: data, defaults: defaults))
+        let output = try encoder.encode(Envelope(okvideoLiveSource: 1, data: data, defaults: defaults, provider: provider, mediaURLs: mediaURLs.isEmpty ? nil : mediaURLs))
         guard output.count <= LiveSourceLoader.maximumSourceSize else { throw AppError.live("直播源及附加配置超过 32 MiB 限制") }
         return output
     }
@@ -219,6 +225,26 @@ public enum LiveSourceDocument {
             throw AppError.live("直播源快照格式无效")
         }
         return (value.data, value.defaults)
+    }
+    private static func validateMediaURLs(_ values: [LiveMediaURLOverride]) throws {
+        guard values.count <= 512, values.allSatisfy({ value in
+            guard let source = URL(string: value.url), let target = URL(string: value.resolvedURL) else { return false }
+            return ["http", "https"].contains(source.scheme?.lowercased() ?? "")
+                && ["http", "https"].contains(target.scheme?.lowercased() ?? "")
+                && target.host != nil && source.host != nil
+        }) else { throw AppError.live("动态直播媒体转发快照无效或超过数量限制") }
+    }
+    public static func mediaURLs(in data: Data) throws -> [LiveMediaURLOverride] {
+        guard try unwrap(data) != nil else { return [] }
+        let values = try JSONDecoder().decode(Envelope.self, from: data).mediaURLs ?? []
+        try validateMediaURLs(values)
+        return values
+    }
+    public static func provider(in data: Data) throws -> ProviderLiveReference? {
+        guard try unwrap(data) != nil else { return nil }
+        let provider = try JSONDecoder().decode(Envelope.self, from: data).provider
+        try provider?.validate()
+        return provider
     }
     public static func defaults(in data: Data) throws -> LiveSourceDefaults? { try unwrap(data)?.1 }
     public static func originalData(in data: Data) throws -> Data { try unwrap(data)?.0 ?? data }

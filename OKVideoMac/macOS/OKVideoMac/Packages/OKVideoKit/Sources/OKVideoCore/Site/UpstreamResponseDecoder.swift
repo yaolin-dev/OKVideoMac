@@ -397,14 +397,6 @@ enum UpstreamResponseDecoder {
         // the canonical singular form win when the same field is present.
         let headers = HTTPHeaders(decodeHeaders(object["headers"]))
             .merging(HTTPHeaders(decodeHeaders(object["header"])))
-        var subtitles: [URL] = []
-        if case .array(let rawSubtitles) = object["subs"] {
-            subtitles = rawSubtitles.compactMap { item in
-                guard case .object(let sub) = item,
-                      let rawURL = string(sub["url"]) else { return nil }
-                return URL(string: rawURL)
-            }
-        }
         return SitePlaybackResult(
             url: url,
             needsParsing: needsParsing,
@@ -412,7 +404,10 @@ enum UpstreamResponseDecoder {
             flag: string(object["flag"]) ?? "",
             headers: headers,
             format: string(object["format"]),
-            subtitles: subtitles,
+            subtitleTracks: FongMiPlaybackMetadata.subtitles(object["subs"]),
+            skipSegments: FongMiPlaybackMetadata.skips(object["skips"]),
+            timeshift: FongMiPlaybackMetadata.timeshift(object["timeshift"]),
+            webRequest: FongMiPlaybackMetadata.web(object["web"]),
             qualities: qualities,
             key: string(object["key"]),
             click: string(object["click"]),
@@ -632,12 +627,15 @@ public enum SpiderResponseMapper {
         )
         let recommendationResponse: UpstreamResponse
         if let homeVideoValue {
-            recommendationResponse = try decode(
+            let additional = try decode(
                 homeVideoValue,
                 site: site,
                 baseURL: baseURL,
                 allowEmpty: true
             )
+            // FongMi keeps homeContent's list when the optional
+            // homeVideoContent response has no entries.
+            recommendationResponse = additional.videos.isEmpty ? home : additional
         } else {
             recommendationResponse = home
         }
@@ -917,9 +915,27 @@ public enum SpiderResponseMapper {
             throw ProviderPlaybackError(message)
         }
         guard var player = response.player else {
+            let direct = ["parse", "jx"].allSatisfy { key in
+                object[key] == nil || object[key] == .integer(0) || object[key] == .string("0")
+            }
+            if direct {
+                switch object["url"] {
+                case .string(let url) where url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                    throw ProviderPlaybackError.emptyAddress
+                case .array(let urls) where urls.isEmpty:
+                    throw ProviderPlaybackError.emptyAddress
+                case .object(let url) where url["values"] == .array([]):
+                    throw ProviderPlaybackError.emptyAddress
+                default: break
+                }
+            }
             throw AppError.spider("Spider 播放响应缺少 url")
         }
         player.transferReceipt = transferReceipt(value)
+        if let object = topLevelObject(value) {
+            player.usesSourceWebPage = (object["parse"] == .integer(1) || object["parse"] == .string("1"))
+                && object["jx"] != .integer(1) && object["jx"] != .string("1")
+        }
         return player
     }
 

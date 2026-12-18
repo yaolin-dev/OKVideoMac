@@ -3,6 +3,11 @@ import CoreFoundation
 
 public struct LiveSourceParser {
     private var defaults: LiveSourceDefaults?
+    private struct MediaRouteIdentity: Hashable {
+        let url: String
+        let headers: [String: String]
+    }
+    private var mediaURLOverrides: [MediaRouteIdentity: URL] = [:]
     private var observationSink: ((LiveParserObservation) -> Void)?
     public init() {}
 
@@ -22,6 +27,10 @@ public struct LiveSourceParser {
         if let (original, configuration) = try LiveSourceDocument.unwrap(data) {
             var parser = self
             parser.defaults = configuration
+            for value in try LiveSourceDocument.mediaURLs(in: data) {
+                let key = MediaRouteIdentity(url: value.url, headers: value.headers)
+                if parser.mediaURLOverrides[key] == nil { parser.mediaURLOverrides[key] = URL(string: value.resolvedURL) }
+            }
             return try parser.parse(original, baseURL: baseURL)
         }
         guard let text = decodeText(data) else {
@@ -84,7 +93,7 @@ public struct LiveSourceParser {
                         let explicit = channel.catchup.flatMap { $0.isEmpty ? nil : $0 } ?? defaults?.catchup
                         stream.catchup = explicit?.normalized(for: url)
                     }
-                    return stream
+                    return applyingMediaURLOverride(to: stream)
                 }
                 guard !channel.name.isEmpty, !streams.isEmpty else { return nil }
                 if let observationSink, !group.name.isEmpty {
@@ -189,6 +198,7 @@ public struct LiveSourceParser {
                 }
                 stream.headers = defaults?.headers(current: stream.headers) ?? stream.headers
                 stream.catchup = metadata.catchup ?? stream.url.flatMap { defaults?.catchup?.normalized(for: $0) }
+                stream = applyingMediaURLOverride(to: stream)
                 if let observationSink {
                     ordinal += 1
                     observationSink(LiveParserObservation(format: .m3u, ordinal: ordinal,
@@ -280,6 +290,7 @@ public struct LiveSourceParser {
                 }
                 stream.headers = defaults?.headers(current: stream.headers) ?? stream.headers
                 stream.catchup = stream.url.flatMap { defaults?.catchup?.normalized(for: $0) }
+                stream = applyingMediaURLOverride(to: stream)
                 diagnosticStreams?.append(stream)
                 append(
                     stream: stream,
@@ -299,6 +310,16 @@ public struct LiveSourceParser {
         }
 
         return LivePlaylist(format: .text, groups: builders.map(\.value), epgURL: defaults?.xmltvURL)
+    }
+
+    private func applyingMediaURLOverride(to stream: LiveStream) -> LiveStream {
+        // Match the final headers, after each format has applied live defaults.
+        // Observations and the visible catalog must consume the same route.
+        guard let url = stream.url,
+              let resolved = mediaURLOverrides[.init(url: url.absoluteString, headers: stream.headers)] else { return stream }
+        var result = stream
+        result.target = .direct(resolved)
+        return result
     }
 
     private func makeStream(

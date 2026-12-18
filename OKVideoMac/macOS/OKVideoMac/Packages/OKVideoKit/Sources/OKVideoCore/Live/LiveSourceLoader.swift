@@ -120,12 +120,15 @@ public struct LiveSourceLoader {
             if let lives = object["lives"] as? [Any] {
                 guard lives.count == 1 else { throw AppError.live("配置包含多个直播列表，请从点播配置中选择导入") }
                 descriptor = try JSONDecoder().decode([LiveConfiguration].self, from: JSONSerialization.data(withJSONObject: lives)).first
-            } else if object["groups"] != nil || object["url"] != nil {
+            } else if object["groups"] != nil || object["url"] != nil || object["api"] != nil {
                 descriptor = try JSONDecoder().decode(LiveConfiguration.self, from: data)
             } else { descriptor = nil }
             if let descriptor {
                 if descriptor.groups.isEmpty {
-                    guard depth == 0, let reference = descriptor.url ?? descriptor.api,
+                    guard descriptor.api?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else {
+                        throw AppError.live("动态直播需要所属配置中的运行环境，请从点播配置同步直播源")
+                    }
+                    guard depth == 0, let reference = descriptor.url,
                           let url = try? ResourceResolver.resolve(reference, relativeTo: baseURL),
                           ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
                         throw AppError.live("外部直播列表无效或嵌套层数过多")

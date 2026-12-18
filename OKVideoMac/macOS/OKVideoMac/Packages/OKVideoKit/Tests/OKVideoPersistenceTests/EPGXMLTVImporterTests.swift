@@ -374,11 +374,17 @@ final class EPGImportTestServer {
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         try process.run()
         let portFile = directory.appendingPathComponent("port")
+        var readyPort: Int?
         for _ in 0..<500 {
-            if FileManager.default.fileExists(atPath: portFile.path) { break }
+            // write_text creates the file before writing its contents. File
+            // existence alone can race a busy subprocess at startup.
+            if let value = try? String(contentsOf: portFile), let number = Int(value), (1...65535).contains(number) {
+                readyPort = number
+                break
+            }
             Thread.sleep(forTimeInterval: 0.01)
         }
-        guard let value = try? String(contentsOf: portFile), let number = Int(value) else {
+        guard let number = readyPort else {
             process.terminate(); throw EPGImportAdmissionError.closed
         }
         port = number

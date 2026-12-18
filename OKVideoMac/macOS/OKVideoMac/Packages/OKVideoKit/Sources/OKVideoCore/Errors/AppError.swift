@@ -4,9 +4,19 @@ import Foundation
 /// decoder failure, this must not be hidden by retrying a fallback URL that
 /// happened to be present in the same provider response.
 public struct ProviderPlaybackError: Error, Equatable, LocalizedError, Sendable {
+    public enum Kind: Equatable, Sendable { case providerMessage, emptyAddress }
+    public let kind: Kind
     public let message: String
 
     public init(_ message: String) {
+        self.kind = .providerMessage
+        self.message = message
+    }
+
+    public static var emptyAddress: Self { Self(kind: .emptyAddress, message: "No playback URL returned") }
+
+    private init(kind: Kind, message: String) {
+        self.kind = kind
         self.message = message
     }
 

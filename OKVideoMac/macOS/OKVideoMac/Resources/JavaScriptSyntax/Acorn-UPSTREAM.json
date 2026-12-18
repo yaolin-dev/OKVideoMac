@@ -1,0 +1,12 @@
+{
+  "name": "acorn",
+  "version": "8.16.0",
+  "license": "MIT",
+  "license_sha256": "76a876cf886ff9be2a8b5e2e86514fed06223c8c9f0c1e9ee9606e93841e00b7",
+  "source_release_input": "node-source",
+  "source_archive": "node-v22.23.0.tar.gz",
+  "source_archive_sha256": "61fd42cd1c3ff04a849f5ad5d08c58b111831944b5b94bc90fc623eab41418a2",
+  "source_path": "node-v22.23.0/deps/acorn/acorn/dist/acorn.js",
+  "asset": "okvideo-acorn.js",
+  "sha256": "2261c5f0e4abe860e889dfc67081683a4ba4d27deb7f4cbc8ad06a1b7fdd510c"
+}

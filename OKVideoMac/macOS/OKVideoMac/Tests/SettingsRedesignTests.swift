@@ -6,6 +6,121 @@ import SwiftUI
 import XCTest
 @testable import OKVideoMac
 
+final class FongMiQuickJSRuntimeTests: XCTestCase {
+    func testOwnedProxyPersistenceAndModernAliasesWithRealQuickJS() async throws {
+        let library = try XCTUnwrap(Bundle.main.privateFrameworksURL?.appendingPathComponent("libOKQuickJS.dylib"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: library.path))
+        let scope = "compat-fixture:\(UUID())"
+        let script = #"""
+        globalThis.spider={
+          init:()=>null,
+          homeContent:()=>({proxy:getProxy(),value:local.get('fixture','value')}),
+          action:(value)=>{local.set('fixture','value',value);return local.get('fixture','value')},
+          detailContent:(ids)=>({first:ids[0],array:Array.isArray(ids)}),
+          manualVideoCheck:()=>true,
+          isVideoFormat:(url)=>url.includes('/special'),
+          proxy:(params)=>[200,'text/plain',params.value||'fixture',{'X-Fixture':'yes'}]
+        };
+        """#
+        let url = URL(string: "https://source.test/main.js")!
+        let runtime = try QuickJSSpiderRuntime(siteKey: scope, limits: .standard, host: HTTPSpiderHost(httpClient: FongMiParserHTTP()), libraryURL: library)
+        try await runtime.load(script: script, sourceURL: url)
+        let first = try await runtime.invoke(.init(method: .home))
+        let proxy = try XCTUnwrap(first.objectValue?["proxy"]?.stringValue.flatMap(URL.init(string:)))
+        let stored = try await runtime.invoke(.init(method: .action, arguments: [.integer(0)]))
+        XCTAssertEqual(stored, .string("0"))
+        let detail = try await runtime.invoke(.init(method: .detail, arguments: [.string("id")]))
+        XCTAssertEqual(detail.objectValue?["first"], .string("id")); XCTAssertEqual(detail.objectValue?["array"], .bool(true))
+        let manual = try await runtime.invoke(.init(method: .sniffer))
+        XCTAssertEqual(manual, .bool(true))
+        let response = try await URLSessionHTTPClient.isolatedEphemeral().send(.init(url: proxy, timeout: 3, retryPolicy: .none))
+        XCTAssertEqual(String(data: response.body, encoding: .utf8), "fixture")
+        XCTAssertEqual(response.headers["X-Fixture"], "yes")
+        await runtime.destroy()
+        try await runtime.load(script: script, sourceURL: url)
+        let second = try await runtime.invoke(.init(method: .home))
+        XCTAssertEqual(second.objectValue?["value"], .string("0"))
+        XCTAssertNotEqual(second.objectValue?["proxy"], first.objectValue?["proxy"])
+        let other = try QuickJSSpiderRuntime(siteKey: scope + ":other", limits: .standard, host: HTTPSpiderHost(httpClient: FongMiParserHTTP()), libraryURL: library)
+        try await other.load(script: script, sourceURL: url)
+        let isolated = try await other.invoke(.init(method: .home))
+        XCTAssertEqual(isolated.objectValue?["value"], .string(""))
+        await other.destroy(); await runtime.destroy()
+        do { _ = try await URLSessionHTTPClient.isolatedEphemeral().send(.init(url: proxy, timeout: 1, retryPolicy: .none)); XCTFail("Old proxy must be closed") }
+        catch { }
+    }
+}
+
+@MainActor final class FongMiParserExecutionTests: XCTestCase {
+    func testJarParserReceivesFlagAndResolvedCatalogue() async throws {
+        let executor = AppParseExecutor(httpClient: FongMiParserHTTP(), baseURL: URL(string: "https://source.test/config/api.json"),
+            jarResolver: { parser, input, flag, catalogue in
+                XCTAssertEqual(parser.url, "Web")
+                XCTAssertEqual(input, "https://video.test/watch")
+                XCTAssertEqual(flag, "qq")
+                XCTAssertEqual(catalogue.last?.url, "https://source.test/config/json?url=")
+                return .object(["url": .string("https://cdn.test/video.m3u8"), "parse": .integer(0),
+                    "header": .object(["Referer": .string("https://video.test/")])])
+            })
+        let parser = ParseConfiguration(name: "mix", type: 3, url: "Web")
+        XCTAssertTrue(executor.supports(parser: parser))
+        let media = try await executor.resolve(parser: parser, inputURL: "https://video.test/watch", headers: [:], flag: "qq",
+            allParsers: [parser, .init(name: "json", type: 1, url: "./json?url=")])
+        XCTAssertEqual(media.url.absoluteString, "https://cdn.test/video.m3u8")
+        // FongMi ParseJob.checkResult replaces JAR-result headers with the
+        // selected parser/source header set, including an empty set.
+        XCTAssertEqual(media.headers, [:])
+        XCTAssertFalse(AppParseExecutor(httpClient: FongMiParserHTTP()).supports(parser: parser))
+    }
+
+    func testHostAggregateUsesEligibleParsersAndSkipsRecursiveAggregates() async throws {
+        let http = FongMiParserHTTP()
+        let executor = AppParseExecutor(httpClient: http)
+        let media = try await executor.resolve(parser: .init(name: "all", type: 4, url: ""), inputURL: "input", headers: [:], flag: "qq",
+            allParsers: [.init(name: "recursive", type: 4, url: ""),
+                .init(name: "wrong flag", type: 1, url: "https://excluded.test/?", ext: .object(["flag": .array([.string("youku")])])),
+                .init(name: "json", type: 1, url: "https://parser.test/?")])
+        XCTAssertEqual(media.url.absoluteString, "https://cdn.test/video.m3u8")
+        let hosts = await http.hosts
+        XCTAssertEqual(hosts, ["parser.test"])
+    }
+
+    func testJavaScriptPlayerReceivesConfigurationVIPFlags() async throws {
+        let runtime = FongMiFlagsRuntime()
+        let provider = try JavaScriptSpiderSiteProvider(site: .init(key: "js", name: "js", type: 3, api: "https://source.test/main.js"),
+            scriptURL: URL(string: "https://source.test/main.js")!, baseURL: nil, httpClient: FongMiParserHTTP(),
+            runtimeFactory: FongMiFlagsFactory(runtime: runtime), vipFlags: ["qq", "youku"])
+        _ = try await provider.player(flag: "qq", episodeURL: "episode")
+        XCTAssertEqual(runtime.playArguments.last, .array([.string("qq"), .string("youku")]))
+    }
+}
+
+private actor FongMiParserHTTP: HTTPClient {
+    var hosts: [String] = []
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        hosts.append(request.url.host ?? "")
+        if request.url.path == "/main.js" {
+            return HTTPResponse(url: request.url, statusCode: 200, headers: [:], body: Data("var spider = {};".utf8))
+        }
+        return HTTPResponse(url: request.url, statusCode: 200, headers: [:],
+            body: Data(#"{"url":"https://cdn.test/video.m3u8","parse":0}"#.utf8))
+    }
+}
+private final class FongMiFlagsRuntime: SpiderRuntime {
+    let siteKey = "js", limits = SpiderRuntimeLimits.standard
+    var playArguments: [JSONValue] = []
+    func load(script: String, sourceURL: URL?) async throws {}
+    func invoke(_ invocation: SpiderInvocation) async throws -> JSONValue {
+        if invocation.method == .play { playArguments = invocation.arguments }
+        return .object(["url": .string("https://cdn.test/video.m3u8"), "parse": .integer(0)])
+    }
+    func destroy() async {}
+}
+private struct FongMiFlagsFactory: SpiderRuntimeFactory {
+    let runtime: FongMiFlagsRuntime
+    func makeRuntime(siteKey: String, limits: SpiderRuntimeLimits, host: SpiderHost) throws -> SpiderRuntime { runtime }
+}
+
 @MainActor final class SettingsRedesignTests: XCTestCase {
     func testSettingsIsTheSelectedSidebarSectionAndLocalQueriesStayIsolated() {
         let state = AppState(environment: nil)
@@ -435,11 +550,92 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
 
 
 @MainActor final class SettingsConfigurationRefreshTests: XCTestCase {
+    func testDepotRefreshPersistsSelectedChildForFutureRefresh() async throws {
+        let (root, db, _, state, transport) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let task = Task { await state.refreshActiveConfiguration() }
+        try await wait(transport)
+        await transport.release(body: Data(#"{"urls":[{"url":"https://child.invalid/config.json"}]}"#.utf8))
+        for _ in 0..<1000 {
+            if await transport.count == 2 { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let requests = await transport.count; XCTAssertEqual(requests, 2)
+        let body = Data(#"{"sites":[{"key":"fixture","name":"Fixture","type":1,"api":"./api"}]}"#.utf8)
+        await transport.release(body: body)
+        await task.value
+        let stored = try await db.activeConfiguration()
+        XCTAssertEqual(stored?.sourceValue, "https://child.invalid/config.json")
+        XCTAssertEqual(stored?.rawData, body)
+    }
+
+    func testInvalidReplacementKeepsLastStoredConfiguration() async throws {
+        let (root, db, record, state, transport) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let task = Task { await state.refreshActiveConfiguration() }
+        try await wait(transport)
+        await transport.release(body: Data(#"{"sites":[{"key":"broken","type":"invalid"}]}"#.utf8))
+        await task.value
+        let stored = try await db.activeConfiguration()
+        XCTAssertEqual(stored?.rawData, record.rawData)
+        XCTAssertEqual(stored?.updatedAt, record.updatedAt)
+        XCTAssertEqual(state.activeConfigurationRecord?.rawData, record.rawData)
+        XCTAssertNotNil(state.configurationRefreshMessage)
+    }
+
+
+    func testEmptyRefreshNeverReplacesPersistedOrActiveConfiguration() async throws {
+        for text in ["{}", #"{"sites":[],"lives":[]}"#, #"{"lives":[{}]}"#,
+                     #"{"lives":[{"name":"Empty","url":""}]}"#] {
+            let (root, db, record, state, transport) = try await fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let task = Task { await state.refreshActiveConfiguration() }
+            try await wait(transport)
+            await transport.release(body: Data(text.utf8))
+            await task.value
+            let stored = try await db.activeConfiguration()
+            XCTAssertEqual(stored?.rawData, record.rawData)
+            XCTAssertEqual(stored?.updatedAt, record.updatedAt)
+            XCTAssertEqual(state.activeConfigurationRecord?.id, record.id)
+            XCTAssertEqual(state.activeConfigurationRecord?.rawData, record.rawData)
+            XCTAssertTrue(state.configurationRefreshMessage?.contains("没有可用") == true)
+        }
+    }
+
+    func testStoredActivationUsesSameAdmissionAndRetainsDiagnosticsAfterRestart() throws {
+        for text in ["{}", #"{"lives":[{}]}"#] {
+            let record = StoredConfiguration(name: "Empty", sourceKind: .pasted, rawData: Data(text.utf8))
+            XCTAssertThrowsError(try AppState.configurationContent(for: record))
+        }
+        let data = Data(#"{"sites":[{"key":"fixture","name":"Fixture","type":3,"api":"csp_Test"}],"lives":[{}]}"#.utf8)
+        let record = StoredConfiguration(name: "Valid", sourceKind: .pasted, rawData: data)
+        XCTAssertEqual(try AppState.configurationContent(for: record).sites.count, 1)
+        XCTAssertEqual(try ConfigurationParser().parseWithDiagnostics(record.rawData).diagnostics.first?.path, "lives[0]")
+    }
+
+    func testEmptyLivePlaceholderRefreshKeepsRawSourceAndValidSites() async throws {
+        let (root, db, _, state, transport) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let body = Data(#"{"sites":[{"key":"fixture","name":"Fixture","type":"3","api":"csp_Test"}],"lives":[{}]}"#.utf8)
+        let task = Task { await state.refreshActiveConfiguration() }
+        try await wait(transport)
+        await transport.release(body: body)
+        await task.value
+        let stored = try await db.activeConfiguration()
+        XCTAssertEqual(stored?.rawData, body)
+        XCTAssertEqual(state.activeConfiguration?.sites.first?.type, 3)
+        XCTAssertEqual(state.activeConfiguration?.lives.count, 0)
+        let parsed = try ConfigurationParser().parseWithDiagnostics(body)
+        let summary = ConfigurationImportCapabilityAnalyzer.summary(configurationID: UUID(), configurationName: "Fixture",
+            configuration: parsed.configuration, baseURL: nil, androidBridgeUnavailable: true, diagnostics: parsed.diagnostics)
+        XCTAssertEqual(summary.diagnostics.first?.path, "lives[0]")
+    }
+
     private func fixture(timeout: TimeInterval = 30) async throws -> (URL, SQLiteStore, StoredConfiguration, AppState, SettingsSuspendedLiveHTTP) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SettingsConfiguration-\(UUID())")
         let db = try SQLiteStore(databaseURL: root.appendingPathComponent("test.sqlite"))
         let record = StoredConfiguration(name: "Fixture", sourceKind: .remote,
-            sourceValue: "https://fixture.invalid/config.json", rawData: Data("{}".utf8), isActive: true)
+            sourceValue: "https://fixture.invalid/config.json", baseURL: URL(string: "https://fixture.invalid/"), rawData: Data(#"{"sites":[{"key":"baseline","name":"Baseline","type":1,"api":"https://fixture.invalid/api"}]}"#.utf8), isActive: true)
         try await db.saveConfiguration(record)
         // Production state is loaded from SQLite. Compare against that persisted
         // baseline, since Date's reference-epoch conversion can round fractions.
@@ -483,7 +679,7 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
         for _ in 0..<5 { await Task.yield() }
         let count = await transport.count; XCTAssertEqual(count, 1)
         state.cancelConfigurationRefresh()
-        await transport.release(body: Data("{}".utf8)); await first.value; await second.value
+        await transport.release(body: Data(#"{"sites":[{"key":"baseline","name":"Baseline","type":1,"api":"https://fixture.invalid/api"}]}"#.utf8)); await first.value; await second.value
         XCTAssertNil(state.refreshingConfigurationID)
         XCTAssertNotNil(state.configurationRefreshMessage)
         let stored = try await db.activeConfiguration(); XCTAssertEqual(stored?.updatedAt, record.updatedAt)
@@ -506,6 +702,7 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
         let task = Task { await state.refreshActiveConfiguration() }
         try await wait(transport)
         await transport.release(body: record.rawData); await task.value
+        XCTAssertEqual(state.configurationRefreshMessage, L10n.string("settings.operation.unchanged", fallback: "Checked; no content changes"))
         XCTAssertNil(state.refreshingConfigurationID)
         XCTAssertFalse(state.isCommittingConfigurationRefresh)
         XCTAssertNotNil(state.configurationRefreshMessage)
@@ -514,7 +711,7 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
     func testSwitchMakesLateRefreshIneligible() async throws {
         let (root, db, record, state, transport) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }
-        var other = StoredConfiguration(name: "Other", sourceKind: .pasted, rawData: Data("{}".utf8))
+        var other = StoredConfiguration(name: "Other", sourceKind: .pasted, rawData: Data(#"{"sites":[{"key":"baseline","name":"Baseline","type":1,"api":"https://fixture.invalid/api"}]}"#.utf8))
         try await db.saveConfiguration(other)
         let task = Task { await state.refreshActiveConfiguration() }
         try await wait(transport)

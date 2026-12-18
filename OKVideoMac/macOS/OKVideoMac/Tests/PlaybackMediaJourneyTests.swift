@@ -32,13 +32,14 @@ import OKVideoPersistence
     }
     private struct Provider: SiteProvider {
         let site = SiteConfiguration(key: "media-journey", name: "Local media fixture", type: 1, api: "http://127.0.0.1")
-        let capability: SiteCapability = .standardJSON
+        var capability: SiteCapability = .standardJSON
         func home() async throws -> SiteHome { SiteHome(categories: [], recommendations: []) }
         func category(id: String, page: Int, filters: [String: String]) async throws -> VideoPage { VideoPage(items: [], pagination: Pagination(page: 1, pageCount: 1)) }
         func search(keyword: String, page: Int, quick: Bool) async throws -> VideoPage { try await category(id: keyword, page: page, filters: [:]) }
         func detail(id: String) async throws -> VideoDetail { throw AppError.site("unused fixture detail") }
         func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {
             SitePlaybackResult(url: episodeURL, needsParsing: false, flag: flag,
+                format: capability == .javaDexSpider ? "video/mp4" : nil,
                 validationPolicy: .playerAuthoritative)
         }
     }
@@ -50,12 +51,12 @@ import OKVideoPersistence
         }
         throw NSError(domain: "MediaJourney", code: 1, userInfo: [NSLocalizedDescriptionKey: label])
     }
-    private func fixture() async throws -> (AppState, AppEnvironment, NSWindow, String) {
+    private func fixture(provider: Provider = Provider()) async throws -> (AppState, AppEnvironment, NSWindow, String) {
         let base = try XCTUnwrap(ProcessInfo.processInfo.environment["OKVIDEO_JOURNEY_HTTP"])
         XCTAssertTrue(base.hasPrefix("http://127.0.0.1:"))
         let environment = try AppEnvironment.live(), state = AppState(environment: environment)
         let record = StoredConfiguration(name: "Media journey", sourceKind: .pasted, rawData: Data("{}".utf8))
-        state.seedCategoryHomeForTesting(record: record, provider: Provider(), home: SiteHome(categories: [], recommendations: []))
+        state.seedCategoryHomeForTesting(record: record, provider: provider, home: SiteHome(categories: [], recommendations: []))
         state.startPlaybackEventsForTesting()
         await state.setPlayerVolume(0)
         let host = NSHostingView(rootView: Surface(state: state))
@@ -64,7 +65,7 @@ import OKVideoPersistence
         NSApp.setActivationPolicy(.regular); NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
         state.setPlayerWindowKey(true)
-        for _ in 0..<60 where !window.isKeyWindow {
+        for _ in 0..<300 where !window.isKeyWindow {
             NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
             window.makeKeyAndOrderFront(nil)
             try await Task.sleep(nanoseconds: 180_000_000)
@@ -102,6 +103,443 @@ import OKVideoPersistence
     private func cleanup(_ state: AppState, _ environment: AppEnvironment, _ window: NSWindow) async {
         await state.closePlayer(); await state.shutdown()
         window.contentView = nil; window.close()
+    }
+
+
+    func testSeekReopensTheVerifiedMediaSessionAndPreservesPause() async throws {
+        guard let address = ProcessInfo.processInfo.environment["OKVIDEO_DEFERRED_SEEK_FIXTURE"] else {
+            throw XCTSkip("Requires the deferred-range media fixture")
+        }
+        let provider = Provider(capability: .javaDexSpider)
+        let (state, environment, window, _) = try await fixture(provider: provider)
+        do {
+            let source = PlaySource(name: "Fixture", episodes: [.init(name: "Movie", url: address)])
+            let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+                videoID: "deferred", title: "Fixture"), playSources: [source])
+            await state.startPlayback(detail: detail, source: source, episode: source.episodes[0])
+            try await wait("Sequential playback is eligible for a range recheck", seconds: 40) {
+                state.hasCurrentPlaybackStarted && state.playerSnapshot.canVerifySeekRange
+                    && state.playerSnapshot.isSeekable == false && state.playerSnapshot.position > 0
+            }
+            let prepared = try XCTUnwrap(state.preparedMediaForRecoveryForTesting?.url)
+            await state.togglePlayPause()
+            try await wait("Paused before verifying the range") { state.playerSnapshot.status == .paused }
+            await state.seek(to: 14)
+            try await wait("Same media is seekable at the paused target", seconds: 30) {
+                state.playerSnapshot.isSeekable == true && state.playerSnapshot.status == .paused
+                    && abs(state.playerSnapshot.position - 14) < 2
+            }
+            XCTAssertEqual(state.preparedMediaForRecoveryForTesting?.url, prepared)
+            let pausedPosition = state.playerSnapshot.position
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            XCTAssertEqual(state.playerSnapshot.status, .paused)
+            XCTAssertEqual(state.playerSnapshot.position, pausedPosition, accuracy: 0.1,
+                "Range reopening must not autoplay while the host restores tracks")
+            await state.togglePlayPause()
+            try await wait("Video continues after the verified seek") { state.playerSnapshot.position > 15 }
+            await state.closePlayer()
+            let history = try await environment.database.history()
+            let saved = try XCTUnwrap(history.first { $0.position >= 15 })
+            // The next load gets a fresh, unverified bridge session. Resume
+            // must request range capability before libmpv opens that session.
+            await state.startPlayback(detail: detail, source: source, episode: source.episodes[0],
+                origin: .history(saved), selectionRequest: .restoredEpisode)
+            try await wait("Fresh bridge session resumes the actual saved position", seconds: 40) {
+                state.hasCurrentPlaybackStarted && state.playerSnapshot.isSeekable == true
+                    && state.playerSnapshot.position >= saved.position - 1
+                    && state.playerSnapshot.position < saved.position + 8
+            }
+            await state.seek(to: 6)
+            try await wait("Resumed session can seek backwards") {
+                !state.playerSnapshot.isSeeking && state.playerSnapshot.position >= 5
+                    && state.playerSnapshot.position < 10
+            }
+        } catch {
+            await cleanup(state, environment, window)
+            throw error
+        }
+        await cleanup(state, environment, window)
+    }
+
+    func testEmptyAddressRetryUsesOriginalFileAndSwitchRejectsStaleSelection() async throws {
+        let env = try AppEnvironment.live(), state = AppState(environment: env)
+        let provider = EmptyAddressProvider()
+        let config = StoredConfiguration(name: "Stream fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        state.seedCategoryHomeForTesting(record: config, provider: provider, home: SiteHome(categories: [], recommendations: []))
+        let first = PlaySource(name: "First", episodes: [.init(name: "Edition A", url: "ref-a")])
+        let second = PlaySource(name: "Second", episodes: [.init(name: "Edition B", url: "ref-b"), .init(name: "Edition C", url: "ref-c")])
+        let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+            videoID: "fixture", title: "Fixture"), playSources: [first, second])
+        await state.startPlayback(detail: detail, source: first, episode: first.episodes[0])
+        XCTAssertTrue(state.hasEmptyPlaybackAddress)
+        XCTAssertTrue(state.canRetryCurrentPlayback)
+        XCTAssertEqual(state.emptyAddressAlternateSources, [second])
+        let initial = state.playbackPresentationID
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.calls, ["First/ref-a", "First/ref-a"])
+        let retry = state.playbackPresentationID
+        XCTAssertNotEqual(initial, retry)
+        await state.switchEmptyAddressSource(second, episode: second.episodes[1], requestID: initial)
+        XCTAssertEqual(provider.calls.count, 2)
+        await state.switchEmptyAddressSource(second, episode: second.episodes[1], requestID: retry)
+        XCTAssertEqual(provider.calls, ["First/ref-a", "First/ref-a", "Second/ref-c"])
+        await state.closePlayer(); XCTAssertFalse(state.hasEmptyPlaybackAddress)
+        await state.shutdown()
+    }
+
+    func testManualBridgeRetryRefreshesOnlyTheOriginalFileAndRejectsAnAmbiguousEdition() async throws {
+        let env = try AppEnvironment.live(), state = AppState(environment: env)
+        let provider = EmptyAddressProvider(capability: .javaDexSpider)
+        let config = StoredConfiguration(name: "Retry fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        state.seedCategoryHomeForTesting(record: config, provider: provider, home: SiteHome(categories: [], recommendations: []))
+        let old = PlaySource(name: "Original", episodes: [.init(name: "Edition", url: "expired-locator")])
+        let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+            videoID: "returned-id", title: "Fixture"), playSources: [old], detailRequestID: "requested-id")
+        var fresh = detail
+        fresh.playSources = [.init(name: old.name, episodes: [.init(name: "Edition", url: "fresh-locator")])]
+        provider.currentDetail = fresh
+        await state.startPlayback(detail: detail, source: old, episode: old.episodes[0])
+        XCTAssertTrue(provider.detailRequests.isEmpty)
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.detailRequests, ["requested-id"])
+        XCTAssertEqual(provider.calls, ["Original/expired-locator", "Original/fresh-locator"])
+        fresh.playSources[0].episodes = [.init(name: "Edition", url: "next-a"), .init(name: "Edition", url: "next-b")]
+        provider.currentDetail = fresh
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.calls.count, 2)
+        XCTAssertEqual(provider.detailRequests, ["requested-id", "requested-id"])
+        await state.closePlayer()
+        await state.shutdown()
+    }
+
+    func testRetryIdentifiedFileWhenItDisappearsFromTheCatalog() async throws {
+        let env = try AppEnvironment.live(), state = AppState(environment: env)
+        let provider = EmptyAddressProvider(capability: .javaDexSpider)
+        let config = StoredConfiguration(name: "Selection fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        state.seedCategoryHomeForTesting(record: config, provider: provider, home: SiteHome(categories: [], recommendations: []))
+        let file = OriginalMediaResource(provider: "quark", shareID: "fixture", fileID: "original", provenance: "provider-metadata")
+        let original = PlayEpisode(name: "Feature", url: "selected-episode", originalResource: file)
+        let route = PlaySource(name: "Original", episodes: [original])
+        let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+            videoID: "feature", title: "Fixture"), playSources: [route])
+        var otherFile = file
+        otherFile.fileID = "another-edition"
+        let replacement = PlayEpisode(name: original.name, url: "different-episode", originalResource: otherFile)
+        var latest = detail
+        latest.playSources = [PlaySource(name: route.name, episodes: [replacement])]
+        provider.currentDetail = latest
+        await state.startPlayback(detail: detail, source: route, episode: original)
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.calls, ["Original/selected-episode", "Original/selected-episode"])
+        XCTAssertTrue(provider.detailRequests.isEmpty)
+        XCTAssertTrue(state.hasEmptyPlaybackAddress)
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.detailRequests, ["feature"])
+        XCTAssertEqual(provider.calls.count, 2)
+        latest.playSources[0].episodes = [PlayEpisode(name: original.name, url: "rotated-episode", originalResource: file)]
+        provider.currentDetail = latest
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.calls.last, "Original/rotated-episode")
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(Array(provider.calls.suffix(2)), ["Original/rotated-episode", "Original/rotated-episode"])
+        XCTAssertEqual(provider.detailRequests.count, 2)
+        await state.closePlayer()
+        await state.shutdown()
+    }
+
+    func testRetryAfterEmptyAddressStartsTheSelectedMedia() async throws {
+        let (state, environment, window, base) = try await fixture()
+        do {
+            let provider = EmptyAddressProvider(capability: .javaDexSpider)
+            provider.recoveredMedia = base + "/legacy.mp4"
+            let config = StoredConfiguration(name: "Retry fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+            state.seedCategoryHomeForTesting(record: config, provider: provider, home: SiteHome(categories: [], recommendations: []))
+            let file = OriginalMediaResource(provider: "quark", shareID: "fixture", fileID: "original", provenance: "provider-metadata")
+            let episode = PlayEpisode(name: "Feature", url: "selected-episode", originalResource: file)
+            let route = PlaySource(name: "Original", episodes: [episode])
+            let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+                videoID: "feature", title: "Fixture"), playSources: [route])
+            await state.startPlayback(detail: detail, source: route, episode: episode)
+            XCTAssertTrue(state.hasEmptyPlaybackAddress)
+            await state.retryCurrentPlayback()
+            try await wait("The selected media starts after retry") {
+                state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.3
+            }
+            XCTAssertEqual(provider.calls, ["Original/selected-episode", "Original/selected-episode"])
+            XCTAssertTrue(provider.detailRequests.isEmpty)
+            XCTAssertFalse(state.hasEmptyPlaybackAddress)
+            await cleanup(state, environment, window)
+        } catch {
+            await cleanup(state, environment, window)
+            throw error
+        }
+    }
+
+    func testReopenOriginalFileUsesTheLocatorFromTheFreshDetailOnce() async throws {
+        let environment = try AppEnvironment.live(), state = AppState(environment: environment)
+        let provider = EmptyAddressProvider(capability: .javaDexSpider)
+        let config = StoredConfiguration(name: "History fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        state.seedCategoryHomeForTesting(record: config, provider: provider, home: try await provider.home())
+        let file = OriginalMediaResource(provider: "quark", shareID: "fixture", fileID: "original", provenance: "provider-metadata")
+        let episode = PlayEpisode(name: "Feature", url: "fresh-episode", originalResource: file)
+        let route = PlaySource(name: "Original", episodes: [episode])
+        provider.currentDetail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+            videoID: "feature", title: "Fixture"), playSources: [route])
+        let saved = HistoryRecord(configurationID: config.id, siteKey: provider.site.key, videoID: "feature",
+            title: "Fixture", sourceName: route.name, episodeName: episode.name,
+            playbackReference: .init(sourceIdentity: "line", resourceIdentity: "file", originalResource: file),
+            position: 0, duration: 0)
+        state.requestHistoryPlayback(saved)
+        try await wait("Restore completes") { state.historyPlaybackLoadingID == nil }
+        XCTAssertEqual(provider.detailRequests, ["feature"])
+        XCTAssertEqual(provider.calls, ["Original/fresh-episode"])
+        XCTAssertTrue(state.hasEmptyPlaybackAddress)
+        await state.retryCurrentPlayback()
+        XCTAssertEqual(provider.detailRequests, ["feature"])
+        XCTAssertEqual(provider.calls, ["Original/fresh-episode", "Original/fresh-episode"])
+        await state.closePlayer()
+        await state.shutdown()
+    }
+
+    func testFailedHistoryChoiceCanRetryAndDeduplicatesOnlyWhileLoading() async throws {
+        let environment = try AppEnvironment.live(), state = AppState(environment: environment)
+        let provider = EmptyAddressProvider(capability: .javaDexSpider)
+        provider.playerFailure = AppError.site("Synthetic media gateway failure")
+        let config = StoredConfiguration(name: "History retry fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        state.seedCategoryHomeForTesting(record: config, provider: provider, home: try await provider.home())
+        let episode = PlayEpisode(name: "Feature.mp4", url: "selected-file")
+        let source = PlaySource(name: "Original", episodes: [episode])
+        provider.currentDetail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: provider.site.name,
+            videoID: "feature", title: "Fixture"), playSources: [source])
+        let saved = HistoryRecord(configurationID: config.id, siteKey: provider.site.key, videoID: "feature",
+            title: "Fixture", sourceName: source.name, episodeName: episode.name, position: 30, duration: 300)
+        state.requestHistoryPlayback(saved)
+        try await wait("History offers the unverified file for confirmation") { state.hasHistoryPlaybackChoices }
+        let firstRequest = try XCTUnwrap(state.playerWindowCommand?.requestID)
+        state.chooseHistoryPlayback(try XCTUnwrap(state.historyPlaybackChoices.first?.id))
+        try await wait("Selected file fails") { state.canRetryHistoryPlayback }
+        XCTAssertNil(state.historyPlaybackLoadingID, "A completed failed choice must release its loading ownership")
+        XCTAssertEqual(provider.calls, ["Original/selected-file"])
+        let detailsBeforeRetry = provider.detailRequests
+        state.retryHistoryPlayback()
+        let retryRequest = try XCTUnwrap(state.playerWindowCommand?.requestID)
+        XCTAssertNotEqual(retryRequest, firstRequest, "Retry must start a fresh restore instead of focusing the failed request")
+        state.retryHistoryPlayback()
+        XCTAssertEqual(state.playerWindowCommand?.requestID, retryRequest, "A repeated click must not create concurrent restores")
+        try await wait("Retry refreshes the original detail and offers a choice") { state.hasHistoryPlaybackChoices }
+        XCTAssertEqual(provider.detailRequests, detailsBeforeRetry + ["feature"], "Retry must refresh once despite repeated clicks")
+        state.chooseHistoryPlayback(try XCTUnwrap(state.historyPlaybackChoices.first?.id))
+        try await wait("The same confirmed file is requested again") { provider.calls.count == 2 && state.canRetryHistoryPlayback }
+        XCTAssertEqual(provider.calls, ["Original/selected-file", "Original/selected-file"])
+        XCTAssertNil(state.historyPlaybackLoadingID)
+        await state.closePlayer()
+        await state.shutdown()
+    }
+
+    private final class EmptyAddressProvider: SiteProvider {
+        let site = SiteConfiguration(key: "empty-address", name: "Fixture", type: 1, api: "fixture")
+        let capability: SiteCapability
+        init(capability: SiteCapability = .standardJSON) { self.capability = capability }
+        var currentDetail: VideoDetail?
+        var recoveredMedia: String?
+        var playerFailure: Error?
+        var detailRequests: [String] = []
+        var calls: [String] = []
+        func home() async throws -> SiteHome { .init(categories: [], recommendations: []) }
+        func category(id: String, page: Int, filters: [String: String]) async throws -> VideoPage { .init(items: [], pagination: .init(page: 1, pageCount: 1)) }
+        func search(keyword: String, page: Int, quick: Bool) async throws -> VideoPage { try await category(id: keyword, page: page, filters: [:]) }
+        func detail(id: String) async throws -> VideoDetail {
+            detailRequests.append(id)
+            guard let currentDetail else { throw AppError.site("Unexpected detail lookup") }
+            return currentDetail
+        }
+        func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {
+            calls.append("\(flag)/\(episodeURL)")
+            if let playerFailure { throw playerFailure }
+            if calls.count == 2, let recoveredMedia {
+                return SitePlaybackResult(url: recoveredMedia, needsParsing: false, flag: flag, validationPolicy: .playerAuthoritative)
+            }
+            throw ProviderPlaybackError.emptyAddress
+        }
+    }
+
+    private final class RecoveryProvider: SiteProvider {
+        let site = SiteConfiguration(key: "recovery-fixture", name: "Recovery fixture", type: 1, api: "http://127.0.0.1")
+        let capability: SiteCapability = .standardJSON
+        let url: String, reference: PlaybackResourceReference
+        var refreshes = 0
+        init(url: String, configuration: UUID) {
+            self.url = url
+            reference = .init(configurationIdentity: configuration.uuidString.lowercased(), siteIdentity: site.key,
+                providerKind: "synthetic-recovery", providerVersion: 1, stableResourceLocator: "episode-1",
+                sourceIdentity: "source-1", episodeIdentity: "episode-1", stability: .providerReplay)
+        }
+        func home() async throws -> SiteHome { .init(categories: [], recommendations: []) }
+        func category(id: String, page: Int, filters: [String: String]) async throws -> VideoPage { .init(items: [], pagination: .init(page: 1, pageCount: 1)) }
+        func search(keyword: String, page: Int, quick: Bool) async throws -> VideoPage { try await category(id: keyword, page: page, filters: [:]) }
+        func detail(id: String) async throws -> VideoDetail { throw AppError.site("Not needed") }
+        func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {
+            .init(url: url, needsParsing: false, flag: flag, validationPolicy: .playerAuthoritative, resourceReference: reference)
+        }
+        func acceptsPlaybackResourceReference(_ value: PlaybackResourceReference) -> Bool { value == reference }
+        func refreshPlayback(_ request: PlaybackRefreshRequest) async throws -> RefreshedSitePlayback {
+            guard request.providerResourceReference == reference else { throw AppError.site("Wrong recovery resource") }
+            refreshes += 1
+            let source = PlaySource(name: "Fixture", episodes: [.init(name: "Episode", url: "episode-1")])
+            let detail = VideoDetail(summary: .init(siteKey: site.key, siteName: "Fixture", videoID: "fixture", title: "Fixture"), playSources: [source])
+            return .init(detail: detail, source: source, episode: source.episodes[0],
+                playbackResult: try await player(flag: source.name, episodeURL: source.episodes[0].url))
+        }
+    }
+    private func recoveryBridgeMedia(_ base: String, file: String) async throws -> String {
+        let client = URLSessionHTTPClient.isolatedLoopback()
+        func post(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
+            let result = try await client.send(.init(url: URL(string: "http://127.0.0.1:19978" + path)!, method: .post,
+                headers: ["Content-Type": "application/json"], body: try JSONSerialization.data(withJSONObject: body), retryPolicy: .none))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: result.body) as? [String: Any])
+        }
+        let token = try await post("/v1/source-network", ["configurationID": UUID().uuidString,
+            "hosts": ["fixture.invalid=10.0.2.2"], "networkPolicy": ["headers": [["host": "fixture.invalid", "header": ["X-Captured": "fixture"]]]]])
+        let port = try XCTUnwrap(URL(string: base)?.port)
+        let value = try await post("/v1/media-network", ["url": "http://fixture.invalid:\(port)/" + file,
+            "headers": [:], "sourceNetworkToken": try XCTUnwrap(token["token"] as? String),
+            "policy": Data(#"{"version":1,"enabled":false}"#.utf8).base64EncodedString()])
+        return "http://127.0.0.1:19978" + (try XCTUnwrap(value["path"] as? String))
+    }
+    func testRealBridgeRecoveryRetainsPositionPauseTracksAndSpeed() async throws {
+        for code in [503, 403] {
+            let (state, environment, window, base) = try await fixture()
+            do {
+                let url = try await recoveryBridgeMedia(base, file: code == 503 ? "legacy.mp4" : "legacy.mkv")
+                let record = StoredConfiguration(name: "Recovery fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+                let provider = RecoveryProvider(url: url, configuration: record.id)
+                state.seedCategoryHomeForTesting(record: record, provider: provider, home: try await provider.home())
+                let source = PlaySource(name: "Fixture", episodes: [.init(name: "Episode", url: "episode-1")])
+                let detail = VideoDetail(summary: .init(siteKey: provider.site.key, siteName: "Fixture", videoID: "fixture", title: "Fixture"), playSources: [source])
+                await state.startPlayback(detail: detail, source: source, episode: source.episodes[0])
+                try await wait("Decoded original bridge stream") { state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.4 }
+                await state.seek(to: 4)
+                try await wait("Confirmed seek before failure") { abs(state.playerSnapshot.position - 4) < 1 && !state.playerSnapshot.isSeeking }
+                await state.togglePlayPause()
+                try await wait("Paused checkpoint") { state.playerSnapshot.status == .paused }
+                await state.setPlayerSpeed(1.5)
+                try await wait("Speed checkpoint") { abs(state.playerSnapshot.speed - 1.5) < 0.01 }
+                let position = state.playerSnapshot.position
+                let oldAudio = state.playerSnapshot.tracks.first { $0.type == .audio && $0.isSelected }
+                let prepared = try XCTUnwrap(state.preparedMediaForRecoveryForTesting)
+                var fail = URLRequest(url: URL(string: base + "/control/fail-next/\(code)")!); fail.httpMethod = "POST"
+                _ = try await URLSession.shared.data(for: fail)
+                var range = URLRequest(url: prepared.url); range.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+                let (_, failed) = try await URLSession.shared.data(for: range)
+                XCTAssertEqual((failed as? HTTPURLResponse)?.statusCode, code)
+                // Inject only the native end-file notification. Failure evidence,
+                // recovery decisions, media requests, decoder and render surface
+                // are the production paths using the real original engine.
+                state.failLongRecoveryForTesting()
+                try await wait("Recovery finishes at decoded paused checkpoint", seconds: 35) {
+                    !state.longRecoveryPendingForTesting && state.playerSnapshot.status == .paused
+                        && abs(state.playerSnapshot.position - position) < 0.5 && state.playerSnapshot.videoWidth > 0
+                }
+                XCTAssertEqual(state.playbackResolutionState, .playing)
+                XCTAssertEqual(provider.refreshes, code == 403 ? 1 : 0)
+                XCTAssertEqual(state.playerSnapshot.speed, 1.5, accuracy: 0.01)
+                XCTAssertEqual(state.playerSnapshot.tracks.first { $0.type == .audio && $0.isSelected }?.language, oldAudio?.language)
+                await state.togglePlayPause()
+                try await wait("Restored decoder advances") { state.playerSnapshot.position > position + 0.4 }
+                await cleanup(state, environment, window)
+            } catch { await cleanup(state, environment, window); throw error }
+        }
+    }
+
+    private struct PushProvider: SiteProvider {
+        let site = SiteConfiguration(key: "push_agent", name: "Synthetic push receiver", type: 1, api: "http://127.0.0.1")
+        let capability: SiteCapability = .standardJSON
+        let base: String
+        func home() async throws -> SiteHome { SiteHome(categories: [], recommendations: []) }
+        func category(id: String, page: Int, filters: [String: String]) async throws -> VideoPage { VideoPage(items: [], pagination: Pagination(page: 1, pageCount: 1)) }
+        func search(keyword: String, page: Int, quick: Bool) async throws -> VideoPage { try await category(id: keyword, page: page, filters: [:]) }
+        func detail(id: String) async throws -> VideoDetail {
+            guard id == "https://share.fixture.invalid/opaque" else { throw AppError.site("Unexpected share input") }
+            try await Task.sleep(nanoseconds: 80_000_000)
+            return VideoDetail(summary: VideoSummary(siteKey: site.key, siteName: site.name, videoID: "resolved", title: "Push journey"),
+                playSources: [PlaySource(name: "Fixture", episodes: [PlayEpisode(name: "Episode", url: base + "/legacy.mp4")])])
+        }
+        func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {
+            SitePlaybackResult(url: episodeURL, needsParsing: false, flag: flag, validationPolicy: .playerAuthoritative)
+        }
+    }
+
+    func testWebPlayerSDKControlsRealPlaybackAndIsolatesConfigurations() async throws {
+        let (state, environment, window, base) = try await fixture()
+        do {
+            let site = try ConfigurationParser().parse(Data(#"{"sites":[{"key":"home","name":"Synthetic home","type":3,"api":"csp_Arbitrary","homePage":"https://home.fixture.invalid/page"}]}"#.utf8)).sites[0]
+            let receiver = PushProvider(base: base)
+            let record = StoredConfiguration(name: "SDK journey", sourceKind: .pasted, rawData: Data("{}".utf8))
+            state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: site), home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
+            let session = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor))
+            defer { session.close() }
+            _ = try await session.invoke("pan.play", ["url": "https://share.fixture.invalid/opaque"])
+            try await wait("SDK real player decodes") { state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.6 }
+            let status = try await session.invoke("player.status", [:]) as! [String: Any]
+            let body = try XCTUnwrap(status["body"] as? [String: Any])
+            XCTAssertEqual(body["state"] as? Int, 3)
+            XCTAssertGreaterThan(body["position"] as? Int64 ?? 0, 400)
+            XCTAssertEqual(body["url"] as? String, base + "/legacy.mp4")
+            _ = try await session.invoke("player.control", ["action": "pause"])
+            try await wait("SDK pauses native player") { state.playerSnapshot.status == .paused }
+            _ = try await session.invoke("player.control", ["action": "pause"])
+            XCTAssertEqual(state.playerSnapshot.status, .paused, "Repeated pause must not toggle to play")
+            let paused = try await session.invoke("player.status", [:]) as! [String: Any]
+            XCTAssertEqual((paused["body"] as? [String: Any])?["state"] as? Int, 2)
+            _ = try await session.invoke("player.control", ["action": "play"])
+            _ = try await session.invoke("player.control", ["action": "play"])
+            try await wait("SDK resumes native player") { state.playerSnapshot.status == .playing }
+            try await wait("Native timeline advances before replay") { state.playerSnapshot.position > 2 }
+            _ = try await session.invoke("player.control", ["action": "replay"])
+            try await wait("SDK replay produces a new decoded stream") { state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.1 }
+            XCTAssertLessThan(state.playerSnapshot.position, 1.5, "Replay starts at the beginning")
+            for action in ["next", "prev"] {
+                do { _ = try await session.invoke("player.control", ["action": action]); XCTFail("Single episode has no neighbor") }
+                catch { XCTAssertTrue(error is AppError) }
+            }
+            let foreign = StoredConfiguration(name: "Other configuration", sourceKind: .pasted, rawData: Data("{}".utf8))
+            state.seedCategoryHomeForTesting(record: foreign, provider: UnsupportedSiteProvider(site: site), home: SiteHome(categories: [], recommendations: []))
+            let other = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor)); defer { other.close() }
+            let hidden = try await other.invoke("player.status", [:]) as! [String: Any]
+            XCTAssertTrue((hidden["body"] as? [String: Any])?.isEmpty == true)
+            do { _ = try await other.invoke("player.control", ["action": "stop"]); XCTFail("Another configuration cannot control this player") }
+            catch { XCTAssertTrue(error is AppError) }
+            state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: site), home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
+            let restored = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor)); defer { restored.close() }
+            _ = try await restored.invoke("player.control", ["action": "stop"])
+            let stopped = try await restored.invoke("player.status", [:]) as! [String: Any]
+            XCTAssertTrue((stopped["body"] as? [String: Any])?.isEmpty == true)
+            await cleanup(state, environment, window)
+        } catch { await cleanup(state, environment, window); throw error }
+    }
+
+    func testWebPanHandoffDecodesAfterOriginatingSessionCloses() async throws {
+        let (state, environment, window, base) = try await fixture()
+        do {
+            let site = try ConfigurationParser().parse(Data(#"{"sites":[{"key":"home","name":"Synthetic home","type":3,"api":"csp_Arbitrary","homePage":"https://home.fixture.invalid/page"}]}"#.utf8)).sites[0]
+            let receiver = PushProvider(base: base)
+            let record = StoredConfiguration(name: "Push journey", sourceKind: .pasted, rawData: Data("{}".utf8))
+            state.seedCategoryHomeForTesting(record: record, provider: UnsupportedSiteProvider(site: site), home: SiteHome(categories: [], recommendations: []), additionalProviders: [receiver.site.key: receiver])
+            let session = try state.makeWebHomeSession(XCTUnwrap(state.webHomeDescriptor))
+            _ = try await session.invoke("pan.play", ["url": "PuSh://https://share.fixture.invalid/opaque", "title": "Push journey"])
+            session.close()
+            try await wait("Push receiver resolves and the real player decodes after web disposal") {
+                state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.4
+            }
+            XCTAssertEqual(state.selectedDetail?.summary.siteKey, "push_agent")
+            let stages = try XCTUnwrap(state.playbackDiagnosticRecordsForTesting.last).events.map(\.stage)
+            XCTAssertTrue(stages.contains(.firstFrame)); XCTAssertTrue(stages.contains(.resolved))
+            await state.togglePlayPause()
+            try await wait("Pause reaches native player after push handoff") { state.playerSnapshot.status == .paused }
+            await state.closePlayer(); state.dismissDetail()
+            XCTAssertFalse(state.isDetailPagePresented)
+            await cleanup(state, environment, window)
+        } catch { await cleanup(state, environment, window); throw error }
     }
 
     func testCompactPlayerActualRenderPreviews() async throws {
@@ -556,6 +994,16 @@ import OKVideoPersistence
             try await wait("Last operation owns exact playback") { state.playerSnapshotState.requestedSeek?.phase == .completed }
             XCTAssertEqual(state.playerSnapshotState.requestedSeek?.target, 50.125)
             XCTAssertLessThan(abs(state.playerSnapshot.position - 50.125), 0.6)
+            XCTAssertNil(state.playerSnapshotState.pendingSeekTarget)
+            await state.togglePlayPause()
+            try await wait("Paused before consecutive relative seeks") { state.playerSnapshot.status == .paused }
+            let relativeStart = state.playerSnapshot.position
+            for offset in [30.0, 30, -10] { await state.seek(by: offset) }
+            try await wait("Relative commands retain their cumulative destination") {
+                state.playerSnapshotState.requestedSeek?.phase == .completed
+            }
+            XCTAssertEqual(state.playerSnapshot.position, relativeStart + 50, accuracy: 0.6)
+            XCTAssertEqual(state.playerSnapshot.status, .paused)
             XCTAssertNil(state.playerSnapshotState.pendingSeekTarget)
             await state.seek(to: 220)
             await state.closePlayer()

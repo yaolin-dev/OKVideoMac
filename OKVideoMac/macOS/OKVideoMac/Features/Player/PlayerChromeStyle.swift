@@ -82,3 +82,31 @@ struct PlayerPanelButtonStyle: ButtonStyle {
         }
     }
 }
+
+/// Match the configuration page's full-width disclosure label. The native
+/// chevron and the label button own separate hit regions, so one click cannot
+/// toggle twice. Reuse the player button style for hover and keyboard feedback.
+struct PlayerDisclosureGroup<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+    @State private var isExpanded = false
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded, content: content) {
+            Button { isExpanded.toggle() } label: {
+                Text(title)
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlayerPanelButtonStyle())
+            .playerPresentationProbe("disclosure-label")
+        }
+        .playerPresentationProbe("disclosure-group")
+    }
+}

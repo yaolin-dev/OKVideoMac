@@ -287,3 +287,161 @@ import OKVideoCore
         }
     }
 }
+
+
+@MainActor final class PlayerViewportNativeTests: XCTestCase {
+    private func wait(_ stage: String = "native state", _ predicate: () -> Bool) async throws {
+        for _ in 0..<500 {
+            if predicate() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        throw NSError(domain: "ViewportTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Native display did not settle: \(stage)"])
+    }
+
+    func testViewportChoiceSurvivesClosedPlayerRecreationAndRestart() async throws {
+        let suite = "Viewport.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = PlayerLifecycleController(mode: .fullDestroy, hardwareDefaults: defaults)
+        await controller.closeAfterPlayback(requestID: UUID())
+        XCTAssertNil(controller.renderPlayer)
+        try await controller.setViewport(.init(contentMode: .fill))
+        let recreated = try await controller.prepareForPlayback(requestID: UUID())
+        let fill = await recreated.diagnosticPropertyForTesting("panscan")
+        XCTAssertEqual(Double(fill ?? ""), 1)
+        await controller.shutdown()
+        let restarted = PlayerLifecycleController(mode: .fullDestroy, hardwareDefaults: defaults)
+        XCTAssertEqual(restarted.rememberedViewport.contentMode, .fill)
+        let initial = await restarted.renderPlayer?.diagnosticPropertyForTesting("panscan")
+        XCTAssertEqual(Double(initial ?? ""), 1)
+        try await restarted.setViewport(.init())
+        await restarted.shutdown()
+        defaults.removeObject(forKey: PlayerLifecycleController.contentModeKey)
+    }
+
+    func testLatestViewportWinsWhileEarlierCommandIsSuspended() async throws {
+        let controller = PlayerLifecycleController(mode: .fullDestroy)
+        var release: CheckedContinuation<Void, Never>?
+        controller.viewportCommandSuspensionForTesting = {
+            controller.viewportCommandSuspensionForTesting = nil
+            await withCheckedContinuation { release = $0 }
+        }
+        let first = Task { try await controller.setViewport(.init(contentMode: .fill, aspectRatio: "4:3")) }
+        try await wait { release != nil }
+        let last = Task { try await controller.setViewport(.init()) }
+        try await wait { controller.rememberedViewport == PlayerViewport() }
+        release?.resume()
+        try await first.value; try await last.value
+        let panscan = await controller.renderPlayer?.diagnosticPropertyForTesting("panscan")
+        let ratio = await controller.renderPlayer?.diagnosticPropertyForTesting("video-aspect-override")
+        XCTAssertEqual(Double(panscan ?? ""), 0)
+        XCTAssertEqual(Double(ratio ?? ""), -1)
+        await controller.shutdown()
+    }
+
+    private func capture(_ surface: MPVOpenGLView) async throws -> NSBitmapImageRep {
+        var image: NSBitmapImageRep?
+        surface.captureFrameForTesting = { image = $0 }
+        surface.needsDisplay = true
+        try await wait { image != nil }
+        return try XCTUnwrap(image)
+    }
+
+    private func bounds(_ bitmap: NSBitmapImageRep, white: Bool) throws -> CGRect {
+        let data = try XCTUnwrap(bitmap.bitmapData)
+        var x0 = bitmap.pixelsWide, y0 = bitmap.pixelsHigh, x1 = -1, y1 = -1
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+                let i = y * bitmap.bytesPerRow + x * 4
+                let matches = white ? (data[i] > 220 && data[i+1] > 220 && data[i+2] > 220)
+                    : (Int(data[i]) + Int(data[i+1]) + Int(data[i+2]) > 90)
+                if matches { x0 = min(x0,x); y0 = min(y0,y); x1 = max(x1,x); y1 = max(y1,y) }
+            }
+        }
+        XCTAssertGreaterThan(x1,x0); XCTAssertGreaterThan(y1,y0)
+        return CGRect(x: x0, y: y0, width: x1-x0+2, height: y1-y0+2)
+    }
+
+    func testNativeFitAndFillPreserveCirclesAcrossMediaAndViewportChanges() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["OKVIDEO_VIEWPORT_FIXTURES"] else {
+            throw XCTSkip("Requires synthetic display fixtures")
+        }
+        let controller = PlayerLifecycleController(mode: .fullDestroy)
+        let player = try controller.prepareForPlaybackForViewportTest()
+        var ready = false, latest = PlayerSnapshot()
+        let reader = Task { @MainActor in
+            for await event in controller.events { if case .snapshot(let value, _) = event { latest = value } }
+        }
+        let window = NSWindow(contentRect: .init(x: 80, y: 100, width: 640, height: 360), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.level = .floating
+        let surface = MPVOpenGLView(player: player, onError: { XCTFail($0.localizedDescription) }, onSurfaceReady: { _ in ready = true }, onSurfaceUnavailable: { _ in })
+        window.contentView = surface
+        NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+        do {
+            try await wait { ready }
+            let cases: [(String,Double)] = [("wide",16.0/9), ("classic",4.0/3), ("cinema",2.4), ("portrait",9.0/16), ("sar",4.0/3), ("rotated",9.0/16)]
+            for (name, ratio) in cases {
+                let request = UUID()
+                let media = ResolvedMedia(url: URL(fileURLWithPath: directory).appendingPathComponent(name+".mp4"), headers: [:], siteKey: "viewport-fixture", sourceName: "Synthetic", episodeName: name)
+                try await controller.load(media, startPosition: nil, requestID: request)
+                try await wait("\(name) display dimensions") { latest.videoWidth > 0 && abs(Double(latest.videoWidth)/Double(max(1,latest.videoHeight))-ratio) < 0.02 }
+                if name == "rotated" {
+                    let remainingRotation = await player.diagnosticPropertyForTesting("video-out-params/rotate")
+                    XCTAssertEqual(remainingRotation, "90", "Exercise rotation performed by the GPU output")
+                }
+                try await controller.pause()
+                let retainedFill = await player.diagnosticPropertyForTesting("panscan")
+                XCTAssertEqual(Double(retainedFill ?? ""), name == "wide" ? 0 : 1, "Content mode must survive episode/source loads")
+                for (mode,size) in [(PlayerContentMode.fit, NSSize(width:640,height:360)), (.fill, NSSize(width:640,height:360)), (.fill, NSSize(width:480,height:480)), (.fit, NSSize(width:480,height:480))] {
+                    window.setContentSize(size)
+                    try await controller.setViewport(.init(contentMode: mode))
+                    try await Task.sleep(nanoseconds: 180_000_000)
+                    let image = try await capture(surface)
+                    let circle = try bounds(image, white: true)
+                    XCTAssertEqual(circle.width/circle.height, 1, accuracy: 0.10, "\(name) \(mode): circle must remain round")
+                    let visible = try bounds(image, white: false)
+                    if mode == .fill {
+                        XCTAssertEqual(visible.width, CGFloat(image.pixelsWide), accuracy: 5)
+                        XCTAssertEqual(visible.height, CGFloat(image.pixelsHigh), accuracy: 5)
+                    } else {
+                        XCTAssertEqual(visible.width/visible.height, ratio, accuracy: 0.025)
+                    }
+                    XCTAssertEqual(window.contentView?.bounds.size, size, "Display mode must not resize the window")
+                    let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                    try png.write(to: URL(fileURLWithPath: directory).appendingPathComponent("\(name)-\(mode.rawValue)-\(Int(size.width)).png"))
+                }
+                try await controller.setViewport(.init(contentMode: .fill))
+            }
+            // An explicit correction remains available; selecting normal fit
+            // restores both the source ratio and the complete image.
+            try await controller.load(ResolvedMedia(url: URL(fileURLWithPath: directory).appendingPathComponent("wide.mp4"), headers: [:], siteKey: "viewport-fixture", sourceName: "Synthetic", episodeName: "Wide"), startPosition: nil, requestID: UUID())
+            try await controller.setAspectRatio("4:3")
+            try await wait { abs(Double(latest.videoWidth)/Double(max(1,latest.videoHeight))-4.0/3) < 0.02 }
+            try await controller.setViewport(.init())
+            try await wait { abs(Double(latest.videoWidth)/Double(max(1,latest.videoHeight))-16.0/9) < 0.02 }
+            // The render surface used by picture-in-picture can be reparented
+            // without losing fitting or recreating the playback engine.
+            let small = NSWindow(contentRect: .init(x: 760, y: 100, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+            small.isReleasedWhenClosed = false
+            surface.removeFromSuperview(); window.contentView = nil
+            small.contentView = surface; small.makeKeyAndOrderFront(nil)
+            surface.setPictureInPicturePresentation(true)
+            try await controller.setViewport(.init(contentMode: .fill))
+            try await Task.sleep(nanoseconds: 180_000_000)
+            let reparented = try await capture(surface)
+            let round = try bounds(reparented, white: true)
+            XCTAssertEqual(round.width/round.height, 1, accuracy: 0.10)
+            XCTAssertTrue(controller.renderPlayer === player)
+            surface.setPictureInPicturePresentation(false)
+            surface.removeFromSuperview(); small.contentView = nil; small.close()
+            window.contentView = surface
+            reader.cancel(); window.close(); await controller.shutdown()
+        } catch { reader.cancel(); window.close(); await controller.shutdown(); throw error }
+    }
+}
+
+private extension PlayerLifecycleController {
+    func prepareForPlaybackForViewportTest() throws -> MPVPlayerClient {
+        try XCTUnwrap(renderPlayer, "The bundled original engine must be available")
+    }
+}

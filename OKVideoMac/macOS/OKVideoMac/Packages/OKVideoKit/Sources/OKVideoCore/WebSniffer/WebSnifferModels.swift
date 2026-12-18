@@ -9,6 +9,7 @@ public struct WebSniffRequest: Equatable, Sendable {
     public var timeout: TimeInterval
     public var debugVisible: Bool
     public var allowsPrivateNetworkAccess: Bool
+    public var configurationPolicy: ConfigurationSniffingPolicy = .init()
 
     public init(
         siteKey: String,

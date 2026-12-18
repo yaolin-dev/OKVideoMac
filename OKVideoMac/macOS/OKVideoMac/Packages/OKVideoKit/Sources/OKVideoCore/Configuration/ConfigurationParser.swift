@@ -13,6 +13,10 @@ public struct ConfigurationParser {
     }
 
     public func parse(_ data: Data) throws -> FongMiConfiguration {
+        try parseWithDiagnostics(data).configuration
+    }
+
+    public func parseWithDiagnostics(_ data: Data) throws -> ConfigurationParseResult {
         guard data.count <= Self.maximumConfigurationSize else {
             throw AppError.configuration(
                 "配置大小为 \(data.count) 字节，超过 \(Self.maximumConfigurationSize) 字节限制"
@@ -25,19 +29,7 @@ public struct ConfigurationParser {
         do {
             let normalized = try TVBoxJSONNormalizer.normalize(data)
             try JSONDuplicateKeyDetector.validate(normalized)
-            var configuration = try decoder.decode(
-                FongMiConfiguration.self,
-                from: normalized
-            )
-            // The Android FongMi ecosystem commonly uses repeated site keys
-            // for announcement/separator entries. Its runtime map keeps the
-            // last value, so mirror that behavior instead of rejecting the
-            // entire otherwise usable configuration.
-            configuration.sites = Self.sitesKeepingLastDuplicate(
-                configuration.sites
-            )
-            try ConfigurationValidator().validate(configuration)
-            return configuration
+            return try ConfigurationEntryDecoder.decode(normalized, decoder: decoder)
         } catch let error as AppError {
             throw error
         } catch let error as DecodingError {
@@ -45,6 +37,14 @@ public struct ConfigurationParser {
         } catch {
             throw AppError.decoding(error.localizedDescription)
         }
+    }
+
+    /// Admission boundary for stored/imported configurations. Parsing alone
+    /// also serves metadata tools, which may legitimately inspect an empty root.
+    public func parseUsable(_ data: Data) throws -> FongMiConfiguration {
+        let result = try parseWithDiagnostics(data)
+        try ConfigurationValidator().validateUsable(result.configuration, diagnostics: result.diagnostics)
+        return result.configuration
     }
 
     public func parse(_ text: String) throws -> FongMiConfiguration {
@@ -82,18 +82,17 @@ public struct ConfigurationParser {
         return value.isEmpty ? "<root>" : value
     }
 
-    private static func sitesKeepingLastDuplicate(
-        _ sites: [SiteConfiguration]
-    ) -> [SiteConfiguration] {
-        var seen = Set<String>()
-        return sites.reversed().filter { site in
-            seen.insert(site.key).inserted
-        }.reversed()
-    }
 }
 
 public struct ConfigurationValidator {
     public init() {}
+
+    public func validateUsable(_ configuration: FongMiConfiguration, diagnostics: [ConfigurationDiagnostic] = []) throws {
+        guard !configuration.sites.isEmpty || !configuration.lives.isEmpty else {
+            let detail = diagnostics.first.map { "；" + $0.path + "：" + $0.message } ?? ""
+            throw AppError.configuration("配置没有可用的点播站点或直播源，已保留原配置" + detail)
+        }
+    }
 
     public func validate(_ configuration: FongMiConfiguration) throws {
         var siteKeys = Set<String>()
@@ -134,10 +133,15 @@ public struct ConfigurationValidator {
             guard (0...4).contains(parse.type) else {
                 throw AppError.configuration("\(prefix).type \(parse.type) 不在 0...4 范围内")
             }
-            guard !parse.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard parse.type == 4 || !parse.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AppError.configuration("\(prefix).url 不能为空")
             }
-            try validateHTTPReference(parse.url, field: "\(prefix).url")
+            if [0, 1].contains(parse.type) {
+                try validateHTTPReference(parse.url, field: "\(prefix).url")
+            } else if [2, 3].contains(parse.type),
+                      parse.url.range(of: "^[A-Za-z0-9_$]+$", options: .regularExpression) == nil {
+                throw AppError.configuration("\(prefix).url 必须是 JAR 解析器名称")
+            }
         }
 
         var liveNames = Set<String>()
@@ -149,7 +153,14 @@ public struct ConfigurationValidator {
             guard liveNames.insert(live.name).inserted else {
                 throw AppError.configuration("直播源 name 重复：\(live.name)")
             }
-            guard live.url != nil || live.api != nil || !live.groups.isEmpty else {
+            let hasAddress = [live.url, live.api].compactMap { $0 }
+                .contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let hasChannel = live.groups.contains { group in
+                group.channels.contains { channel in
+                    channel.urls.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                }
+            }
+            guard hasAddress || hasChannel else {
                 throw AppError.configuration("\(prefix) 必须包含 url、api 或 groups")
             }
             if let timeout = live.timeout, !(1...300).contains(timeout) {
@@ -199,19 +210,25 @@ public struct LoadedConfiguration: Equatable, Sendable {
     public let rawData: Data
     public let configuration: FongMiConfiguration
     public let loadedAt: Date
+    public let diagnostics: [ConfigurationDiagnostic]
+    public let depotTrail: [ConfigurationDepotSelection]
 
     public init(
         source: ConfigurationSource,
         baseURL: URL?,
         rawData: Data,
         configuration: FongMiConfiguration,
-        loadedAt: Date
+        loadedAt: Date,
+        diagnostics: [ConfigurationDiagnostic] = [],
+        depotTrail: [ConfigurationDepotSelection] = []
     ) {
         self.source = source
         self.baseURL = baseURL
         self.rawData = rawData
         self.configuration = configuration
         self.loadedAt = loadedAt
+        self.diagnostics = diagnostics
+        self.depotTrail = depotTrail
     }
 }
 

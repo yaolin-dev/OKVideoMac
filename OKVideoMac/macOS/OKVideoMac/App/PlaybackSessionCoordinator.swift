@@ -80,6 +80,11 @@ struct ActivePlaybackContext {
     var providerResourceReference: PlaybackResourceReference?
     var replacedHistoryRecord: HistoryRecord? = nil
     var requestID: UUID? = nil
+    var provider: SiteProvider? = nil
+}
+
+enum PlaybackSelectionRequest: Equatable {
+    case standard, refreshSelection, selectedEpisode, restoredEpisode
 }
 
 struct PendingCloudPlayback {
@@ -89,5 +94,7 @@ struct PendingCloudPlayback {
     var source: PlaySource
     var episode: PlayEpisode
     var origin: PlaybackRequestOrigin = .direct
+    // Valid only for the live selection submitted to this provider in this request.
+    var canReplaySelectedFile = false
     var recoveryCheckpoint: NodePlaybackRecoveryCheckpoint? = nil
 }

@@ -25,6 +25,14 @@ public final class URLSessionHTTPClient: HTTPClient {
         URLSessionHTTPClient(isolatedConfiguration: .ephemeral, reusesBoundedConnections: reusesBoundedConnections)
     }
 
+    /// Host-only control transport. System proxies and cookie stores must not
+    /// intercept private loopback capabilities.
+    public static func isolatedLoopback() -> URLSessionHTTPClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        return URLSessionHTTPClient(isolatedConfiguration: configuration)
+    }
+
     // Keep protocol-class injection internal so tests can exercise both the
     // buffered and bounded paths without adding a production configuration
     // escape hatch to the isolated factory.
@@ -297,6 +305,7 @@ final class RedirectDelegate: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        if redirectPolicy == .manual { completionHandler(nil); return }
         lock.lock()
         redirectCount += 1
         let isAllowed = redirectCount <= maximumRedirects
@@ -594,6 +603,7 @@ private final class BoundedResponseLoader: NSObject, URLSessionDataDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        if redirectPolicy == .manual { completionHandler(nil); return }
         let destination = request.url
         let hop = destination.map {
             HTTPRedirectHop(

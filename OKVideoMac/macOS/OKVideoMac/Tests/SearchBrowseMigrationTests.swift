@@ -281,6 +281,7 @@ import OKVideoPersistence
         XCTAssertEqual(AppState.orderedSearchProviders(catalog: all.map(\.site), providers: providers,
             selectedKeys: ["slow"], performance: performance, performanceKeys: keys).map { $0.site.key }, ["slow"])
         XCTAssertEqual(AppState.aggregateSearchPolicies(ordered)["fast"]?.maximumGroupConcurrency, 20)
+
     }
 
     func testSearchRecordsPersistentLearningThroughProductionPipeline() async throws {

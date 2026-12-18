@@ -390,6 +390,21 @@ struct AndroidBridgeUIState: Decodable, Equatable, Sendable {
     /// that a legacy Spider has finished persisting credentials. UI changes
     /// can happen earlier while that worker is still active.
     var workerReturned: Bool? = nil
+    var uiStartupSlow: Bool? = nil
+    var uiObserved: Bool? = nil
+
+    var pendingInterfaceStatus: String {
+        if uiStartupSlow == true {
+            return L10n.string("cloud.android.interface-slow", fallback: "The login window is taking longer to open. Still waiting; you can cancel without repeating the action.")
+        }
+        if workerReturned == true && uiObserved != true && !hasRequestScopedActionSurface {
+            return L10n.string("cloud.android.window-waiting", fallback: "Waiting for the configuration window to open…")
+        }
+        if workerReturned == true && uiObserved == true {
+            return L10n.string("cloud.android.method-returned", fallback: "The provider method returned. After confirming the Android action is complete, select Finish and Refresh.")
+        }
+        return L10n.string("cloud.android.interface-waiting", fallback: "The Android action interface is temporarily hidden while the provider processes the request…")
+    }
     /// Opaque request owner minted by the macOS host and bound by the Bridge
     /// to one configuration/site/JAR tuple.
     var providerOwnerID: String? = nil
@@ -737,19 +752,27 @@ enum AndroidProviderContextRecoveryPolicy {
     }
 }
 
-final class JavaScriptSpiderSiteProvider: SiteProvider {
+final class LegacyJavaScriptSpiderSiteProvider: SiteProvider {
     let site: SiteConfiguration
     let capability: SiteCapability = .javaScriptSpider
 
     private let baseURL: URL?
     private let session: JavaScriptSpiderSession
 
+    func videoDecision(_ url: URL) async -> Bool? {
+        do { return try await session.videoDecision(url) }
+        catch { return false }
+    }
+
     init(
         site: SiteConfiguration,
         scriptURL: URL,
         baseURL: URL?,
         httpClient: HTTPClient,
-        runtimeFactory: SpiderRuntimeFactory
+        runtimeFactory: SpiderRuntimeFactory,
+        vipFlags: [String] = [],
+        runtimeIdentity: String? = nil,
+        inspectedPlan: JavaScriptSpiderPlan? = nil
     ) throws {
         guard site.type == 3 else {
             throw AppError.spider("JavaScriptSpiderSiteProvider 仅支持 type 3")
@@ -759,9 +782,10 @@ final class JavaScriptSpiderSiteProvider: SiteProvider {
         }
         self.site = site
         self.baseURL = baseURL
-        let host = HTTPSpiderHost(httpClient: httpClient)
+        let host: SpiderHost = InspectedJavaScriptHost(base: HTTPSpiderHost(httpClient: httpClient),
+            sources: inspectedPlan?.sources ?? [:])
         let runtime = try runtimeFactory.makeRuntime(
-            siteKey: site.key,
+            siteKey: runtimeIdentity ?? site.key,
             limits: .standard,
             host: host
         )
@@ -769,7 +793,9 @@ final class JavaScriptSpiderSiteProvider: SiteProvider {
             site: site,
             scriptURL: scriptURL,
             httpClient: httpClient,
-            engine: SpiderEngine(site: site, runtime: runtime)
+            engine: SpiderEngine(site: site, runtime: runtime),
+            vipFlags: vipFlags,
+            inspectedPlan: inspectedPlan
         )
     }
 
@@ -856,6 +882,10 @@ final class JavaScriptSpiderSiteProvider: SiteProvider {
     func action(_ action: String) async throws -> JSONValue {
         try await session.action(action)
     }
+
+    func liveContent(url: String) async throws -> JSONValue {
+        try await session.liveContent(url: url)
+    }
 }
 
 private actor JavaScriptSpiderSession {
@@ -863,18 +893,42 @@ private actor JavaScriptSpiderSession {
     let scriptURL: URL
     let httpClient: HTTPClient
     let engine: SpiderEngine
+    let vipFlags: [String]
     var initialized = false
+    private var initialization: Task<Void, Error>?
+    private let inspectedPlan: JavaScriptSpiderPlan?
+    var manualVideoCheck: Bool?
+
+    func videoDecision(_ url: URL) async throws -> Bool? {
+        try await initializeIfNeeded()
+        if manualVideoCheck == nil {
+            do {
+                let result = try await engine.manualVideoCheck()
+                manualVideoCheck = result == .bool(true) || result == .integer(1)
+            } catch {
+                guard error.localizedDescription.contains("Spider method is missing") else { throw error }
+                manualVideoCheck = false
+            }
+        }
+        guard manualVideoCheck == true else { return nil }
+        let result = try await engine.isVideoFormat(url.absoluteString)
+        return result == .bool(true) || result == .integer(1)
+    }
 
     init(
         site: SiteConfiguration,
         scriptURL: URL,
         httpClient: HTTPClient,
-        engine: SpiderEngine
+        engine: SpiderEngine,
+        vipFlags: [String],
+        inspectedPlan: JavaScriptSpiderPlan?
     ) {
         self.site = site
         self.scriptURL = scriptURL
         self.httpClient = httpClient
         self.engine = engine
+        self.vipFlags = vipFlags
+        self.inspectedPlan = inspectedPlan
     }
 
     func home() async throws -> (home: JSONValue, homeVideo: JSONValue?) {
@@ -910,7 +964,7 @@ private actor JavaScriptSpiderSession {
 
     func player(flag: String, episodeURL: String) async throws -> JSONValue {
         try await initializeIfNeeded()
-        return try await engine.play(flag: flag, id: episodeURL, vipFlags: [])
+        return try await engine.play(flag: flag, id: episodeURL, vipFlags: vipFlags)
     }
 
     func action(_ action: String) async throws -> JSONValue {
@@ -918,8 +972,31 @@ private actor JavaScriptSpiderSession {
         return try await engine.action(action)
     }
 
+    func liveContent(url: String) async throws -> JSONValue {
+        try await initializeIfNeeded()
+        return try await engine.live(url: url)
+    }
+
     private func initializeIfNeeded() async throws {
+        try Task.checkCancellation()
         guard !initialized else { return }
+        if initialization == nil {
+            // Retain a failed attempt as well: another concurrent caller must
+            // not replay provider initialization and its possible side effects.
+            initialization = Task { try await self.initializeOnce() }
+        }
+        try await initialization!.value
+        try Task.checkCancellation()
+    }
+
+    private func initializeOnce() async throws {
+        if let plan = inspectedPlan,
+           let script = plan.sources[plan.descriptor.rootURL],
+           let url = URL(string: plan.descriptor.rootURL) {
+            try await engine.initialize(script: script, sourceURL: url)
+            initialized = true
+            return
+        }
         var loadedResponse: HTTPResponse?
         var lastError: Error?
         for candidate in SpiderSourceURLCandidates.values(for: scriptURL) {
@@ -1024,21 +1101,42 @@ enum AndroidHomeNetworkLoadPolicy {
 
 final class AndroidDexSpiderSiteProvider: SiteProvider {
     let site: SiteConfiguration
-    let capability: SiteCapability = .javaDexSpider
+    let capability: SiteCapability
     let searchPerformance = TVBoxSearchPerformance()
     var aggregateSearchPriority: TimeInterval { searchPerformance.priority }
 
     private let configurationIdentity: String
     private let configurationHosts: [String]
+    private let networkPolicy: Result<ConfigurationNetworkPolicy, Error>
+    private let vipFlags: [String]
     private let authorizationSites: [SiteConfiguration]
     private let baseURL: URL?
     private let jarReference: String
+    private let javaScriptDescriptor: FongMiJavaScriptDescriptor?
+    private let pythonDescriptor: FongMiPythonDescriptor?
     private let bridge: AndroidDexBridgeClient
     /// Credential-free account-state scope for this exact configuration,
     /// site and JAR. It intentionally matches the owner capability bound by
     /// Android so a configuration switch or JAR replacement cannot inherit a
     /// stale "已授权" snapshot.
     let cloudAccountScopeID: String?
+
+    func videoDecision(_ url: URL) async -> Bool? {
+        do {
+            let manual = try await invoke(method: "sniffer", arguments: [])
+            guard manual == .bool(true) || manual == .integer(1) else { return nil }
+            let result = try await invoke(method: "isVideo", arguments: [.string(url.absoluteString)])
+            return result == .bool(true) || result == .integer(1)
+        } catch { return nil }
+    }
+
+    func danmakuEndpoint(_ url: URL) -> DanmakuServiceEndpoint? {
+        guard javaScriptDescriptor == nil, pythonDescriptor == nil else { return nil }
+        guard let request = try? bridge.danmakuRequest(site: site, configurationID: configurationIdentity,
+            hosts: configurationHosts, jarReference: jarReference, baseURL: baseURL, networkPolicy: networkPolicy.get()) else { return nil }
+        return DanmakuServiceEndpoint(url: url, identity: "source:\(configurationIdentity):\(site.key)",
+            protocolKind: .fongmi, bridgeRequest: request)
+    }
 
     init(
         site: SiteConfiguration,
@@ -1047,38 +1145,62 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         jarReference: String,
         baseURL: URL?,
         bridge: AndroidDexBridgeClient,
-        authorizationSites: [SiteConfiguration] = []
+        authorizationSites: [SiteConfiguration] = [],
+        vipFlags: [String] = [],
+        javaScriptDescriptor: FongMiJavaScriptDescriptor? = nil,
+        pythonDescriptor: FongMiPythonDescriptor? = nil,
+        networkPolicy: Result<ConfigurationNetworkPolicy, Error> = .success(.system)
     ) throws {
-        guard site.type == 3, site.api.hasPrefix("csp_") else {
+        guard site.type == 3, javaScriptDescriptor != nil || pythonDescriptor != nil || site.api.hasPrefix("csp_") else {
             throw AppError.spider(
-                "AndroidDexSpiderSiteProvider 仅支持 type 3 的 csp_ Java/Dex 站点"
+                "Android 桥接需要 type 3 的 Java/Dex、JavaScript 或 Python 站点"
             )
         }
         self.site = site
+        guard javaScriptDescriptor == nil || pythonDescriptor == nil else {
+            throw AppError.spider("站点只能选择一种脚本运行环境")
+        }
+        self.capability = pythonDescriptor != nil ? .pythonSpider : javaScriptDescriptor == nil ? .javaDexSpider : .javaScriptSpider
+        self.javaScriptDescriptor = javaScriptDescriptor
+        self.pythonDescriptor = pythonDescriptor
         let normalizedConfigurationID = configurationID.uuidString.lowercased()
         configurationIdentity = normalizedConfigurationID
         self.configurationHosts = configurationHosts
+        self.networkPolicy = networkPolicy
+        self.vipFlags = vipFlags
         self.jarReference = jarReference
         self.baseURL = baseURL
         self.bridge = bridge
         self.authorizationSites = authorizationSites
-        if let jar = try? AndroidDexBridgeClient.jarParts(
+        let baseOwner: String?
+        if let pythonDescriptor {
+            baseOwner = AndroidDexBridgeClient.providerOwnerID(configurationID: normalizedConfigurationID,
+                siteKey: site.key, python: pythonDescriptor)
+        } else if let javaScriptDescriptor {
+            let jar = jarReference.isEmpty ? nil : try AndroidDexBridgeClient.jarParts(jarReference, baseURL: baseURL)
+            baseOwner = AndroidDexBridgeClient.providerOwnerID(configurationID: normalizedConfigurationID,
+                siteKey: site.key, javaScript: javaScriptDescriptor, jarURL: jar?.url, jarMD5: jar?.md5 ?? "")
+        } else if let jar = try? AndroidDexBridgeClient.jarParts(
             jarReference,
             baseURL: baseURL
         ) {
-            cloudAccountScopeID = AndroidDexBridgeClient.providerOwnerID(
+            baseOwner = AndroidDexBridgeClient.providerOwnerID(
                 configurationID: normalizedConfigurationID,
                 siteKey: site.key,
                 jarURL: jar.url,
                 jarMD5: jar.md5
             )
         } else {
-            cloudAccountScopeID = nil
+            baseOwner = nil
+        }
+        cloudAccountScopeID = try? baseOwner.map {
+            try AndroidDexBridgeClient.networkScopedOwnerID($0, policy: networkPolicy.get())
         }
     }
 
     func home() async throws -> SiteHome {
-        try await AndroidHomeNetworkLoadPolicy.load(
+        _ = try networkPolicy.get()
+        return try await AndroidHomeNetworkLoadPolicy.load(
             checkNetwork: { try await self.bridge.verifyHomeNetwork(allowRecovery: $0) },
             fetch: { try await self.loadHome() }
         )
@@ -1086,7 +1208,7 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
 
     private func loadHome() async throws -> SiteHome {
         var values = try await loadHomeValues()
-        if Self.shouldResetSpider(
+        if javaScriptDescriptor == nil && pythonDescriptor == nil && Self.shouldResetSpider(
             homeValue: values.home,
             homeVideoValue: values.homeVideo
         ) {
@@ -1266,7 +1388,7 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
             method: "category",
             arguments: arguments
         )
-        if Self.shouldRetryCategory(page: page, value: value) {
+        if javaScriptDescriptor == nil && pythonDescriptor == nil && Self.shouldRetryCategory(page: page, value: value) {
             // Guard spiders can retain a failed upstream delegate. Recreate
             // the site and replay its normal home lifecycle once before
             // accepting an empty first page. A decoded `{ list: [] }` is also
@@ -1342,6 +1464,7 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
     /// Ordinary zero-episode movie records retain their existing media semantics.
     static func foregroundSelection(_ value: JSONValue, site: SiteConfiguration,
                                     baseURL: URL?, summary: VideoSummary) throws -> SiteSelectionResult {
+        if value.objectValue?["__okvideoUnconfirmedAction"] == .bool(true) { return .action(value) }
         if let original = value.objectValue?["__okvideoFinishedSelection"] {
             return selectionAfterInteraction(original, site: site, baseURL: baseURL, summary: summary)
         }
@@ -1529,7 +1652,8 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         // durable history identities. Always rebuild from current detail before
         // playerContent, even when an older record incorrectly marked a locator
         // as provider-stable.
-        try await AndroidProviderContextRecoveryPolicy.recover {
+        if javaScriptDescriptor != nil || pythonDescriptor != nil { return try await resolveFreshPlayback(request) }
+        return try await AndroidProviderContextRecoveryPolicy.recover {
             try await resolveFreshPlayback(request)
         } reset: {
             try await resetSpiderForPlaybackRecovery()
@@ -1571,7 +1695,7 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         do {
             let providerValue = try await invoke(
                 method: "play",
-                arguments: [.string(flag), .string(episodeURL), .array([])],
+                arguments: [.string(flag), .string(episodeURL), .array(vipFlags.map(JSONValue.string))],
                 monitorsAuthorization: true,
                 interactionKind: .playback,
                 refreshPlayback: refreshPlayback,
@@ -1624,8 +1748,14 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         if let playURL = result.playURL {
             result.playURL = try rewriteMediaURL(playURL)
         }
-        result.subtitles = result.subtitles.map {
-            URL(string: bridge.hostReachableProxyURL($0.absoluteString)) ?? $0
+        result.subtitleTracks = result.subtitleTracks.map { subtitle in
+            var subtitle = subtitle
+            subtitle.url = URL(string: bridge.hostReachableProxyURL(subtitle.url.absoluteString)) ?? subtitle.url
+            return subtitle
+        }
+        if let timeshift = result.timeshift {
+            result.timeshift = PlaybackTimeshift(urlTemplate: bridge.hostReachableProxyURL(timeshift.urlTemplate),
+                startMilliseconds: timeshift.startMilliseconds, windowMilliseconds: timeshift.windowMilliseconds)
         }
 
         let resourceReference = Self.playbackResourceReference(
@@ -1803,6 +1933,60 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         try await invoke(method: "action", arguments: [.string(action)])
     }
 
+    func liveContent(url: String) async throws -> JSONValue {
+        try await invoke(method: "live", arguments: [.string(url)])
+    }
+
+    func liveDanmaku(_ url: URL) async throws -> LiveDanmakuSubscription {
+        guard let reference = LiveDanmakuReference(url), reference.siteKey == site.key else {
+            throw AppError.spider("实时弹幕地址与站点身份不匹配")
+        }
+        return BridgeLiveDanmaku.subscribe(url: reference.url) { [self] method, arguments in
+            try await invoke(method: method, arguments: arguments)
+        }
+    }
+
+    private struct LiveMediaRouteIdentity: Hashable {
+        let url: URL
+        let headers: [String: String]
+    }
+
+    static func liveMediaRoutes(_ playlist: LivePlaylist) throws -> [LiveStream] {
+        var routes: [LiveStream] = []
+        var identities = Set<LiveMediaRouteIdentity>()
+        for group in playlist.groups {
+            for channel in group.channels {
+                for stream in channel.streams {
+                    guard let url = stream.url,
+                          ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                          ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") else { continue }
+                    if identities.insert(.init(url: url, headers: stream.headers)).inserted {
+                        guard routes.count < 512 else { throw AppError.live("动态直播内部媒体线路超过 512 条限制") }
+                        routes.append(stream)
+                    }
+                }
+            }
+        }
+        return routes
+    }
+
+    func liveMediaOverrides(_ playlist: LivePlaylist) async throws -> [LiveMediaURLOverride] {
+        let routes = try Self.liveMediaRoutes(playlist)
+        guard !routes.isEmpty else { return [] }
+        let payload: [JSONValue] = routes.map { .object(["url": .string($0.url!.absoluteString),
+            "header": .object($0.headers.mapValues(JSONValue.string))]) }
+        let result = try await invoke(method: "liveMedia", arguments: [.array(payload)])
+        guard case .array(let values) = result, values.count == routes.count else {
+            throw AppError.live("动态直播媒体转发返回无效")
+        }
+        return try zip(routes, values).map { stream, result in
+            guard let raw = result.stringValue else { throw AppError.live("动态直播媒体转发地址无效") }
+            return LiveMediaURLOverride(url: stream.url!.absoluteString, headers: stream.headers,
+                resolvedURL: try bridge.hostReachableMediaURL(raw))
+        }
+    }
+
+
     func action(
         _ action: String,
         interactionID: UUID,
@@ -1830,7 +2014,7 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
         interactionID: UUID? = nil,
         configurationSelectionText: String? = nil
     ) async throws -> JSONValue {
-        try await bridge.invoke(
+        return try await bridge.invoke(
             site: site,
             configurationID: configurationIdentity,
             configurationHosts: configurationHosts,
@@ -1844,7 +2028,9 @@ final class AndroidDexSpiderSiteProvider: SiteProvider {
             refreshPlayback: refreshPlayback,
             requestedInteractionID: interactionID,
             authorizationSites: method == "play" ? authorizationSites : [],
-            configurationSelectionText: configurationSelectionText
+            configurationSelectionText: configurationSelectionText,
+            javaScriptDescriptor: javaScriptDescriptor, pythonDescriptor: pythonDescriptor,
+            networkPolicy: networkPolicy.get()
         )
     }
 
@@ -2389,6 +2575,24 @@ enum AndroidRuntimeRecoveryPolicy {
 }
 
 final class AndroidDexBridgeClient: @unchecked Sendable {
+    func danmakuRequest(site: SiteConfiguration, configurationID: String, hosts: [String],
+                        jarReference: String, baseURL: URL?, networkPolicy: ConfigurationNetworkPolicy = .system) throws -> HTTPRequest {
+        let jar = try Self.jarParts(jarReference, baseURL: baseURL)
+        var body: [String: JSONValue] = [
+            "configurationID": .string(configurationID), "hosts": .array(hosts.map(JSONValue.string)),
+            "siteKey": .string(site.key), "api": .string(site.api), "ext": .string(try Self.extString(site.ext)),
+            "jarURL": .string(jar.url.absoluteString), "jarMD5": .string(jar.md5),
+            "method": .string("danmaku"), "arguments": .array([]),
+            "providerOwnerID": .string(try Self.networkScopedOwnerID(Self.providerOwnerID(configurationID: configurationID,
+                siteKey: site.key, jarURL: jar.url, jarMD5: jar.md5), policy: networkPolicy))
+        ]
+        if !networkPolicy.isEmpty {
+            body["networkPolicy"] = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(networkPolicy))
+        }
+        return HTTPRequest(url: invokeURL, method: .post, headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(body), timeout: 8, maximumResponseBytes: 4 * 1_024 * 1_024,
+            earlyResponseLimitBytes: 4 * 1_024 * 1_024, maximumRedirects: 0, retryPolicy: .none)
+    }
     private struct Request: Encodable {
         let configurationID: String
         let hosts: [String]
@@ -2418,6 +2622,9 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         let refreshPlayback: Bool?
         let searchRequestID: String?
         let searchDiagnostics: Bool?
+        let javaScript: FongMiJavaScriptDescriptor?
+        let python: FongMiPythonDescriptor?
+        let networkPolicy: ConfigurationNetworkPolicy?
     }
 
     private struct Response: Decodable {
@@ -2497,6 +2704,26 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         searchControlSession = URLSession(configuration: controlConfiguration)
     }
 
+    func sourceNetworkEndpoint(for context: ConfigurationRequestContext) async throws -> URL {
+        try await runtimePrerequisite()
+        try Task.checkCancellation()
+        try await runtime.ensureReady()
+        try Task.checkCancellation()
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19978/v1/source-network")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.httpBody = try JSONEncoder().encode(context)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await searchControlSession.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["ok"] as? Bool == true, let token = value["token"] as? String,
+              UUID(uuidString: token) != nil else {
+            throw AppError.network("无法建立源网络上下文，请重试")
+        }
+        return URL(string: "http://127.0.0.1:19978/v1/source-network/" + token)!
+    }
+
     private func cancelSearchRequest(_ id: String) async {
         guard let url = URL(string: "http://127.0.0.1:19978/v1/search/\(id)/cancel") else { return }
         var request = URLRequest(url: url)
@@ -2555,7 +2782,7 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
     @discardableResult
     func shutdownForApplicationTermination() async
         -> AndroidRuntimeShutdownOutcome {
-        await runtime.shutdownForApplicationTermination()
+        return await runtime.shutdownForApplicationTermination()
     }
 
     func beginApplicationTermination() async {
@@ -2592,9 +2819,7 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         ) ?? rawURL
         guard var components = URLComponents(string: encodedURL),
             ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-            ["127.0.0.1", "localhost", "::1"].contains(
-                components.host?.lowercased() ?? ""
-              ) else {
+            Self.isLoopbackHost(components.host) else {
             return rawURL
         }
 
@@ -2684,7 +2909,7 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
     }
 
     private static func isLoopbackHost(_ host: String?) -> Bool {
-        ["127.0.0.1", "localhost", "::1"].contains(
+        ["127.0.0.1", "localhost", "::1", "[::1]"].contains(
             host?.lowercased() ?? ""
         )
     }
@@ -2799,7 +3024,10 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         refreshPlayback: Bool = false,
         requestedInteractionID: UUID? = nil,
         authorizationSites: [SiteConfiguration] = [],
-        configurationSelectionText: String? = nil
+        configurationSelectionText: String? = nil,
+        javaScriptDescriptor: FongMiJavaScriptDescriptor? = nil,
+        pythonDescriptor: FongMiPythonDescriptor? = nil,
+        networkPolicy: ConfigurationNetworkPolicy = .system
     ) async throws -> JSONValue {
         try await operationAdmission.perform { [self] in
             try await invokeAdmitted(site: site, configurationID: configurationID,
@@ -2809,7 +3037,8 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                 observesOptionalUI: observesOptionalUI,
                 interactionKind: explicitInteractionKind, refreshPlayback: refreshPlayback,
                 requestedInteractionID: requestedInteractionID, authorizationSites: authorizationSites,
-                configurationSelectionText: configurationSelectionText)
+                configurationSelectionText: configurationSelectionText,
+                javaScriptDescriptor: javaScriptDescriptor, pythonDescriptor: pythonDescriptor, networkPolicy: networkPolicy)
         }
     }
 
@@ -2828,17 +3057,25 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         refreshPlayback: Bool = false,
         requestedInteractionID: UUID? = nil,
         authorizationSites: [SiteConfiguration] = [],
-        configurationSelectionText: String? = nil
+        configurationSelectionText: String? = nil,
+        javaScriptDescriptor: FongMiJavaScriptDescriptor? = nil,
+        pythonDescriptor: FongMiPythonDescriptor? = nil,
+        networkPolicy: ConfigurationNetworkPolicy = .system
     ) async throws -> JSONValue {
         try Task.checkCancellation()
         let timingID = UUID().uuidString
         var stageStarted = ProcessInfo.processInfo.systemUptime
-        try await runtimePrerequisite()
-        if method == "search" { SearchLatencyTrace.record("android.prepare", id: timingID, started: stageStarted) }
-        try Task.checkCancellation()
-        stageStarted = ProcessInfo.processInfo.systemUptime
-        try await runtime.ensureReady()
-        if method == "search" { SearchLatencyTrace.record("android.ready", id: timingID, started: stageStarted) }
+        let passiveSubscription = ["danmakuPoll", "danmakuClose"].contains(method)
+        // Poll/cleanup belong to an already-open channel. They must not restart
+        // Android after shutdown, cancellation, or a source change.
+        if !passiveSubscription {
+            try await runtimePrerequisite()
+            if method == "search" { SearchLatencyTrace.record("android.prepare", id: timingID, started: stageStarted) }
+            try Task.checkCancellation()
+            stageStarted = ProcessInfo.processInfo.systemUptime
+            try await runtime.ensureReady()
+            if method == "search" { SearchLatencyTrace.record("android.ready", id: timingID, started: stageStarted) }
+        }
         try Task.checkCancellation()
         let monitorsAuthorization = Self.shouldMonitorAuthorization(
             for: method,
@@ -2874,14 +3111,22 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
             if let interactionID { await runtime.endActionSurfaceSession(interactionID: interactionID) }
             throw CancellationError()
         }
-        let jar = try Self.jarParts(jarReference, baseURL: baseURL)
-        let providerOwnerID = Self.providerOwnerID(
+        let jar = (javaScriptDescriptor != nil || pythonDescriptor != nil) && jarReference.isEmpty
+            ? nil : try Self.jarParts(jarReference, baseURL: baseURL)
+        let baseOwnerID = pythonDescriptor.map {
+            Self.providerOwnerID(configurationID: configurationID, siteKey: site.key, python: $0)
+        } ?? javaScriptDescriptor.map {
+            Self.providerOwnerID(configurationID: configurationID, siteKey: site.key,
+                javaScript: $0, jarURL: jar?.url, jarMD5: jar?.md5 ?? "")
+        } ?? Self.providerOwnerID(
             configurationID: configurationID,
             siteKey: site.key,
-            jarURL: jar.url,
-            jarMD5: jar.md5
+            jarURL: jar!.url,
+            jarMD5: jar!.md5
         )
+        let providerOwnerID = try Self.networkScopedOwnerID(baseOwnerID, policy: networkPolicy)
         var request = URLRequest(url: invokeURL)
+        if passiveSubscription { request.timeoutInterval = 8 }
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
@@ -2891,8 +3136,8 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                 siteKey: site.key,
                 api: site.api,
                 ext: try Self.extString(site.ext),
-                jarURL: jar.url.absoluteString,
-                jarMD5: jar.md5,
+                jarURL: jar?.url.absoluteString ?? "",
+                jarMD5: jar?.md5 ?? "",
                 method: method,
                 arguments: arguments,
                 siteHeaders: Self.requestScopedPlaybackHeaders(
@@ -2914,7 +3159,9 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                 providerOwnerID: providerOwnerID,
                 refreshPlayback: refreshPlayback ? true : nil,
                 searchRequestID: method == "search" ? timingID : nil,
-                searchDiagnostics: method == "search" && SearchLatencyTrace.enabled ? true : nil
+                searchDiagnostics: method == "search" && SearchLatencyTrace.enabled ? true : nil,
+                javaScript: javaScriptDescriptor, python: pythonDescriptor,
+                networkPolicy: networkPolicy.isEmpty ? nil : networkPolicy
             )
         )
         let terminalResponse: ConfigurationInteractionTerminalResponse
@@ -2993,6 +3240,7 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                     providerMessage: message
                 )
             }
+            if terminalResponse.failureKind == "emptyPlaybackURL" { throw ProviderPlaybackError.emptyAddress }
             if terminalResponse.failureKind == "providerMessage" {
                 throw ProviderPlaybackError(
                     terminalResponse.error ?? "Spider 没有返回可播放媒体"
@@ -3142,9 +3390,12 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
             outcome: outcome,
             // Older bridges dropped identity on HTTP failure. Preserve the
             // request's error, but never consume an unscoped result or poll it.
-            providerResult: !transportSucceeded ? nil : bridgeResponse.selectionEffect == "providerFinished"
-                ? .object(["__okvideoFinishedSelection": bridgeResponse.result ?? .null])
-                : bridgeResponse.result,
+            providerResult: !transportSucceeded ? nil : configurationResult(
+                bridgeResponse.selectionEffect == "providerFinished"
+                    ? .object(["__okvideoFinishedSelection": bridgeResponse.result ?? .null])
+                    : bridgeResponse.result,
+                completionSource: bridgeResponse.interaction?.completionSource
+            ),
             error: outcome == .failed
                 ? bridgeResponse.interaction?.error ?? bridgeResponse.error
                 : nil,
@@ -3153,6 +3404,13 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                 ?? bridgeResponse.refreshPerformed,
             failureKind: bridgeResponse.interaction?.failureKind ?? bridgeResponse.failureKind
         )
+    }
+
+    // This marker is manufactured from the request-owned bridge envelope,
+    // never inferred from provider labels, logs or an empty HTTP response.
+    static func configurationResult(_ result: JSONValue?, completionSource: String?) -> JSONValue? {
+        guard completionSource == "unconfirmedReturn" else { return result }
+        return .object(["__okvideoUnconfirmedAction": .bool(true)])
     }
 
     private static func interactionOutcome(
@@ -3230,7 +3488,8 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
                     return ConfigurationInteractionTerminalResponse(
                         requestID: requestID,
                         outcome: outcome,
-                        providerResult: initial.providerResult,
+                        providerResult: configurationResult(initial.providerResult,
+                            completionSource: interaction.completionSource),
                         error: outcome == .failed
                             ? interaction.error ?? initial.error
                             : nil,
@@ -3685,6 +3944,35 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         return (resolved, md5)
     }
 
+    static func networkScopedOwnerID(_ owner: String, policy: ConfigurationNetworkPolicy) throws -> String {
+        guard !policy.isEmpty else { return owner }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        var bytes = Data(owner.utf8); bytes.append(0)
+        bytes.append(try encoder.encode(policy))
+        return "android-network-owner-v1:" + FongMiJavaScriptDescriptor.digest(bytes)
+    }
+
+    static func providerOwnerID(configurationID: String, siteKey: String, python: FongMiPythonDescriptor) -> String {
+        var bytes = Data()
+        for field in [configurationID.lowercased(), siteKey, python.identity] {
+            let data = Data(field.utf8)
+            bytes.append(Data("\(data.count):".utf8)); bytes.append(data); bytes.append(0)
+        }
+        return "android-py-owner-v1:" + FongMiJavaScriptDescriptor.digest(bytes)
+    }
+
+    static func providerOwnerID(configurationID: String, siteKey: String,
+                                javaScript: FongMiJavaScriptDescriptor, jarURL: URL?, jarMD5: String) -> String {
+        let fields = [configurationID.lowercased(), siteKey, javaScript.identity,
+            jarMD5.nonEmptyBridgeValue?.lowercased() ?? jarURL?.absoluteString ?? ""]
+        var bytes = Data()
+        for field in fields {
+            let data = Data(field.utf8)
+            bytes.append(Data("\(data.count):".utf8)); bytes.append(data); bytes.append(0)
+        }
+        return "android-js-owner-v1:" + FongMiJavaScriptDescriptor.digest(bytes)
+    }
+
     /// Stable but opaque owner for one configuration/site/JAR capability.
     /// Each field is UTF-8 length-prefixed before hashing so concatenation
     /// cannot alias (`ab`+`c` versus `a`+`bc`). Android treats the result as an
@@ -3716,7 +4004,7 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         }.joined()
     }
 
-    private static func extString(_ value: JSONValue?) throws -> String {
+    fileprivate static func extString(_ value: JSONValue?) throws -> String {
         guard let value else { return "" }
         if case .string(let string) = value {
             return string
@@ -3728,12 +4016,25 @@ final class AndroidDexBridgeClient: @unchecked Sendable {
         return text
     }
 
-    private static func userFacingBridgeError(_ message: String) -> String {
+    static func userFacingBridgeError(_ message: String) -> String {
+        let detail = "\n" + String(LogRedactor.text(message).prefix(2_048))
         if message.contains("ProviderDetailUnavailableAfterRecovery") {
-            return "源站仍未返回影片详情，已尝试恢复源入口。请稍后重试或检查该源的网络连接；观看记录和进度已保留。"
+            return "源站仍未返回影片详情，已尝试恢复源入口。请稍后重试或检查该源的网络连接；观看记录和进度已保留。" + detail
+        }
+        if message.contains("SPIDER_CLASS_MISSING:") {
+            return "站点所需的 Spider 类不在当前 JAR 中，请更新配套 JAR 或选择其他站点" + detail
+        }
+        if message.contains("PARSER_CLASS_MISSING:") {
+            return "当前 JAR 缺少配置指定的解析器类，请更新配套 JAR 或选择其他解析器" + detail
+        }
+        if message.contains("CATVOD_COMPONENT_MISSING:") {
+            return "此站点需要尚未提供的 Android 运行组件：" + String(message.components(separatedBy: "CATVOD_COMPONENT_MISSING:").last ?? "")
+        }
+        if message.contains("NoSuchMethodError") || message.contains("NoSuchFieldError") {
+            return "此 JAR 使用了当前宿主尚未实现的接口，请更新客户端或使用兼容的 JAR。" + LogRedactor.text(message)
         }
         if message.localizedCaseInsensitiveContains("end of input") {
-            return "站点返回空响应，上游接口可能暂时不可用"
+            return "插件调用返回空内容或解析输入为空" + detail
         }
         return message
     }
@@ -6241,8 +6542,8 @@ actor AndroidRuntimeStartupSingleFlight {
 }
 
 actor AndroidDexBridgeRuntime {
-    static let bridgeVersion = "0.3.59"
-    static let bridgeVersionCode = 71
+    static let bridgeVersion = "0.3.81"
+    static let bridgeVersionCode = 93
     static let bridgeApplicationID = "com.okvideomac.dexbridge"
     static let bridgeCertificateSHA256 =
         "33e95ef23b662f2629a23df892aaff52ae6216f7492cfb559a63d37247a059e0"
@@ -6736,18 +7037,27 @@ actor AndroidDexBridgeRuntime {
         guard !text.isEmpty, text.utf8.count <= 16_384 else {
             throw AppError.spider("发送到 Android 操作界面的文字为空或过长")
         }
-        // `adb shell input text` receives this as one argv item; `%s` is the
-        // Android input command's portable representation for spaces.
-        let encoded = text.replacingOccurrences(of: " ", with: "%s")
-        _ = try runADB(
-            toolchain,
-            [
-                "-s", identity.serial,
-                "shell", "input", "text", encoded
-            ],
-            category: "adb.surface.text",
-            timeout: 10
-        )
+        // Full-display key events support printable ASCII. Split at literal percent
+        // signs because Android's input command interprets "%s" within an argument.
+        guard text.utf8.allSatisfy({ (32...126).contains($0) }) else {
+            throw AppError.spider("此 Android 输入框仅支持可打印的英文字符，请使用原生登录或扫码")
+        }
+        var chunks: [String] = []
+        var part = ""
+        for character in text {
+            part.append(character)
+            if character == "%" { chunks.append(part); part = "" }
+        }
+        if !part.isEmpty { chunks.append(part) }
+        // Read literal data on stdin. The shell program and diagnostic output never
+        // contain the supplied text. Raw spaces reach the Android command as data.
+        let command = #"while IFS= read -r part; do cmd input text "$part" >/dev/null 2>&1 || exit 1; done"#
+        _ = try run(toolchain.adb,
+            Self.scopedADBArguments(["-s", identity.serial, "shell", "-T", command],
+                                    serverPort: privateADBServerPort),
+            environment: childEnvironment(for: toolchain),
+            input: Data((chunks.joined(separator: "\n") + "\n").utf8),
+            category: "adb.surface.text", timeout: 10)
     }
 
     private func readyOwnedRuntime() async throws

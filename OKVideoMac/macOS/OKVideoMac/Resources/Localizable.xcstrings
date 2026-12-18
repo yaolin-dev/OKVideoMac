@@ -15549,6 +15549,91 @@
         }
       }
     },
+    "player.retry.file-changed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file could not be identified on the original stream. Select it again in the episode list."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在原线路中无法确定是同一文件，请在选集列表重新选择。"
+          }
+        }
+      }
+    },
+    "player.source.empty-address": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This stream returned no playback URL. Try again or choose another stream."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条线路没有返回播放地址。可重试或选择其他线路。"
+          }
+        }
+      }
+    },
+    "player.source.switch-line": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch Stream"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换线路"
+          }
+        }
+      }
+    },
+    "player.seek.proof-unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source could not verify seeking. You can continue playing from the current position."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前线路未能验证跳转，仍可从当前位置继续播放。"
+          }
+        }
+      }
+    },
+    "player.seek.proof-pending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking source for seeking…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在验证线路的跳转能力…"
+          }
+        }
+      }
+    },
     "player.seek.failed": {
       "extractionState": "manual",
       "localizations": {
@@ -15844,13 +15929,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Source Failed; Trying Another"
+            "value": "Retrying playback"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前线路失败，正在自动换线"
+            "value": "正在重试播放"
           }
         }
       }
@@ -23572,13 +23657,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Waiting for the provider to create the Android action interface…"
+            "value": "The provider is preparing the action screen. Some actions take about a minute. Complete the settings when it appears, or close to cancel."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在等待站点创建 Android 操作界面…"
+            "value": "站点正在准备操作界面，部分操作需要约一分钟。界面出现后再完成设置；也可关闭后取消。"
           }
         }
       }
@@ -28248,13 +28333,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This component is only used by video providers that require an Android Java/Dex runtime. Standard API and JavaScript providers do not start it."
+            "value": "This component runs Java/Dex, Python, and JavaScript providers that require Android APIs. Standard API providers and supported local JavaScript providers run without it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "该模块仅用于需要 Android Java/Dex 运行环境的点播站点；普通 API 站点和 JavaScript 站点不需要启动。"
+            "value": "该模块用于 Java/Dex、Python 及依赖 Android 接口的 JavaScript 站点；普通 API 站点和可在本机运行的 JavaScript 站点无需启动。"
           }
         }
       }
@@ -37409,6 +37494,590 @@
           "stringUnit": {
             "state": "translated",
             "value": "開啟原網頁"
+          }
+        }
+      }
+    },
+    "configuration.import.diagnostics": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d configuration notices"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 项配置提示"
+          }
+        }
+      }
+    },
+    "settings.live.source.dynamic": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dynamic provider · cached channel list"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "动态直播 · 已缓存频道列表"
+          }
+        }
+      }
+    },
+    "player.display-mode": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Display"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面显示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "畫面顯示"
+          }
+        }
+      }
+    },
+    "player.display-mode.fit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fit to Window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适应窗口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "適應視窗"
+          }
+        }
+      }
+    },
+    "player.display-mode.fill": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Crop to Fill"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "裁剪填满"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "裁剪填滿"
+          }
+        }
+      }
+    },
+    "player.display-mode.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fit shows the entire image. Fill preserves proportions and crops the edges."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适应窗口显示完整画面；裁剪填满保持原比例并裁去超出的边缘。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "適應視窗顯示完整畫面；裁剪填滿保持原比例並裁去超出的邊緣。"
+          }
+        }
+      }
+    },
+    "player.aspect-correction": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aspect Correction"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "比例校正"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "比例校正"
+          }
+        }
+      }
+    },
+    "player.aspect-correction.advanced": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced Aspect Correction"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高级比例校正"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "進階比例校正"
+          }
+        }
+      }
+    },
+    "player.aspect-correction.help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only use this when the source has incorrect aspect information. Forced ratios can stretch the image."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在片源比例信息错误时使用，强制比例可能拉伸画面。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅在片源比例資訊錯誤時使用，強制比例可能拉伸畫面。"
+          }
+        }
+      }
+    },
+    "player.display-mode.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to Change Video Display"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法更改画面显示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法更改畫面顯示"
+          }
+        }
+      }
+    },
+    "player.operation.set-viewport": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set video display mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置画面显示模式"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定畫面顯示模式"
+          }
+        }
+      }
+    },
+    "player.settings.back": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to Playback Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回播放设置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回播放設定"
+          }
+        }
+      }
+    },
+    "player.skip.summary": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening %@ · Ending %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "片头 %@ · 片尾 %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "片頭 %@ · 片尾 %@"
+          }
+        }
+      }
+    },
+    "player.skip.scope-help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching the scope shows the settings saved for that scope."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换范围会显示该范围已保存的设置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換範圍會顯示該範圍已儲存的設定。"
+          }
+        }
+      }
+    },
+    "configuration.action.unconfirmed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No settings window or result was received. Check the current setting before retrying."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未收到设置窗口或操作结果。请先检查当前设置，若窗口未打开，可重试。"
+          }
+        }
+      }
+    },
+    "player.seek.unsupported": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This stream does not support seeking. Playback can continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前线路不支持跳转，可继续播放。"
+          }
+        }
+      }
+    },
+    "cloud.android.interface-slow": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The login window is taking longer to open. Still waiting; you can cancel without repeating the action."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录窗口打开较慢，正在继续等待；也可以取消，无需重复点击设置。"
+          }
+        }
+      }
+    },
+    "cloud.android.window-waiting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for the configuration window to open…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待设置窗口打开…"
+          }
+        }
+      }
+    },
+    "player.error.media-http": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The media request failed (HTTP %lld)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒体请求失败（HTTP %lld）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒體請求失敗（HTTP %lld）"
+          }
+        }
+      }
+    },
+    "player.error.media-range-changed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source returned inconsistent media ranges. Restart playback to request a fresh link."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源返回的媒体范围数据不一致，请重新播放以获取新链接。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "來源傳回的媒體範圍資料不一致，請重新播放以取得新連結。"
+          }
+        }
+      }
+    },
+    "player.error.media-read-interrupted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The media connection ended before the requested data arrived."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒体连接提前中断，未能读完请求的数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒體連線提前中斷，未能讀完請求的資料。"
+          }
+        }
+      }
+    },
+    "player.error.media-read-timeout": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The media connection or data read timed out."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒体连接或数据读取超时。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "媒體連線或資料讀取逾時。"
+          }
+        }
+      }
+    },
+    "player.error.media-plugin": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source plugin could not load the media."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源插件未能加载媒体。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "來源外掛未能載入媒體。"
+          }
+        }
+      }
+    },
+    "player.error.media-unsupported": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This media request is unsupported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持此媒体请求。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支援此媒體請求。"
+          }
+        }
+      }
+    },
+    "player.error.media-dns": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The media host name could not be resolved."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法解析媒体服务器的域名。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法解析媒體伺服器的網域名稱。"
+          }
+        }
+      }
+    },
+    "player.error.media-tls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The secure connection to the media host failed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法与媒体服务器建立安全连接。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法與媒體伺服器建立安全連線。"
+          }
+        }
+      }
+    },
+    "player.error.media-response": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The source returned text or an error page instead of media."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源返回了文字或错误页面，没有返回媒体数据。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "來源傳回了文字或錯誤頁面，沒有傳回媒體資料。"
           }
         }
       }

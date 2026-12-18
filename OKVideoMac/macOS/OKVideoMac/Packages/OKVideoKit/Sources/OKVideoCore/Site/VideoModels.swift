@@ -932,11 +932,19 @@ public struct SitePlaybackResult: Equatable, Sendable {
 
     public var url: String
     public var needsParsing: Bool
+    public var usesSourceWebPage: Bool = false
     public var playURL: String?
     public var flag: String
     public var headers: HTTPHeaders
     public var format: String?
-    public var subtitles: [URL]
+    public var subtitleTracks: [PlaybackSubtitle]
+    public var subtitles: [URL] {
+        get { subtitleTracks.map(\.url) }
+        set { subtitleTracks = PlaybackSubtitle.replacingURLs(newValue, in: subtitleTracks) }
+    }
+    public var skipSegments: [PlaybackSkipSegment]
+    public var timeshift: PlaybackTimeshift?
+    public var webRequest: ProviderWebRequest?
     public var qualities: [PlaybackQuality]
     /// Provider fields retained for CatPaw/FongMi protocol completeness. The
     /// player may ignore an unsupported field, but the transport layer must
@@ -966,6 +974,10 @@ public struct SitePlaybackResult: Equatable, Sendable {
         headers: HTTPHeaders = [:],
         format: String? = nil,
         subtitles: [URL] = [],
+        subtitleTracks: [PlaybackSubtitle]? = nil,
+        skipSegments: [PlaybackSkipSegment] = [],
+        timeshift: PlaybackTimeshift? = nil,
+        webRequest: ProviderWebRequest? = nil,
         qualities: [PlaybackQuality] = [],
         key: String? = nil,
         click: String? = nil,
@@ -989,7 +1001,10 @@ public struct SitePlaybackResult: Equatable, Sendable {
         self.flag = flag
         self.headers = headers
         self.format = format
-        self.subtitles = subtitles
+        self.subtitleTracks = subtitleTracks ?? subtitles.map { PlaybackSubtitle(url: $0) }
+        self.skipSegments = skipSegments
+        self.timeshift = timeshift
+        self.webRequest = webRequest
         self.qualities = qualities
         self.key = key
         self.click = click
@@ -1071,6 +1086,7 @@ public enum SiteCapability: String, Codable, Sendable {
     case base64JSON
     case javaScriptSpider
     case javaDexSpider
+    case pythonSpider
     case xtream
     case unsupportedSpider
 }
@@ -1102,6 +1118,10 @@ public protocol SiteProvider {
     /// support metadata is not treated as a negative capability observation.
     func supportsContent(_ value: String) async throws -> Bool
     func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult
+    /// FongMi liveContent returns a playlist document, not a player result.
+    /// The input remains opaque: a provider may use an ID instead of a URL.
+    func liveContent(url: String) async throws -> JSONValue
+    func liveDanmaku(_ url: URL) async throws -> LiveDanmakuSubscription
     /// Rebuilds the current URL and transient request context for the same
     /// stable resource. The default implementation never falls through to a
     /// different source or episode.
@@ -1118,6 +1138,14 @@ public protocol SiteProvider {
 }
 
 public extension SiteProvider {
+    func liveDanmaku(_ url: URL) async throws -> LiveDanmakuSubscription {
+        throw AppError.unsupported("该来源未提供实时弹幕订阅接口")
+    }
+
+    func liveContent(url: String) async throws -> JSONValue {
+        throw AppError.unsupported("该来源未提供动态直播列表接口")
+    }
+
     func supportsContent(_ value: String) async throws -> Bool {
         false
     }

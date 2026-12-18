@@ -782,6 +782,13 @@ struct NodeBundleSourceDescriptor: Equatable, Sendable {
         Self.companionConfigurationURL(for: scriptURL, checksum: true)
     }
 
+    var manifestURL: URL? {
+        guard var components = URLComponents(url: scriptURL, resolvingAgainstBaseURL: false),
+              components.percentEncodedPath.lowercased().hasSuffix(".js") else { return nil }
+        components.percentEncodedPath = String(components.percentEncodedPath.dropLast(3)) + ".manifest.json"
+        return components.url
+    }
+
     static func supports(_ url: URL) -> Bool {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return false
@@ -955,11 +962,14 @@ struct NodeRuntimeProfileNamespace: Equatable, Sendable {
     let sourceIdentity: String
     let publisherIdentity: String
     let storageKey: String
+    let networkContext: ConfigurationRequestContext?
 
     init(
         configurationID: UUID?,
-        descriptor: NodeBundleSourceDescriptor
+        descriptor: NodeBundleSourceDescriptor,
+        networkContext: ConfigurationRequestContext? = nil
     ) {
+        self.networkContext = networkContext
         configurationIdentity = configurationID?.uuidString.lowercased()
             ?? "unassigned"
         sourceIdentity = descriptor.checksumURL.absoluteString
@@ -1207,7 +1217,8 @@ enum CatPawModuleCatalog {
             siteKey: key,
             displayName: displayName.isEmpty ? key : displayName,
             spiderType: integer(raw["type"]) ?? defaultType(for: kind),
-            apiPath: string(raw["api"]),
+            apiPath: FongMiNodeRoute.catalogAPI(string(raw["api"]), key: key,
+                type: integer(raw["type"]) ?? defaultType(for: kind)),
             enabled: boolean(raw["enable"] ?? raw["enabled"]) ?? true,
             searchable: integer(raw["searchable"]),
             capabilities: Set(capabilities),
@@ -1255,8 +1266,13 @@ enum CatPawModuleCatalog {
     }
 }
 
+private enum NodeSourceRequestScope {
+    @TaskLocal static var context: ConfigurationRequestContext?
+}
+
 actor NodeBundleRuntimeService {
     private struct CompanionConfiguration: Sendable {
+        let sourceData: Data
         let data: Data
         let md5: String
         let sha256: String
@@ -1277,6 +1293,8 @@ actor NodeBundleRuntimeService {
         let trustState: NodeBundleTrustState
         let configurationData: Data?
         let deterministicPatch: NodeBundleDeterministicPatch?
+        let signingFingerprint: String?
+        let secondarySHA256: String?
     }
 
     private enum StartupSource: Sendable {
@@ -1309,6 +1327,8 @@ actor NodeBundleRuntimeService {
         let configurationSHA256: String?
         let finalConfigurationChecksumURL: URL?
         let finalConfigurationScriptURL: URL?
+        let signature: FongMiNodeSignature?
+        let secondarySHA256: String?
 
         init(
             pinIdentity: String,
@@ -1320,7 +1340,9 @@ actor NodeBundleRuntimeService {
             configurationMD5: String? = nil,
             configurationSHA256: String? = nil,
             finalConfigurationChecksumURL: URL? = nil,
-            finalConfigurationScriptURL: URL? = nil
+            finalConfigurationScriptURL: URL? = nil,
+            signature: FongMiNodeSignature? = nil,
+            secondarySHA256: String? = nil
         ) {
             self.pinIdentity = pinIdentity
             self.finalChecksumURL = finalChecksumURL
@@ -1332,14 +1354,18 @@ actor NodeBundleRuntimeService {
             self.configurationSHA256 = configurationSHA256
             self.finalConfigurationChecksumURL = finalConfigurationChecksumURL
             self.finalConfigurationScriptURL = finalConfigurationScriptURL
+            self.signature = signature
+            self.secondarySHA256 = secondarySHA256
         }
     }
 
-    private static let maximumScriptSize = 16 * 1_024 * 1_024
+    private static let maximumScriptSize = 32 * 1_024 * 1_024
+    private static let maximumCacheMetadataSize = 4 * 1_024 * 1_024
     private static let maximumConfigurationSize = 5 * 1_024 * 1_024
 
     private let applicationSupportDirectory: URL
     private let cacheDirectory: URL
+    private let prepareSourceNetwork: (@Sendable (ConfigurationRequestContext) async throws -> URL)?
     private let remoteHTTPClient: HTTPClient
     private let localHTTPClient: HTTPClient
     private let nodeExecutableOverride: URL?
@@ -1376,10 +1402,13 @@ actor NodeBundleRuntimeService {
     private var restartTask: Task<Void, Never>?
     private var healthMonitorTask: Task<Void, Never>?
     private var profileMonitorTask: Task<Void, Never>?
+    private var nativeHostTask: Task<Void, Never>?
+    private var nativePlaybackHandler: NodePlaybackHost.Handler?
     private var lastProfileRevisionSnapshot: NodeProfileRevisionSnapshot?
     private var restartAttempt = 0
     private var startupCacheKey: String?
     private var startupProfileStorageKey: String?
+    private var startupNetworkContext: ConfigurationRequestContext?
     private var startupGeneration: UUID?
     private var startupStrategy: NodeBundleStartupStrategy?
     private var playbackLeases: [UUID: NodeRuntimePlaybackLease] = [:]
@@ -1397,11 +1426,13 @@ actor NodeBundleRuntimeService {
         diagnosticLogMaximumBytes: Int = 4 * 1_024 * 1_024,
         diagnosticLogRetainedFileCount: Int = 3,
         readinessTimeout: TimeInterval = 90,
-        readinessPollInterval: TimeInterval = 0.1
+        readinessPollInterval: TimeInterval = 0.1,
+        prepareSourceNetwork: (@Sendable (ConfigurationRequestContext) async throws -> URL)? = nil
     ) {
         self.applicationSupportDirectory = applicationSupportDirectory
         self.cacheDirectory = cacheDirectory
         self.remoteHTTPClient = remoteHTTPClient
+        self.prepareSourceNetwork = prepareSourceNetwork
         nodeExecutableOverride = nodeExecutableURL
         self.now = now
         self.migrationCommitHook = migrationCommitHook
@@ -1469,12 +1500,14 @@ actor NodeBundleRuntimeService {
     func loadConfiguration(
         from sourceURL: URL,
         configurationID: UUID? = nil,
-        startupStrategy: NodeBundleStartupStrategy = .remoteFirst
+        startupStrategy: NodeBundleStartupStrategy = .remoteFirst,
+        networkContext: ConfigurationRequestContext? = nil
     ) async throws -> LoadedConfiguration {
         let baseURL = try await ensureReady(
             from: sourceURL,
             configurationID: configurationID,
-            startupStrategy: startupStrategy
+            startupStrategy: startupStrategy,
+            networkContext: networkContext
         )
         return try await loadConfiguration(
             from: sourceURL,
@@ -1487,14 +1520,18 @@ actor NodeBundleRuntimeService {
     /// keeps its current loopback endpoint.
     func refreshConfiguration(
         from sourceURL: URL,
-        configurationID: UUID? = nil
+        configurationID: UUID? = nil,
+        networkContext: ConfigurationRequestContext? = nil
     ) async throws -> LoadedConfiguration {
         let descriptor = try NodeBundleSourceDescriptor(url: sourceURL)
         let namespace = NodeRuntimeProfileNamespace(
             configurationID: configurationID,
-            descriptor: descriptor
+            descriptor: descriptor,
+            networkContext: networkContext
         )
-        let refreshedBundle = try await downloadBundle(descriptor)
+        let refreshedBundle = try await NodeSourceRequestScope.$context.withValue(networkContext) {
+            try await downloadBundle(descriptor)
+        }
         try Task.checkCancellation()
         try validateBundleForExecution(refreshedBundle)
         let baseURL = try await ensureReady(
@@ -1566,12 +1603,14 @@ actor NodeBundleRuntimeService {
     func ensureReady(
         from sourceURL: URL,
         configurationID: UUID? = nil,
-        startupStrategy: NodeBundleStartupStrategy = .remoteFirst
+        startupStrategy: NodeBundleStartupStrategy = .remoteFirst,
+        networkContext: ConfigurationRequestContext? = nil
     ) async throws -> URL {
         let descriptor = try NodeBundleSourceDescriptor(url: sourceURL)
         let profileNamespace = NodeRuntimeProfileNamespace(
             configurationID: configurationID,
-            descriptor: descriptor
+            descriptor: descriptor,
+            networkContext: networkContext
         )
         return try await ensureReady(
             source: .descriptor(descriptor, profileNamespace),
@@ -1777,11 +1816,13 @@ actor NodeBundleRuntimeService {
         from sourceURL: URL,
         configurationID: UUID
     ) async throws -> NodeProfileRevisionSnapshot {
-        try ContractBConfigBuilder.validate(data)
+        try ContractBConfigBuilder.validateProfile(data)
         let descriptor = try NodeBundleSourceDescriptor(url: sourceURL)
         let namespace = NodeRuntimeProfileNamespace(
             configurationID: configurationID,
-            descriptor: descriptor
+            descriptor: descriptor,
+            networkContext: desiredProfileNamespace?.configurationIdentity == configurationID.uuidString.lowercased()
+                ? desiredProfileNamespace?.networkContext : nil
         )
         _ = try await ensureReady(
             source: .descriptor(descriptor, namespace),
@@ -1862,6 +1903,14 @@ actor NodeBundleRuntimeService {
         guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AppError.configuration("Node 服务的 /config 未返回 JSON 对象")
         }
+        if let wrapped = root["data"] as? [String: Any] { root = wrapped }
+        // FongMi exposes the video object as the configuration. Preserve its
+        // flags/parsers/rules alongside the existing CatPaw module catalogue.
+        if let video = root["video"] as? [String: Any] {
+            for (key, value) in video where key != "sites" && root[key] == nil {
+                root[key] = value
+            }
+        }
         let activeDescriptors = CatPawModuleCatalog.descriptors(in: root)
         guard !activeDescriptors.isEmpty else {
             throw AppError.configuration(
@@ -1870,7 +1919,7 @@ actor NodeBundleRuntimeService {
         }
         let catalogRoot = catalogData.flatMap {
             try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
-        }
+        }.map { ($0["data"] as? [String: Any]) ?? $0 }
         let catalogDescriptors = catalogRoot.map {
             CatPawModuleCatalog.descriptors(in: $0)
         } ?? []
@@ -1915,7 +1964,10 @@ actor NodeBundleRuntimeService {
             var site = rawMetadata(descriptor)
             site["key"] = descriptor.siteKey
             site["name"] = descriptor.displayName
-            site["type"] = descriptor.spiderType
+            // Node modules implement the Spider protocol even when their
+            // published route carries another module type. Keep that type in
+            // the route and metadata, as FongMi NodeConfigMapper does.
+            site["type"] = 3
             site["api"] = descriptor.apiPath
             site["okNodeRuntime"] = true
             site["okNodeModuleKind"] = CatPawModuleKind.video.rawValue
@@ -2115,12 +2167,15 @@ actor NodeBundleRuntimeService {
             "OKVIDEO_CONTRACT_B_CONFIG_PATH",
             "OKVIDEO_CONTRACT_B_STATE_PATH",
             "OKVIDEO_CONTRACT_B_PROFILE_PATH",
+            "OKVIDEO_CONTRACT_B_HOST_TOKEN",
             "OKVIDEO_TRANSFER_PATCH_MODULE",
             "OKVIDEO_DASH_TRANSPORT_MODULE",
             "OKVIDEO_TRANSFER_LEDGER_PATH",
             "OKVIDEO_INSTALLATION_UUID",
             "OKVIDEO_INSTALLATION_HMAC_KEY",
-            "OKVIDEO_TRANSFER_OWNER_SESSION_ID"
+            "OKVIDEO_TRANSFER_OWNER_SESSION_ID",
+            "OKVIDEO_SOURCE_NETWORK_MODULE",
+            "OKVIDEO_SOURCE_NETWORK_CONTEXT"
         ])
         guard Set(contractAdditions.keys).isSubset(of: allowedContractBNames) else {
             throw NodeBundleRuntimeError.invalidNodeEnvironment(
@@ -2152,7 +2207,7 @@ actor NodeBundleRuntimeService {
     ) throws {
         guard data.count <= Self.maximumScriptSize else {
             throw NodeBundleRuntimeError.integrityRejected(
-                "执行前脚本超过 16 MiB 限制"
+                "执行前脚本超过 32 MiB 限制"
             )
         }
         let actualMD5 = Self.md5Hex(data)
@@ -2310,7 +2365,7 @@ actor NodeBundleRuntimeService {
                     url: descriptor.checksumURL,
                     headers: headers,
                     timeout: 20,
-                    maximumResponseBytes: 256,
+                    maximumResponseBytes: FongMiNodeChecksum.maximumBytes,
                     retryPolicy: HTTPRetryPolicy(maximumRetries: 2),
                     allowsNonSuccessfulStatus: true
                 )
@@ -2340,24 +2395,7 @@ actor NodeBundleRuntimeService {
                 detail: error.localizedDescription
             )
         }
-        let checksum: String
-        do {
-            checksum = try checksumResponse.text()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-        } catch {
-            throw NodeBundleRuntimeError.integrityRejected(
-                "上游 .md5 响应无法解码"
-            )
-        }
-        guard checksum.range(
-            of: "^[0-9a-f]{32}$",
-            options: .regularExpression
-        ) != nil else {
-            throw NodeBundleRuntimeError.integrityRejected(
-                "上游 .md5 响应不是 32 位 MD5"
-            )
-        }
+        let checksum = try FongMiNodeChecksum.parse(checksumResponse.body)
 
         let scriptResponse: HTTPResponse
         do {
@@ -2410,6 +2448,9 @@ actor NodeBundleRuntimeService {
             finalChecksumURL: checksumResponse.url,
             finalScriptURL: scriptResponse.url
         )
+        guard !scriptResponse.body.isEmpty, scriptResponse.body.count <= Self.maximumScriptSize else {
+            throw NodeBundleRuntimeError.integrityRejected("Node 脚本为空或超过 32 MiB")
+        }
         let inputMD5 = Self.md5Hex(scriptResponse.body)
         guard inputMD5 == checksum else {
             throw NodeBundleRuntimeError.integrityRejected(
@@ -2460,11 +2501,32 @@ actor NodeBundleRuntimeService {
         let trustState: NodeBundleTrustState = descriptor.expectedSHA256 == nil
             ? .httpsTransport
             : .publisherSHA256
+        let trustedKey = try trustedSigningKeyForDownload(descriptor)
+        let manifest = try await downloadManifest(descriptor, headers: headers)
+        guard manifest != nil || trustedKey == nil else {
+            throw NodeBundleRuntimeError.integrityRejected("已签名 Node 源不能降为无签名包")
+        }
         let companion = await downloadCompanionConfiguration(
             descriptor,
             headers: headers,
             writer: writer
         )
+        let signature: FongMiNodeSignature?
+        if let manifest {
+            guard let companion else {
+                throw NodeBundleRuntimeError.integrityRejected("签名 Node 包缺少有效的 index.config.js")
+            }
+            let proof = FongMiNodeSignature(manifest: manifest, configurationSource: companion.sourceData)
+            _ = try proof.verify(originalIndexSHA256: inputSHA256,
+                configuration: companion.data, trustedFingerprint: trustedKey)
+            signature = proof
+        } else {
+            signature = nil
+        }
+        let secondary = try await downloadSecondary(
+            for: executableData, hasConfiguration: companion != nil, requiresPin: descriptor.expectedSHA256 != nil || signature != nil
+        )
+        try Task.checkCancellation()
         let metadata = CacheMetadata(
             pinIdentity: descriptor.pinIdentity,
             finalChecksumURL: checksumResponse.url,
@@ -2475,13 +2537,16 @@ actor NodeBundleRuntimeService {
             configurationMD5: companion?.md5,
             configurationSHA256: companion?.sha256,
             finalConfigurationChecksumURL: companion?.finalChecksumURL,
-            finalConfigurationScriptURL: companion?.finalScriptURL
+            finalConfigurationScriptURL: companion?.finalScriptURL,
+            signature: signature,
+            secondarySHA256: secondary.map(Self.sha256Hex)
         )
         let cacheURL = try installCacheAtomically(
             descriptor: descriptor,
             script: executableData,
             checksum: actualMD5,
             configuration: companion?.data,
+            secondary: secondary,
             metadata: metadata
         )
         let cached = try loadCachedBundle(descriptor, cacheURL: cacheURL)
@@ -2499,6 +2564,133 @@ actor NodeBundleRuntimeService {
         return cached
     }
 
+    /// Never run an updater or use an unsigned HTTP pointer. Download the
+    /// artifact bound by the authenticated entry via the normal source route.
+    /// Do not inherit the entry's credentials, cookies or request headers.
+    private func downloadSecondary(
+        for entry: Data, hasConfiguration: Bool, requiresPin: Bool
+    ) async throws -> Data? {
+        guard let target = try NodeSecondaryArtifact.descriptor(in: entry, requiresPin: requiresPin)
+        else {
+            _ = try NodeRuntimeContractDetector.detect(validatedBundleData: entry)
+            return nil
+        }
+        guard hasConfiguration else { throw NodeBundleRuntimeError.configurationContractInvalid }
+        try Task.checkCancellation()
+        let response = try await sendBundleRequest(HTTPRequest(
+            url: target.url, timeout: 60, maximumResponseBytes: target.size,
+            maximumRedirects: 0, redirectPolicy: .manual, retryPolicy: .none,
+            allowsNonSuccessfulStatus: true
+        ))
+        try Task.checkCancellation()
+        guard response.statusCode == 200, response.url == target.url else {
+            throw NodeBundleRuntimeError.integrityRejected("二级模块响应或地址无效")
+        }
+        try Self.checkSecondary(response.body, target: target, digest: Self.sha256Hex(response.body))
+        return response.body
+    }
+
+    private static func checkSecondary(
+        _ data: Data, target: NodeSecondaryArtifact, digest: String
+    ) throws {
+        guard data.count == target.size else {
+            throw NodeBundleRuntimeError.integrityRejected("二级模块长度不符")
+        }
+        try validateBundleDataForExecution(
+            data, expectedMD5: target.md5, expectedInternalSHA256: digest,
+            trustedSHA256: target.sha256, finalChecksumURL: target.url, finalScriptURL: target.url
+        )
+        guard try NodeRuntimeContractDetector.detect(validatedBundleData: data) == .hostIntegrated else {
+            throw NodeBundleRuntimeError.unsupportedHostContract
+        }
+    }
+
+    private static let secondaryName = "verified-module.cjs"
+
+    private static func checkedSecondaryURL(
+        entry: Data, directory: URL, digest: String, requiresPin: Bool
+    ) throws -> URL {
+        guard let target = try NodeSecondaryArtifact.descriptor(in: entry, requiresPin: requiresPin) else {
+            throw NodeBundleRuntimeError.integrityRejected("二级模块未绑定入口")
+        }
+        let url = directory.appendingPathComponent(secondaryName)
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == target.size else {
+            throw NodeBundleRuntimeError.integrityRejected("二级模块缓存无效")
+        }
+        try checkSecondary(Data(contentsOf: url, options: .mappedIfSafe), target: target, digest: digest)
+        return url
+    }
+
+    private func downloadManifest(_ descriptor: NodeBundleSourceDescriptor, headers: HTTPHeaders) async throws -> Data? {
+        guard let url = descriptor.manifestURL else {
+            throw NodeBundleRuntimeError.integrityRejected("无法构造 Node 签名清单地址")
+        }
+        let response: HTTPResponse
+        do {
+            response = try await sendBundleRequest(HTTPRequest(url: url, headers: headers, timeout: 20,
+                maximumResponseBytes: FongMiNodeManifest.maximumBytes,
+                retryPolicy: HTTPRetryPolicy(maximumRetries: 2), allowsNonSuccessfulStatus: true))
+            if response.statusCode == 404 { return nil }
+            guard (200...299).contains(response.statusCode) else {
+                throw HTTPClientError.statusCode(response.statusCode)
+            }
+        } catch {
+            throw NodeBundleRuntimeError.downloadFailed(resource: "Node 签名清单", detail: error.localizedDescription)
+        }
+        // HTTPS -> HTTP redirects still require the publisher's pinned script
+        // hash. A self-contained signature alone cannot establish that identity.
+        let requiresPin = try Self.requiresTrustedSHA256(finalChecksumURL: url, finalScriptURL: response.url)
+        if requiresPin, descriptor.expectedInputSHA256 == nil {
+            throw NodeBundleRuntimeError.integrityRejected("Node 签名清单降级到 HTTP，且没有发布者 SHA-256 固定值")
+        }
+        guard !response.body.isEmpty, response.body.count <= FongMiNodeManifest.maximumBytes else {
+            throw NodeBundleRuntimeError.integrityRejected("Node 签名清单为空或超过 32 KiB")
+        }
+        return response.body
+    }
+
+    private func signingKeyURL(_ descriptor: NodeBundleSourceDescriptor) -> URL {
+        applicationSupportDirectory.appendingPathComponent("NodeSigningKeys", isDirectory: true)
+            .appendingPathComponent(descriptor.legacyCacheKey + ".sha256")
+    }
+
+    private func persistedSigningKey(_ descriptor: NodeBundleSourceDescriptor) throws -> String? {
+        let url = signingKeyURL(descriptor)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard bytes.count == 64, let fingerprint = String(data: bytes, encoding: .utf8),
+              FongMiNodeManifest.isDigest(fingerprint) else {
+            throw NodeBundleRuntimeError.integrityRejected("Node 签名密钥信任记录损坏")
+        }
+        return fingerprint.lowercased()
+    }
+
+    private func persistSigningKey(_ fingerprint: String, descriptor: NodeBundleSourceDescriptor) throws {
+        if let existing = try persistedSigningKey(descriptor) {
+            guard existing == fingerprint else {
+                throw NodeBundleRuntimeError.integrityRejected("Node 发布者签名密钥已改变")
+            }
+            return
+        }
+        let url = signingKeyURL(descriptor)
+        try secureDirectory(url.deletingLastPathComponent())
+        try Data(fingerprint.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.synchronize()
+    }
+
+    private func trustedSigningKeyForDownload(_ descriptor: NodeBundleSourceDescriptor) throws -> String? {
+        if let existing = try persistedSigningKey(descriptor) { return existing }
+        // Recover a first-key commit interrupted after the atomic cache rename.
+        // Verify the proof; metadata alone must never establish a trusted key.
+        let cache = cacheURL(for: descriptor.cacheKey)
+        guard FileManager.default.fileExists(atPath: cache.appendingPathComponent("metadata.json").path) else { return nil }
+        return try loadCachedBundle(descriptor, cacheURL: cache).signingFingerprint
+    }
+
     private func downloadCompanionConfiguration(
         _ descriptor: NodeBundleSourceDescriptor,
         headers: HTTPHeaders,
@@ -2513,7 +2705,7 @@ actor NodeBundleRuntimeService {
                     url: checksumURL,
                     headers: headers,
                     timeout: 20,
-                    maximumResponseBytes: 256,
+                    maximumResponseBytes: FongMiNodeChecksum.maximumBytes,
                     retryPolicy: HTTPRetryPolicy(maximumRetries: 2),
                     allowsNonSuccessfulStatus: true
                 )
@@ -2521,24 +2713,14 @@ actor NodeBundleRuntimeService {
             guard (200...299).contains(checksumResponse.statusCode) else {
                 return nil
             }
-            let checksum = try checksumResponse.text()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            guard checksum.range(
-                of: "^[0-9a-f]{32}$",
-                options: .regularExpression
-            ) != nil else {
-                throw NodeBundleRuntimeError.integrityRejected(
-                    "上游 index.config.js.md5 格式无效"
-                )
-            }
+            let checksum = try FongMiNodeChecksum.parse(checksumResponse.body)
 
             let scriptResponse = try await sendBundleRequest(
                 HTTPRequest(
                     url: scriptURL,
                     headers: headers,
                     timeout: 30,
-                    maximumResponseBytes: Self.maximumConfigurationSize,
+                    maximumResponseBytes: FongMiNodeManifest.maximumConfigurationBytes,
                     retryPolicy: HTTPRetryPolicy(maximumRetries: 2),
                     allowsNonSuccessfulStatus: true
                 )
@@ -2558,6 +2740,7 @@ actor NodeBundleRuntimeService {
             let normalized = try ContractBCompanionConfigParser
                 .normalizedConfiguration(from: scriptResponse.body)
             return CompanionConfiguration(
+                sourceData: scriptResponse.body,
                 data: normalized,
                 md5: checksum,
                 sha256: Self.sha256Hex(normalized),
@@ -2582,7 +2765,12 @@ actor NodeBundleRuntimeService {
     private func sendBundleRequest(_ request: HTTPRequest) async throws -> HTTPResponse {
         var statusAttempt = 0
         while true {
-            let response = try await remoteHTTPClient.send(request)
+            let client: HTTPClient
+            if let context = NodeSourceRequestScope.context, context.requiresRelay {
+                guard let prepareSourceNetwork else { throw NodeBundleRuntimeError.endpointUnavailable("源网络转发尚未准备好") }
+                client = SourceNetworkHTTPClient(base: remoteHTTPClient, context: .success(context), prepare: prepareSourceNetwork)
+            } else { client = remoteHTTPClient }
+            let response = try await client.send(request)
             if (200...299).contains(response.statusCode) {
                 return response
             }
@@ -2705,7 +2893,8 @@ actor NodeBundleRuntimeService {
 
     private func loadCachedBundle(
         _ descriptor: NodeBundleSourceDescriptor,
-        cacheURL: URL
+        cacheURL: URL,
+        recordSigningTrust: Bool = true
     ) throws -> CachedBundle {
         let scriptURL = cacheURL.appendingPathComponent("index.js")
         let checksumURL = cacheURL.appendingPathComponent("index.js.md5")
@@ -2715,10 +2904,11 @@ actor NodeBundleRuntimeService {
         let metadataURL = cacheURL.appendingPathComponent("metadata.json")
         let metadata: CacheMetadata
         do {
-            metadata = try JSONDecoder().decode(
-                CacheMetadata.self,
-                from: Data(contentsOf: metadataURL)
-            )
+            let bytes = try Data(contentsOf: metadataURL, options: .mappedIfSafe)
+            guard bytes.count <= Self.maximumCacheMetadataSize else {
+                throw NodeBundleRuntimeError.invalidCacheMetadata("缓存元数据超过 4 MiB")
+            }
+            metadata = try JSONDecoder().decode(CacheMetadata.self, from: bytes)
         } catch {
             throw NodeBundleRuntimeError.invalidCacheMetadata(
                 error.localizedDescription
@@ -2731,7 +2921,7 @@ actor NodeBundleRuntimeService {
         }
         let data = try Data(contentsOf: scriptURL, options: .mappedIfSafe)
         guard data.count <= Self.maximumScriptSize else {
-            throw NodeBundleRuntimeError.integrityRejected("缓存超过 16 MiB 限制")
+            throw NodeBundleRuntimeError.integrityRejected("缓存超过 32 MiB 限制")
         }
         let expected = try String(contentsOf: checksumURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2780,6 +2970,29 @@ actor NodeBundleRuntimeService {
         } else {
             configurationData = nil
         }
+        let trustedKey = try persistedSigningKey(descriptor)
+        let signingFingerprint: String?
+        if let proof = metadata.signature {
+            signingFingerprint = try proof.verify(
+                originalIndexSHA256: descriptor.deterministicPatch?.inputSHA256 ?? actualSHA256,
+                configuration: configurationData, trustedFingerprint: trustedKey)
+        } else {
+            guard trustedKey == nil else {
+                throw NodeBundleRuntimeError.integrityRejected("已签名 Node 源的缓存不能降为无签名包")
+            }
+            signingFingerprint = nil
+        }
+        if let digest = metadata.secondarySHA256 {
+            guard configurationData != nil else { throw NodeBundleRuntimeError.configurationContractInvalid }
+            _ = try Self.checkedSecondaryURL(
+                entry: data, directory: cacheURL, digest: digest,
+                requiresPin: descriptor.expectedSHA256 != nil || signingFingerprint != nil
+            )
+        }
+        // Staging validation must not change persistent trust before commit.
+        if recordSigningTrust, let signingFingerprint {
+            try persistSigningKey(signingFingerprint, descriptor: descriptor)
+        }
         return CachedBundle(
             sourceID: descriptor.sourceID,
             cacheKey: descriptor.cacheKey,
@@ -2792,7 +3005,9 @@ actor NodeBundleRuntimeService {
             runtimeDirectory: try runtimeDirectory(for: descriptor),
             trustState: trustState,
             configurationData: configurationData,
-            deterministicPatch: descriptor.deterministicPatch
+            deterministicPatch: descriptor.deterministicPatch,
+            signingFingerprint: signingFingerprint,
+            secondarySHA256: metadata.secondarySHA256
         )
     }
 
@@ -2820,7 +3035,7 @@ actor NodeBundleRuntimeService {
         let checksumURL = legacyURL.appendingPathComponent("index.js.md5")
         let inputData = try Data(contentsOf: scriptURL, options: .mappedIfSafe)
         guard inputData.count <= Self.maximumScriptSize else {
-            throw NodeBundleRuntimeError.integrityRejected("旧缓存超过 16 MiB 限制")
+            throw NodeBundleRuntimeError.integrityRejected("旧缓存超过 32 MiB 限制")
         }
         guard String(data: inputData, encoding: .utf8) != nil else {
             throw NodeBundleRuntimeError.integrityRejected("旧缓存脚本不是有效 UTF-8")
@@ -2912,6 +3127,7 @@ actor NodeBundleRuntimeService {
         script: Data,
         checksum: String,
         configuration: Data? = nil,
+        secondary: Data? = nil,
         metadata: CacheMetadata,
         beforeCommit: (() throws -> Void)? = nil
     ) throws -> URL {
@@ -2943,6 +3159,11 @@ actor NodeBundleRuntimeService {
         }
         try JSONEncoder().encode(metadata).write(to: metadataURL, options: .atomic)
         var files = [scriptURL, checksumURL, metadataURL]
+        if let secondary {
+            let url = staging.appendingPathComponent(Self.secondaryName)
+            try secondary.write(to: url, options: .atomic)
+            files.append(url)
+        }
         if configuration != nil { files.append(configurationURL) }
         for file in files {
             try FileManager.default.setAttributes(
@@ -2953,7 +3174,7 @@ actor NodeBundleRuntimeService {
             try handle.synchronize()
             try handle.close()
         }
-        _ = try loadCachedBundle(descriptor, cacheURL: staging)
+        _ = try loadCachedBundle(descriptor, cacheURL: staging, recordSigningTrust: false)
         try beforeCommit?()
 
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -3454,6 +3675,7 @@ actor NodeBundleRuntimeService {
         let profileStorageKey = source.profileNamespace.storageKey
         if activeBundleCacheKey == cacheKey,
            activeProfileStorageKey == profileStorageKey,
+           desiredProfileNamespace?.networkContext == source.profileNamespace.networkContext,
            process?.isRunning == true,
            let serviceBaseURL,
            case .running(let publishedURL) = status,
@@ -3492,6 +3714,7 @@ actor NodeBundleRuntimeService {
             }
             let joinsCurrentStartup = startupCacheKey == cacheKey
                 && startupProfileStorageKey == profileStorageKey
+                && startupNetworkContext == source.profileNamespace.networkContext
             recordStartupLifecycle(
                 code: .runtimeStartupJoined,
                 message: joinsCurrentStartup
@@ -3543,6 +3766,7 @@ actor NodeBundleRuntimeService {
         startupGeneration = generation
         startupCacheKey = cacheKey
         startupProfileStorageKey = profileStorageKey
+        startupNetworkContext = source.profileNamespace.networkContext
         self.startupStrategy = startupStrategy
         recordStartupLifecycle(
             code: .runtimeStartRequested,
@@ -3598,6 +3822,7 @@ actor NodeBundleRuntimeService {
         case .cached(let candidate, _):
             guard let desiredBundle else { return false }
             return desiredBundle.sha256 == candidate.sha256
+                && desiredBundle.secondarySHA256 == candidate.secondarySHA256
                 && desiredBundle.configurationData == candidate.configurationData
         }
     }
@@ -3611,10 +3836,9 @@ actor NodeBundleRuntimeService {
             let bundle: CachedBundle
             switch source {
             case .descriptor(let descriptor, _):
-                bundle = try await obtainBundle(
-                    descriptor,
-                    startupStrategy: startupStrategy
-                )
+                bundle = try await NodeSourceRequestScope.$context.withValue(source.profileNamespace.networkContext) {
+                    try await obtainBundle(descriptor, startupStrategy: startupStrategy)
+                }
             case .cached(let cached, _):
                 bundle = cached
             }
@@ -3699,9 +3923,18 @@ actor NodeBundleRuntimeService {
             contentsOf: bundle.scriptURL,
             options: .mappedIfSafe
         )
-        let contract = try NodeRuntimeContractDetector.detect(
-            validatedBundleData: validatedBundleData
-        )
+        let contract: NodeRuntimeContractKind
+        let executableBundleURL: URL
+        if let digest = bundle.secondarySHA256 {
+            executableBundleURL = try Self.checkedSecondaryURL(
+                entry: validatedBundleData, directory: bundle.scriptURL.deletingLastPathComponent(),
+                digest: digest, requiresPin: bundle.expectedSHA256 != nil || bundle.signingFingerprint != nil
+            )
+            contract = .hostIntegrated
+        } else {
+            contract = try NodeRuntimeContractDetector.detect(validatedBundleData: validatedBundleData)
+            executableBundleURL = bundle.scriptURL
+        }
         activeRuntimeContract = contract
         let nodeExecutable = try nodeExecutableURL()
         let launcherURL = bundle.runtimeDirectory.appendingPathComponent("launcher.js")
@@ -3736,7 +3969,20 @@ actor NodeBundleRuntimeService {
         }
         activeProfileURL = profileURL
         var playbackEnvironment = try transferEnvironment(for: bundle)
-        let executableBundleURL = bundle.scriptURL
+        if let context = profileNamespace.networkContext, context.requiresRelay {
+            guard let prepareSourceNetwork else { throw NodeBundleRuntimeError.endpointUnavailable("源网络转发尚未准备好") }
+            let endpoint = try await prepareSourceNetwork(context)
+            try Task.checkCancellation()
+            let module = try Self.validatedNodePatchResourceURL(named: "source-network",
+                expectedSHA256: "1deb669cc988112e144dc2be474d182109e293172fa37c59551cdac4361ac6a9")
+            let contextURL = bundle.runtimeDirectory.appendingPathComponent("source-network.json")
+            let data = try JSONEncoder().encode(["endpoint": endpoint.absoluteString])
+            try data.write(to: contextURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: contextURL.path)
+            activeContractCleanupURLs.append(contextURL)
+            playbackEnvironment["OKVIDEO_SOURCE_NETWORK_MODULE"] = module.path
+            playbackEnvironment["OKVIDEO_SOURCE_NETWORK_CONTEXT"] = contextURL.path
+        }
         if contract == .hostIntegrated {
             let moduleURL = try Self.validatedNodePatchResourceURL(named: "bilibili-streaming",
                 expectedSHA256: DASHRuntimeCompatibility.moduleSHA256)
@@ -3749,7 +3995,7 @@ actor NodeBundleRuntimeService {
             configurationData: bundle.configurationData,
             transferEnvironment: playbackEnvironment
         )
-        activeContractCleanupURLs = launchPlan.cleanupURLs
+        activeContractCleanupURLs += launchPlan.cleanupURLs
         writer.write(
             NodeDiagnosticEvent(
                 timestamp: now(),
@@ -3819,6 +4065,16 @@ actor NodeBundleRuntimeService {
             writer.writeNodeOutput(data)
         }
 
+        // Network preparation may have suspended this actor. Recheck both
+        // identities after that suspension, immediately before spawning Node.
+        try validateBundleForExecution(bundle)
+        if let digest = bundle.secondarySHA256 {
+            _ = try Self.checkedSecondaryURL(
+                entry: validatedBundleData, directory: bundle.scriptURL.deletingLastPathComponent(),
+                digest: digest, requiresPin: bundle.expectedSHA256 != nil || bundle.signingFingerprint != nil
+            )
+        }
+        try Task.checkCancellation()
         let process = Process()
         let generation = UUID()
         processGeneration = generation
@@ -3866,6 +4122,16 @@ actor NodeBundleRuntimeService {
 
         self.process = process
         outputPipe = pipe
+        if contract == .hostIntegrated, let stateURL = launchPlan.stateFileURL,
+           let token = launchPlan.environmentAdditions["OKVIDEO_CONTRACT_B_HOST_TOKEN"] {
+            nativeHostTask = Task { [weak self] in
+                await self?.serveNativeHost(
+                    stateURL: URL(fileURLWithPath: stateURL.path + ".host"),
+                    token: token, profileKey: profileNamespace.storageKey,
+                    generation: generation, pid: process.processIdentifier
+                )
+            }
+        }
         writer.write(
             NodeDiagnosticEvent(
                 timestamp: now(),
@@ -4033,7 +4299,68 @@ actor NodeBundleRuntimeService {
         }
     }
 
+    func setNativePlaybackHandler(_ handler: @escaping NodePlaybackHost.Handler) {
+        nativePlaybackHandler = handler
+    }
+
+    /// Runs before configuration readiness: publishers may await a native
+    /// Cookie/UA call inside start(). Waiting until /config succeeds deadlocks.
+    private func serveNativeHost(stateURL: URL, token: String, profileKey: String,
+                                 generation: UUID, pid: Int32) async {
+        struct State: Decodable { let pid: Int32; let port: Int; let token: String }
+        struct Message: Decodable { let id: String; let action: String; let opt: JSONValue }
+        while !Task.isCancelled, processGeneration == generation, process?.isRunning == true {
+            do {
+                guard let bytes = try? Data(contentsOf: stateURL), bytes.count <= 4096,
+                      let state = try? JSONDecoder().decode(State.self, from: bytes),
+                      state.pid == pid, state.token == token, (1...65535).contains(state.port),
+                      let endpoint = URL(string: "http://127.0.0.1:\(state.port)/native-host") else {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    continue
+                }
+                let headers: HTTPHeaders = ["X-OKVideo-Host-Capability": token]
+                let response = try await localHTTPClient.send(HTTPRequest(url: endpoint,
+                    headers: headers, timeout: 4, maximumResponseBytes: 16384,
+                    maximumRedirects: 0, retryPolicy: .none))
+                try Task.checkCancellation()
+                guard processGeneration == generation else { return }
+                if response.statusCode == 200,
+                   let message = try? JSONDecoder().decode(Message.self, from: response.body),
+                   UUID(uuidString: message.id) != nil,
+                   ["getCookie", "setCookie", "getUserAgent", "getPlayInfo", "clearDanmu", "danmuPush"].contains(message.action) {
+                    let result: JSONValue
+                    if ["getPlayInfo", "clearDanmu", "danmuPush"].contains(message.action) {
+                        var options = message.opt.objectValue ?? [:]
+                        // This URL comes from the attested runtime generation,
+                        // never from the provider's /msg payload.
+                        options["runtimeBaseURL"] = serviceBaseURL.map { .string($0.absoluteString) } ?? .null
+                        result = await nativePlaybackHandler?(message.action, .object(options), profileKey)
+                            ?? NodePlaybackHost.failure
+                    } else {
+                        let profile = try await NodeWebProfile.profile(key: profileKey)
+                        result = await profile.respond(action: message.action, options: message.opt)
+                    }
+                    try Task.checkCancellation()
+                    guard processGeneration == generation else { return }
+                    let encoded = try JSONEncoder().encode(result)
+                    let reply = encoded.count <= 65_536 ? encoded : try JSONEncoder().encode(NodePlaybackHost.failure)
+                    _ = try await localHTTPClient.send(HTTPRequest(
+                        url: endpoint.appendingPathComponent(message.id), method: .post,
+                        headers: headers, body: reply, timeout: 2,
+                        maximumResponseBytes: 4096, maximumRedirects: 0, retryPolicy: .none))
+                } else {
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+            } catch {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+    }
+
     private func stopProcess(publishing newStatus: NodeRuntimeStatus?) {
+        nativeHostTask?.cancel()
+        nativeHostTask = nil
         healthMonitorTask?.cancel()
         healthMonitorTask = nil
         profileMonitorTask?.cancel()
@@ -4065,6 +4392,8 @@ actor NodeBundleRuntimeService {
     ) {
         guard generation == processGeneration else { return }
         guard case .running = status else { return }
+        nativeHostTask?.cancel()
+        nativeHostTask = nil
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         activeDiagnosticWriter?.flushNodeOutput()
         activeDiagnosticWriter?.write(

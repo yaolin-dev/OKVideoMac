@@ -420,6 +420,25 @@ final class PlaybackResolverTests: XCTestCase {
         })
     }
 
+    func testRecordedEmptyAddressDoesNotRepeatTheMediaGETToDiagnoseIt() async {
+        let http = ScriptedProbeHTTPClient(responses: [])
+        let resolver = PlaybackResolver(parseExecutor: FixtureParseExecutor(results: [:]),
+            mediaProbe: DefaultMediaProbe(httpClient: http))
+        let result = SitePlaybackResult(url: "http://127.0.0.1:19978/proxy/media/" + UUID().uuidString,
+            needsParsing: false, flag: "fixture", validationPolicy: .playerAuthoritative)
+        let selected = PlaybackCandidate(siteKey: "fixture", siteName: "Fixture", sourceName: "Stream",
+            episodeName: "Movie", result: result)
+        let events = await collect(resolver.resolve(.init(candidates: [selected], parsers: [])) { _, _ in
+            throw PlaybackPreparationIssue.emptyAddress
+        })
+        XCTAssertTrue(events.contains { event in
+            if case .preparationIssue(.emptyAddress) = event { return true }
+            return false
+        })
+        let requests = await http.requests()
+        XCTAssertTrue(requests.isEmpty)
+    }
+
     func testAndroidBridgeFailureDiagnosesUpstreamBeforeReportingMPVError() async {
         let url = "http://127.0.0.1:19978/proxy/media/session-123"
         let resolver = PlaybackResolver(

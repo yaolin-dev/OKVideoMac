@@ -19,7 +19,7 @@ final class QuarkSeekRecoveryTests: XCTestCase {
         XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media(), omitFormatHint: true).last!.contains("cache-pause-wait=3"))
     }
     func testOtherRoutesPlaylistLocalAndStandardPlaybackKeepExistingPolicy() {
-        for value in [media(route: "优汐智1"), media(route: "夸父智1", format: nil), media(format: "dash"), media(format: "m3u8"), media(format: "mpegts"), media(bridge: false)] {
+        for value in [media(route: "Synthetic adaptive", format: nil), media(route: "夸父智1", format: nil), media(format: "dash"), media(format: "m3u8"), media(format: "mpegts"), media(bridge: false)] {
             XCTAssertFalse(MPVTVBoxPlaybackPolicy.usesCloudFileBuffering(value))
             XCTAssertFalse(MPVTVBoxPlaybackPolicy.loadCommand(for: value).last!.contains("cache-pause-wait=3"))
         }

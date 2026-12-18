@@ -2,6 +2,20 @@ import XCTest
 @testable import OKVideoCore
 
 final class LiveSourceLoaderTests: XCTestCase {
+    func testProviderDescriptorNeverFetchesURLAsAStaticList() async throws {
+        let client = LiveDescriptorNoHTTP()
+        for api in ["csp_Live", "./live.js", "./live.py", "node:/spider/live/3"] {
+            let descriptor = LiveConfiguration(name: "Live", url: "https://must-not-fetch.invalid/list", api: api)
+            let text = String(decoding: try JSONEncoder().encode(descriptor), as: UTF8.self)
+            do {
+                _ = try await LiveSourceLoader(httpClient: client).load(.pasted(text: text, baseURL: nil))
+                XCTFail("Dynamic provider lost its runtime identity")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("所属配置")) }
+        }
+        let count = await client.count
+        XCTAssertEqual(count, 0)
+    }
+
     func testRemoteM3ULoadUsesFinalResponseURLAsBase() async throws {
         let finalURL = URL(string: "https://cdn.example.invalid/live/main.m3u")!
         let client = LiveLoaderStubHTTPClient(
@@ -62,5 +76,13 @@ final class SettingsSourceBudgetTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(requests[1].totalTimeout), try XCTUnwrap(requests[0].totalTimeout))
         XCTAssertLessThanOrEqual(requests[0].totalTimeout!, 30)
         XCTAssertTrue(requests.allSatisfy { $0.earlyResponseLimitBytes == LiveSourceLoader.maximumSourceSize })
+    }
+}
+
+private actor LiveDescriptorNoHTTP: HTTPClient {
+    private(set) var count = 0
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        count += 1
+        throw AppError.live("Unexpected HTTP")
     }
 }

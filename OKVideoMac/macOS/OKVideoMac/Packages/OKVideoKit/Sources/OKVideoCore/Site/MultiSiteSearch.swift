@@ -1249,7 +1249,7 @@ public struct MultiSiteSearch {
         capability: SiteCapability
     ) -> TimeInterval {
         switch capability {
-        case .javaDexSpider:
+        case .javaDexSpider, .pythonSpider:
             return min(max(base, 30), 45)
         default:
             return base

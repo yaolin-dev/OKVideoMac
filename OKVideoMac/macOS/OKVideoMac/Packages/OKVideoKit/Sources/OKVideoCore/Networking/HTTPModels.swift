@@ -77,6 +77,9 @@ public struct HTTPRetryPolicy: Equatable, Sendable {
 }
 
 public enum HTTPRedirectPolicy: Equatable, Sendable {
+    /// Return the redirect response for a caller that owns hop-by-hop policy,
+    /// such as an isolated browser profile that must persist Set-Cookie first.
+    case manual
     /// Preserve the existing provider behavior and follow redirects up to the
     /// request's redirect-count limit.
     case follow

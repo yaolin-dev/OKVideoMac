@@ -46,6 +46,7 @@ enum PrimaryToolbarMetrics {
 /// the browser is inactive. A native control also keeps titlebar dragging from
 /// consuming clicks in the transparent area around the chevron.
 struct BrowserToolbarBackButton: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     let help: String
     let identifier: String
     let action: () -> Void
@@ -62,6 +63,7 @@ struct BrowserToolbarBackButton: NSViewRepresentable {
 
     private func update(_ button: BrowserToolbarBackNSButton) {
         button.configure(help: help, identifier: identifier, action: action)
+        button.isEnabled = isEnabled
     }
 }
 

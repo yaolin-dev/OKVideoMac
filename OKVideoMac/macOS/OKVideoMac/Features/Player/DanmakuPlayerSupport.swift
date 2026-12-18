@@ -62,12 +62,26 @@ enum DanmakuDensity: String, CaseIterable, Identifiable {
     }
 }
 
+struct DanmakuContinuationSelection {
+    let edition: DanmakuEditionIdentity
+    let generation: UInt64
+    let source: DanmakuSourceDescriptor
+    let authority: DanmakuSelectionAuthority
+    let offset: TimeInterval
+}
+
 @MainActor
 final class DanmakuSessionCoordinator: ObservableObject {
     @Published private(set) var loadState: DanmakuLoadState = .disabled
     @Published private(set) var searchState: DanmakuSearchState = .idle
     @Published private(set) var timeline = DanmakuTimeline(comments: [])
     @Published private(set) var timelineRevision: UInt64 = 0
+    @Published private(set) var liveSessionID: UUID?
+    @Published private(set) var liveStatus: String?
+    private var liveSession: LiveDanmakuPlaybackSession?
+    private var liveSubscribe: LiveDanmakuPlaybackSession.Subscribe?
+    private var liveSnapshot: (@MainActor () -> PlayerSnapshot)?
+    var isLive: Bool { selectedSource.map { LiveDanmakuReference($0.runtime.url) != nil } ?? false }
     @Published private(set) var candidates: [DanmakuSourceDescriptor] = []
     @Published private(set) var selectedSource: DanmakuSourceDescriptor?
     @Published private(set) var selectionDescription = ""
@@ -76,7 +90,7 @@ final class DanmakuSessionCoordinator: ObservableObject {
         didSet {
             defaults.set(isEnabled, forKey: Keys.enabled)
             if !isEnabled {
-                resolveTask?.cancel(); searchTask?.cancel(); loadTask?.cancel()
+                resolveTask?.cancel(); searchTask?.cancel(); loadTask?.cancel(); cancelLiveSession()
                 epoch = UUID(); searchState = .idle; replaceTimeline(.init(comments: [])); loadState = .disabled
             } else { resumeCurrentSessionIfNeeded() }
         }
@@ -133,12 +147,22 @@ final class DanmakuSessionCoordinator: ObservableObject {
     }
     deinit { if let pushObserver { NotificationCenter.default.removeObserver(pushObserver) } }
 
-    func begin(context: DanmakuPlaybackContext?, playbackSessionID: UUID, database: SQLiteStore) {
+    func begin(context: DanmakuPlaybackContext?, playbackSessionID: UUID, database: SQLiteStore,
+               liveSubscribe: LiveDanmakuPlaybackSession.Subscribe? = nil,
+               liveSnapshot: (@MainActor () -> PlayerSnapshot)? = nil,
+               continuing: DanmakuContinuationSelection? = nil) {
         endSession()
         self.context = context; self.playbackSessionID = playbackSessionID; self.database = database
+        self.liveSubscribe = liveSubscribe; self.liveSnapshot = liveSnapshot
         guard isEnabled, let context else { loadState = isEnabled ? .unavailable : .disabled; return }
         selection = .init(playbackSessionID: playbackSessionID, runtimeGeneration: context.runtimeGeneration)
         loadState = .resolvingSource
+        if let continuing, continuing.edition == context.editionIdentity,
+           continuing.generation == context.runtimeGeneration {
+            offset = continuing.offset
+            choose(continuing.source, authority: continuing.authority)
+            return
+        }
         let token = epoch
         resolveTask = Task { [weak self] in
             let bindings = (try? await database.danmakuBindings(configurationID: context.contentIdentity.configurationID)) ?? []
@@ -168,8 +192,7 @@ final class DanmakuSessionCoordinator: ObservableObject {
             }
             guard self.owns(token) else { return }
             if let requestID = context.upstreamRequestID, let event = DanmakuPushEvent.pending[requestID] {
-                self.acceptPush(event)
-                if self.selectedSource != nil { return }
+                if self.acceptPush(event) { return }
             }
             if let source = DanmakuProvidedSourcePolicy.automaticSource(from: context.providedSources) {
                 self.choose(source, authority: .providedSource)
@@ -180,7 +203,14 @@ final class DanmakuSessionCoordinator: ObservableObject {
             }
         }
     }
+    func continuationSelection() -> DanmakuContinuationSelection? {
+        guard let context, let source = selectedSource, let selection,
+              selection.authority >= .savedBinding else { return nil }
+        return .init(edition: context.editionIdentity, generation: context.runtimeGeneration,
+                     source: source, authority: selection.authority, offset: offset)
+    }
     func endSession() {
+        cancelLiveSession(); liveSubscribe = nil; liveSnapshot = nil
         resolveTask?.cancel(); loadTask?.cancel(); searchTask?.cancel()
         resolveTask = nil; loadTask = nil; searchTask = nil
         epoch = UUID(); searchRevision = UUID()
@@ -196,7 +226,8 @@ final class DanmakuSessionCoordinator: ObservableObject {
             loadState = isEnabled ? .unavailable : .disabled
             return
         }
-        begin(context: context, playbackSessionID: playbackSessionID, database: database)
+        begin(context: context, playbackSessionID: playbackSessionID, database: database,
+              liveSubscribe: liveSubscribe, liveSnapshot: liveSnapshot, continuing: continuationSelection())
     }
     func select(_ source: DanmakuSourceDescriptor) {
         resolveTask?.cancel(); searchTask?.cancel(); searchRevision = UUID()
@@ -211,7 +242,7 @@ final class DanmakuSessionCoordinator: ObservableObject {
     }
     func rematch() {
         guard let context, let playbackSessionID, isEnabled else { return }
-        resolveTask?.cancel(); loadTask?.cancel(); searchTask?.cancel()
+        resolveTask?.cancel(); loadTask?.cancel(); searchTask?.cancel(); cancelLiveSession()
         epoch = UUID(); let token = epoch
         selection = .init(playbackSessionID: playbackSessionID, runtimeGeneration: context.runtimeGeneration)
         selectedSource = nil; offset = 0; replaceTimeline(.init(comments: []))
@@ -223,6 +254,7 @@ final class DanmakuSessionCoordinator: ObservableObject {
                      runtime: .init(url: url, runtimeGeneration: context.runtimeGeneration)))
     }
     func updateOffset(_ value: TimeInterval) {
+        guard !isLive else { return }
         offset = min(max(value.isFinite ? value : 0, -120), 120)
         persistCurrentBinding(authority: .userSelection)
     }
@@ -235,7 +267,8 @@ final class DanmakuSessionCoordinator: ObservableObject {
         guard !endpoints.isEmpty, !request.searchTitle.isEmpty else { loadState = .unavailable; return }
         searchState = .searching; loadState = .resolvingSource
         do {
-            let result = try await client.search(keyword: request.searchTitle, endpoints: endpoints, generation: context.runtimeGeneration)
+            let result = try await client.search(keyword: request.searchTitle, endpoints: endpoints, generation: context.runtimeGeneration,
+                episode: context.editionIdentity.episode.title, title: context.contentIdentity.title)
             guard owns(token), selection?.authority == DanmakuSelectionAuthority.none else { return }
             guard result.successfulServices > 0 else {
                 searchState = .failed(message: "弹幕服务暂不可用，可重试")
@@ -244,7 +277,9 @@ final class DanmakuSessionCoordinator: ObservableObject {
             let matched = DanmakuMatcher.candidates(result.sources, for: request, preferredWork: preferredWork)
             candidates = Array((matched.isEmpty ? result.sources : matched).prefix(24))
             searchState = candidates.isEmpty ? .empty : .results(candidates)
-            if let source = DanmakuMatcher.automaticSource(result.sources, for: request, preferredWork: preferredWork) {
+            if request.isMain, result.requestedEpisodeSources.count == 1, let source = result.requestedEpisodeSources.first {
+                choose(source, authority: .providedSource)
+            } else if let source = DanmakuMatcher.automaticSource(result.sources, for: request, preferredWork: preferredWork) {
                 choose(source, authority: .automaticMatch)
             } else {
                 loadState = candidates.isEmpty ? .unavailable : .awaitingSelection(candidates)
@@ -265,7 +300,8 @@ final class DanmakuSessionCoordinator: ObservableObject {
             do {
                 guard let self else { return }
                 let endpoints = await self.searchEndpoints(context)
-                let result = try await client.search(keyword: keyword, endpoints: endpoints, generation: context.runtimeGeneration)
+                let result = try await client.search(keyword: keyword, endpoints: endpoints, generation: context.runtimeGeneration,
+                    episode: context.editionIdentity.episode.title)
                 guard self.owns(token), self.searchRevision == revision else { return }
                 self.candidates = result.sources
                 self.searchState = result.successfulServices == 0 ? .failed(message: "弹幕服务暂不可用") :
@@ -280,8 +316,39 @@ final class DanmakuSessionCoordinator: ObservableObject {
             runtimeGeneration: context.runtimeGeneration, basedOnRevision: selection.selectionRevision) else { return }
         self.selection = selection; selectedSource = source
         selectionDescription = authority >= .savedBinding ? "手动选择" : (authority == .providedSource ? "源提供" : "自动匹配")
-        loadTask?.cancel(); replaceTimeline(.init(comments: [])); loadState = .loading(source)
+        loadTask?.cancel(); cancelLiveSession(); replaceTimeline(.init(comments: [])); loadState = .loading(source)
         let revision = selection.selectionRevision, token = epoch
+        if LiveDanmakuReference(source.runtime.url) != nil {
+            offset = 0
+            guard let liveSubscribe, let liveSnapshot else {
+                loadState = .failed(source, message: "当前播放没有可用的实时弹幕来源"); return
+            }
+            var persisted = false
+            let session = LiveDanmakuPlaybackSession(source: source.runtime.url, subscribe: liveSubscribe,
+                snapshot: liveSnapshot) { [weak self] update in
+                guard let self, self.owns(token), self.selection?.selectionRevision == revision else { return }
+                switch update {
+                case .timeline(let value):
+                    self.replaceTimeline(value); self.loadState = .ready(source, value)
+                    self.liveStatus = "实时弹幕已连接"
+                    if !persisted, !value.comments.isEmpty {
+                        persisted = true
+                        self.persistCurrentBinding(authority: authority == .savedBinding ? .userSelection : authority)
+                    }
+                case .status(let state, let message):
+                    self.liveStatus = (state == .ready ? "实时弹幕已连接" : "实时弹幕正在重连")
+                        + (message.isEmpty ? "" : "：" + message)
+                    if state == .ready { self.loadState = .ready(source, self.timeline) }
+                case .failed(let message):
+                    self.liveStatus = nil; self.loadState = .failed(source, message: "实时弹幕失败：" + message)
+                case .ended:
+                    self.liveStatus = "实时弹幕已结束"
+                    self.loadState = self.timeline.comments.isEmpty ? .empty(source) : .ready(source, self.timeline)
+                }
+            }
+            liveSession = session; liveSessionID = session.id; liveStatus = "正在连接实时弹幕…"
+            session.start(); return
+        }
         loadTask = Task { [weak self, client] in
             do {
                 let parsed = try await client.load(source)
@@ -327,7 +394,8 @@ final class DanmakuSessionCoordinator: ObservableObject {
     }
     private func restore(_ binding: DanmakuBinding, context: DanmakuPlaybackContext) async -> DanmakuSourceDescriptor? {
         guard let request = context.matchRequest else { return nil }
-        let result = try? await client.search(keyword: request.searchTitle, endpoints: await searchEndpoints(context), generation: context.runtimeGeneration)
+        let result = try? await client.search(keyword: request.searchTitle, endpoints: await searchEndpoints(context), generation: context.runtimeGeneration,
+            episode: context.editionIdentity.episode.title)
         return result?.sources.first { source in
             guard source.stable.provider == binding.locator.provider else { return false }
             if binding.locator.kind == .providerURLIdentity { return source.stable == binding.locator }
@@ -344,9 +412,11 @@ final class DanmakuSessionCoordinator: ObservableObject {
                 if let e = DanmakuServiceEndpoint(url: url, headers: headers, identity: "source:\(context.contentIdentity.configurationID):\(context.contentIdentity.siteKey)") { values.append(e) }
             case .configuredEndpoint(let raw):
                 for url in Self.urls(raw) {
-                    if let endpoint = DanmakuServiceEndpoint(url: url) { values.append(endpoint) }
+                    if let endpoint = DanmakuServiceEndpoint(url: url, protocolKind: .fongmi) { values.append(endpoint) }
                     else { values += await client.discover(page: url, identity: "source:\(context.contentIdentity.configurationID):\(context.contentIdentity.siteKey)") }
                 }
+            case .resolvedEndpoint(let endpoint):
+                values.append(endpoint)
             case .providerWebPage(let url, let headers):
                 values += await client.discover(page: url, headers: headers, identity: "source:\(context.contentIdentity.configurationID):\(context.contentIdentity.siteKey)")
             }
@@ -367,18 +437,40 @@ final class DanmakuSessionCoordinator: ObservableObject {
         }
         return collect(json, depth: 0)
     }
-    private func acceptPush(_ event: DanmakuPushEvent) {
+    func permitsProviderClear(requestID: UUID, siteKey: String) -> Bool {
+        guard let context else { return true }
+        return context.upstreamRequestID == requestID && context.contentIdentity.siteKey == siteKey
+            && (selection?.authority ?? .none) <= .providedSource
+    }
+    @discardableResult
+    private func acceptPush(_ event: DanmakuPushEvent) -> Bool {
         guard isEnabled, let context, event.requestID == context.upstreamRequestID,
               event.siteKey == context.contentIdentity.siteKey,
-              (selection?.authority ?? .none) <= .providedSource else { return }
+              (selection?.authority ?? .none) <= .providedSource else { return false }
         DanmakuPushEvent.pending[event.requestID] = nil
+        if event.payload == .null {
+            resolveTask?.cancel(); loadTask?.cancel(); searchTask?.cancel(); cancelLiveSession()
+            resolveTask = nil; loadTask = nil; searchTask = nil
+            epoch = UUID(); searchRevision = UUID()
+            if let playbackSessionID { selection = .init(playbackSessionID: playbackSessionID, runtimeGeneration: context.runtimeGeneration) }
+            selectedSource = nil; candidates = []; selectionDescription = ""; recoveryDescription = nil
+            replaceTimeline(.init(comments: [])); searchState = .idle
+            loadState = .unavailable; return true
+        }
         let sources = DanmakuSourceNormalizer.sources(from: event.payload, provider: "catpaw:\(event.siteKey)",
             baseURL: event.baseURL, runtimeGeneration: context.runtimeGeneration)
-        if let source = DanmakuProvidedSourcePolicy.automaticSource(from: sources) { choose(source, authority: .providedSource) }
+        if let source = DanmakuProvidedSourcePolicy.automaticSource(from: sources) {
+            choose(source, authority: .providedSource); return true
+        }
+        return false
+    }
+    private func cancelLiveSession() {
+        liveSession?.close(); liveSession = nil; liveSessionID = nil; liveStatus = nil
     }
     private func replaceTimeline(_ value: DanmakuTimeline) { timeline = value; timelineRevision &+= 1 }
     var suggestedSearchQuery: String { context?.matchRequest?.searchTitle ?? context?.contentIdentity.title ?? "" }
     var statusText: String {
+        if isLive, let liveStatus { return liveStatus }
         switch loadState {
         case .disabled: return "弹幕已关闭"
         case .resolvingSource: return "正在自动匹配本集弹幕…"
@@ -423,6 +515,7 @@ struct DanmakuOverlayRepresentable: NSViewRepresentable {
     let opacity: Double
     let displayArea: DanmakuDisplayArea
     let density: DanmakuDensity
+    var liveSessionID: UUID? = nil
 
     func makeNSView(context: Context) -> DanmakuOverlayNSView {
         DanmakuOverlayNSView()
@@ -437,7 +530,8 @@ struct DanmakuOverlayRepresentable: NSViewRepresentable {
             fontScale: fontScale,
             opacity: opacity,
             displayArea: displayArea,
-            density: density
+            density: density,
+            liveSessionID: liveSessionID
         )
     }
 }
@@ -506,6 +600,11 @@ final class DanmakuRasterCache {
         let size: Double
         let color: UInt32
         let scale: Double
+        let gradientColors: [UInt32]?
+        init(text: String, size: Double, color: UInt32, scale: Double, gradientColors: [UInt32]? = nil) {
+            self.text = text; self.size = size; self.color = color; self.scale = scale
+            self.gradientColors = gradientColors
+        }
     }
     struct Raster: @unchecked Sendable {
         let image: CGImage
@@ -609,7 +708,27 @@ final class DanmakuRasterCache {
         context.scaleBy(x: key.scale, y: key.scale)
         if shadow { context.setShadow(offset: .zero, blur: 2 * key.scale, color: CGColor(gray: 0, alpha: 0.9)) }
         context.textPosition = CGPoint(x: padding, y: padding + descent)
-        CTLineDraw(line, context)
+        if let colors = key.gradientColors {
+            guard (2...8).contains(colors.count),
+                  let glyphs = CGContext(data: nil, width: pixelWidth, height: pixelHeight,
+                    bitsPerComponent: 8, bytesPerRow: pixelWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            glyphs.scaleBy(x: key.scale, y: key.scale)
+            glyphs.textPosition = context.textPosition
+            CTLineDraw(line, glyphs)
+            let values = colors.map { value in
+                CGColor(red: CGFloat((value >> 16) & 255) / 255, green: CGFloat((value >> 8) & 255) / 255,
+                        blue: CGFloat(value & 255) / 255, alpha: 1)
+            }
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: values as CFArray,
+                                            locations: nil) else { return nil }
+            glyphs.setBlendMode(.sourceIn)
+            glyphs.drawLinearGradient(gradient, start: CGPoint(x: padding, y: 0),
+                end: CGPoint(x: max(padding + 1, size.width - padding), y: 0),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+            guard let colored = glyphs.makeImage() else { return nil }
+            context.draw(colored, in: CGRect(origin: .zero, size: size))
+        } else { CTLineDraw(line, context) }
         guard let image = context.makeImage() else { return nil }
         return Raster(image: image, size: size, bytes: bytes)
     }
@@ -619,18 +738,22 @@ final class DanmakuOverlayNSView: NSView {
     private struct ActiveComment {
         let lane: Int
         let startTime: TimeInterval
-        let width: CGFloat
-        let laneHeight: CGFloat
+        var width: CGFloat
+        var laneHeight: CGFloat
         let lifetime: TimeInterval
         let mode: DanmakuMode
         let layer: CALayer
         var bytes: Int
         var rasterKey: DanmakuRasterCache.Key
-        let originX: CGFloat
-        let velocity: CGFloat
+        var originX: CGFloat
+        var velocity: CGFloat
+        let baseFontSize: Double
+        var displayFontSize: Double
+        var protectsLane = false
     }
     private var timeline = DanmakuTimeline(comments: [])
     private var timelineRevision: UInt64?
+    private var liveSessionID: UUID?
     private var clock = DanmakuClock()
     private var animationTimebase = DanmakuAnimationTimebase()
     private var generation: UInt64 = 1
@@ -640,6 +763,7 @@ final class DanmakuOverlayNSView: NSView {
     private var waitingComments: [DanmakuComment] = []
     private let rasters = DanmakuRasterCache()
     private var scrollingScheduler = DanmakuLaneScheduler(laneCount: 0)
+    private var reverseScheduler = DanmakuLaneScheduler(laneCount: 0)
     private var displayDriver: DanmakuDisplayDriver?
     private var offset: TimeInterval = 0
     private var fontScale: Double = 1
@@ -647,6 +771,24 @@ final class DanmakuOverlayNSView: NSView {
     private var displayArea: DanmakuDisplayArea = .upperHalf
     private var density: DanmakuDensity = .medium
     private let spriteRoot = CALayer()
+    private var presentationScale: Double = 1
+    private var lastLayoutSize = NSSize.zero
+    private var lastLayoutWasPictureInPicture = false
+    private var isPictureInPicturePresentation: Bool {
+        var ancestor = superview
+        while let view = ancestor {
+            if let presentation = view as? PlayerPictureInPictureContentView {
+                return presentation.isPresentationActive
+            }
+            ancestor = view.superview
+        }
+        return false
+    }
+    private var maximumActiveComments: Int {
+        isPictureInPicturePresentation
+            ? min(density.maximumActiveComments, max(6, scrollingLaneCount * 2))
+            : density.maximumActiveComments
+    }
     static let scrollingAnimationKey = "com.okvideomac.danmaku.scroll"
     var rasterizationCount: Int { rasters.rasterizationCount }
     var preparedRasterBytes: Int { rasters.bytes }
@@ -691,6 +833,8 @@ final class DanmakuOverlayNSView: NSView {
                 NotificationCenter.default.addObserver(self, selector: #selector(windowDisplayChanged), name: name, object: window)
             }
         }
+        needsLayout = true
+        applyAnimationTime()
         refreshDriver()
     }
     @objc private func windowDisplayChanged() {
@@ -705,7 +849,7 @@ final class DanmakuOverlayNSView: NSView {
         refreshDriver()
     }
     private func refreshDriver() {
-        guard let window, window.occlusionState.contains(.visible), !isHiddenOrHasHiddenAncestor,
+        guard let window, (isPictureInPicturePresentation || window.occlusionState.contains(.visible)), !isHiddenOrHasHiddenAncestor,
               clock.isAdvancing, !timeline.comments.isEmpty, bounds.width > 0 else {
             displayDriver?.stop(); return
         }
@@ -714,13 +858,17 @@ final class DanmakuOverlayNSView: NSView {
     }
     func update(timeline: DanmakuTimeline, timelineRevision: UInt64, snapshot: PlayerSnapshot,
                 offset: TimeInterval, fontScale: Double, opacity: Double,
-                displayArea: DanmakuDisplayArea, density: DanmakuDensity) {
+                displayArea: DanmakuDisplayArea, density: DanmakuDensity, liveSessionID: UUID? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
-        var reset = self.timelineRevision != timelineRevision || self.offset != offset
+        let continuingStream = liveSessionID != nil && self.liveSessionID == liveSessionID
+        let changedTimeline = self.timelineRevision != timelineRevision || self.liveSessionID != liveSessionID
+        var reset = (changedTimeline && !continuingStream) || self.offset != offset
             || self.fontScale != fontScale || self.displayArea != displayArea || self.density != density
-        if self.timelineRevision != timelineRevision {
-            self.timeline = timeline; self.timelineRevision = timelineRevision; generation &+= 1
+        if changedTimeline {
+            self.timeline = timeline; self.timelineRevision = timelineRevision
+            if !continuingStream { generation &+= 1 }
         }
+        self.liveSessionID = liveSessionID
         self.offset = offset; self.fontScale = fontScale; self.displayArea = displayArea; self.density = density
         commentOpacity = opacity
         let discontinuity = clock.synchronize(mediaTime: snapshot.seekTarget ?? snapshot.position,
@@ -744,15 +892,26 @@ final class DanmakuOverlayNSView: NSView {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         spriteRoot.frame = bounds
+        let pip = isPictureInPicturePresentation
+        if window != nil, (pip || lastLayoutWasPictureInPicture),
+           lastLayoutSize != bounds.size || pip != lastLayoutWasPictureInPicture {
+            retargetPresentation(pictureInPicture: pip)
+            applyAnimationTime()
+        }
+        if window != nil { lastLayoutSize = bounds.size; lastLayoutWasPictureInPicture = pip }
         for item in active { positionFixedComment(item) }
         CATransaction.commit()
         scrollingScheduler.resize(laneCount: scrollingLaneCount)
+        reverseScheduler.resize(laneCount: scrollingLaneCount)
         refreshDriver()
         if !isDisplayDriverRunning { renderFrame(at: ProcessInfo.processInfo.systemUptime) }
     }
     private func synchronizeAnimationTime(at uptime: TimeInterval, reset: Bool) {
         guard animationTimebase.synchronize(mediaTime: clock.currentTime(at: uptime), at: uptime,
             rate: clock.rate, advancing: clock.isAdvancing, reset: reset) else { return }
+        applyAnimationTime()
+    }
+    private func applyAnimationTime() {
         let hostNow = ProcessInfo.processInfo.systemUptime
         let parentNow = layer?.convertTime(CACurrentMediaTime(), from: nil) ?? CACurrentMediaTime()
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -762,8 +921,75 @@ final class DanmakuOverlayNSView: NSView {
         CATransaction.commit()
     }
 
+    /// Preserve each comment's media-time progress and layer identity across
+    /// PiP resizing. User settings and the session clock are never rewritten.
+    private func retargetPresentation(pictureInPicture: Bool) {
+        presentationScale = pictureInPicture ? min(1, max(0.65, Double(bounds.width) / 640)) : 1
+        for index in active.indices {
+            var item = active[index]
+            let size = max(13, item.baseFontSize * presentationScale)
+            let ratio = CGFloat(size / item.displayFontSize)
+            item.width *= ratio
+            item.layer.bounds.size = NSSize(width: item.width, height: item.layer.bounds.height * ratio)
+            item.displayFontSize = size
+            item.laneHeight = CGFloat(size) + density.laneSpacing
+            let moving = [.scrolling, .reverse].contains(item.mode)
+            let reverse = item.mode == .reverse
+            if moving {
+                item.originX = reverse ? -item.width : bounds.width
+                item.velocity = (reverse ? 1 : -1) * (bounds.width + item.width) / CGFloat(item.lifetime)
+                item.layer.position = CGPoint(x: reverse ? bounds.width : -item.width,
+                    y: CGFloat(item.lane) * item.laneHeight)
+                let animation = CABasicAnimation(keyPath: "position.x")
+                animation.fromValue = item.originX
+                animation.toValue = reverse ? bounds.width : -item.width
+                animation.beginTime = item.startTime == 0 ? 0.000_000_001 : item.startTime
+                animation.duration = item.lifetime
+                animation.timingFunction = CAMediaTimingFunction(name: .linear)
+                animation.fillMode = .both; animation.isRemovedOnCompletion = false
+                item.layer.add(animation, forKey: Self.scrollingAnimationKey)
+            }
+            // Resized trajectories have new velocities. Keep their lanes
+            // reserved until they leave instead of admitting a colliding tail.
+            item.protectsLane = true
+            item.layer.isHidden = pictureInPicture
+                && CGFloat(item.lane + 1) * item.laneHeight > max(item.laneHeight, bounds.height * displayArea.fraction)
+            active[index] = item
+        }
+        // The readability floor can shrink glyphs less than the viewport.
+        // Retain their layers/time, but thin intersecting trajectories for this
+        // presentation instead of stacking already-visible text on resize.
+        let mediaTime = animationTimebase.currentTime(at: ProcessInfo.processInfo.systemUptime)
+        var occupied: [(rect: CGRect, velocity: CGFloat, remaining: TimeInterval)] = []
+        for item in active where !item.layer.isHidden {
+            positionFixedComment(item)
+            let moving = [.scrolling, .reverse].contains(item.mode)
+            let velocity = moving ? item.velocity : 0
+            let x = moving ? item.originX + velocity * CGFloat(max(0, mediaTime - item.startTime)) : item.layer.position.x
+            let rect = CGRect(x: x, y: item.layer.position.y, width: item.width, height: item.layer.bounds.height)
+            let remaining = max(0, item.startTime + item.lifetime - mediaTime)
+            guard remaining > 0, rect.maxY > 0, rect.minY < bounds.height else { continue }
+            let intersects = occupied.contains { previous in
+                guard rect.minY < previous.rect.maxY, rect.maxY > previous.rect.minY else { return false }
+                let delta = Double(rect.minX - previous.rect.minX)
+                let relativeVelocity = Double(velocity - previous.velocity)
+                if abs(relativeVelocity) < 0.0001 {
+                    return delta < Double(previous.rect.width) && delta > -Double(rect.width)
+                }
+                let first = (-Double(rect.width) - delta) / relativeVelocity
+                let last = (Double(previous.rect.width) - delta) / relativeVelocity
+                return max(0, min(first, last)) < min(remaining, previous.remaining, max(first, last))
+            }
+            if intersects { item.layer.isHidden = true }
+            else { occupied.append((rect, velocity, remaining)) }
+        }
+        scrollingScheduler.reset(laneCount: scrollingLaneCount)
+        reverseScheduler.reset(laneCount: scrollingLaneCount)
+        prepareRasters(at: clock.currentTime(at: ProcessInfo.processInfo.systemUptime))
+    }
+
     private func positionFixedComment(_ item: ActiveComment) {
-        guard item.mode != .scrolling else { return }
+        guard ![.scrolling, .reverse].contains(item.mode) else { return }
         let y = item.mode == .bottom
             ? max(0, bounds.height * displayArea.fraction - CGFloat(item.lane + 1) * item.laneHeight)
             : CGFloat(item.lane) * item.laneHeight
@@ -802,7 +1028,7 @@ final class DanmakuOverlayNSView: NSView {
         presentComments(through: mediaTime)
         prepareRasters(at: mediaTime)
         for index in active.indices {
-            let replacementKey = currentRasterKey(active[index].rasterKey)
+            let replacementKey = currentRasterKey(active[index].rasterKey, size: active[index].displayFontSize)
             if replacementKey != active[index].rasterKey,
                let raster = rasters.raster(for: replacementKey),
                rasterBytes - active[index].bytes + raster.bytes <= Self.activeRasterBudget {
@@ -822,7 +1048,7 @@ final class DanmakuOverlayNSView: NSView {
         guard mediaTime - previous < 1.5 else {
             resetPresentation(at: mediaTime); return
         }
-        let available = max(0, density.maximumActiveComments - active.count - waitingComments.count)
+        let available = max(0, maximumActiveComments - active.count - waitingComments.count)
         waitingComments.append(contentsOf: timeline.comments(from: previous - offset + 0.000_001,
             through: mediaTime - offset).prefix(available))
         waitingComments.removeAll { comment in
@@ -836,45 +1062,61 @@ final class DanmakuOverlayNSView: NSView {
         lastPresentedMediaTime = mediaTime
     }
     private func rasterKey(_ comment: DanmakuComment) -> DanmakuRasterCache.Key {
-        .init(text: comment.text, size: min(max(comment.fontSize * fontScale, 13), 58),
-              color: comment.color, scale: Double(window?.backingScaleFactor ?? 2))
+        .init(text: comment.text, size: max(13, min(max(comment.fontSize * fontScale, 13), 58) * presentationScale),
+              color: comment.color, scale: Double(window?.backingScaleFactor ?? 2), gradientColors: comment.gradientColors)
     }
-    private func currentRasterKey(_ key: DanmakuRasterCache.Key) -> DanmakuRasterCache.Key {
-        .init(text: key.text, size: key.size, color: key.color, scale: Double(window?.backingScaleFactor ?? 2))
+    private func currentRasterKey(_ key: DanmakuRasterCache.Key, size: Double) -> DanmakuRasterCache.Key {
+        .init(text: key.text, size: size, color: key.color, scale: Double(window?.backingScaleFactor ?? 2), gradientColors: key.gradientColors)
     }
     private var scrollingLaneCount: Int {
-        let height = CGFloat(28 * fontScale) + density.laneSpacing
+        let height = CGFloat(max(13, 28 * fontScale * presentationScale)) + density.laneSpacing
         return max(1, Int(max(1, bounds.height * displayArea.fraction) / max(1, height)))
     }
     private static let activeRasterBudget = maximumRasterBytes - DanmakuRasterCache.maximumBytes - 8 * 1_024 * 1_024
     private var mayPrepareRasters: Bool {
         guard clock.isAdvancing, let window else { return true }
-        return window.occlusionState.contains(.visible) && !isHiddenOrHasHiddenAncestor
+        return (isPictureInPicturePresentation || window.occlusionState.contains(.visible)) && !isHiddenOrHasHiddenAncestor
     }
     private func prepareRasters(at mediaTime: TimeInterval) {
         guard mayPrepareRasters else { return }
         let upcoming = timeline.comments(from: mediaTime - offset - 0.15,
             through: mediaTime - offset + max(0.5, clock.rate))
         let replacements = active.compactMap { item -> DanmakuRasterCache.Key? in
-            let key = currentRasterKey(item.rasterKey)
+            let key = currentRasterKey(item.rasterKey, size: item.displayFontSize)
             return key == item.rasterKey ? nil : key
         }
-        rasters.prepare(replacements + (waitingComments + upcoming.prefix(density.maximumActiveComments)).map(rasterKey))
+        rasters.prepare(replacements + (waitingComments + upcoming.prefix(maximumActiveComments)).map(rasterKey))
     }
     private func add(_ comment: DanmakuComment, raster: DanmakuRasterCache.Raster, at time: TimeInterval) {
         let width = raster.size.width, height = raster.size.height, bytes = raster.bytes
-        guard active.count < density.maximumActiveComments,
+        guard active.count < maximumActiveComments,
               bytes <= Self.activeRasterBudget - rasterBytes else { return }
         let laneHeight = CGFloat(rasterKey(comment).size) + density.laneSpacing
         let laneCount = max(1, Int(max(laneHeight, bounds.height * displayArea.fraction) / laneHeight))
         // Logical points per media second, calibrated to the comfortable small
         // window speed. A larger viewport extends travel time, never velocity.
-        let velocity: CGFloat = 140
-        let lifetime = comment.mode == .scrolling ? Double((bounds.width + width) / velocity) : 4
+        let velocity: CGFloat = 140 * CGFloat(presentationScale)
+        let moving = [.scrolling, .reverse].contains(comment.mode)
+        let reverse = comment.mode == .reverse
+        let lifetime = moving ? Double((bounds.width + width) / velocity) : 4
         let lane: Int
-        if comment.mode == .scrolling {
-            guard let reservation = scrollingScheduler.reserve(at: time, textWidth: Double(width),
-                viewportWidth: Double(bounds.width), lifetime: lifetime) else { return }
+        if moving {
+            // Opposing comments cannot share a visible vertical interval.
+            // Use mirrored scheduling for equal-direction following comments.
+            let opposite: DanmakuMode = reverse ? .scrolling : .reverse
+            let blocked = Set((0..<scrollingLaneCount).filter { candidate in
+                let top = CGFloat(candidate) * laneHeight
+                return active.contains { item in
+                    (item.mode == opposite || item.protectsLane) && top < CGFloat(item.lane) * item.laneHeight + item.layer.bounds.height
+                        && top + height > CGFloat(item.lane) * item.laneHeight
+                }
+            })
+            let reservation = reverse
+                ? reverseScheduler.reserve(at: time, textWidth: Double(width), viewportWidth: Double(bounds.width),
+                    lifetime: lifetime, excludingLanes: blocked)
+                : scrollingScheduler.reserve(at: time, textWidth: Double(width), viewportWidth: Double(bounds.width),
+                    lifetime: lifetime, excludingLanes: blocked)
+            guard let reservation else { return }
             lane = reservation.lane
         } else {
             let occupied = Set(active.filter { $0.mode == comment.mode }.map(\.lane))
@@ -884,15 +1126,15 @@ final class DanmakuOverlayNSView: NSView {
         let sprite = CALayer()
         sprite.anchorPoint = .zero; sprite.bounds = CGRect(x: 0, y: 0, width: width, height: height)
         sprite.contents = raster.image; sprite.contentsScale = CGFloat(rasterKey(comment).scale)
-        sprite.position = CGPoint(x: comment.mode == .scrolling ? -width : max(0, (bounds.width - width) / 2),
+        sprite.position = CGPoint(x: moving ? (reverse ? bounds.width : -width) : max(0, (bounds.width - width) / 2),
             y: comment.mode == .bottom
                 ? max(0, bounds.height * displayArea.fraction - CGFloat(lane + 1) * laneHeight)
                 : CGFloat(lane) * laneHeight)
         spriteRoot.addSublayer(sprite)
-        if comment.mode == .scrolling {
+        if moving {
             let movement = CABasicAnimation(keyPath: "position.x")
-            movement.fromValue = bounds.width
-            movement.toValue = -width
+            movement.fromValue = reverse ? -width : bounds.width
+            movement.toValue = reverse ? bounds.width : -width
             movement.beginTime = time == 0 ? 0.000_000_001 : time
             movement.duration = lifetime
             movement.timingFunction = CAMediaTimingFunction(name: .linear)
@@ -903,7 +1145,8 @@ final class DanmakuOverlayNSView: NSView {
         rasterBytes += bytes
         active.append(ActiveComment(lane: lane, startTime: time, width: width, laneHeight: laneHeight,
             lifetime: lifetime, mode: comment.mode, layer: sprite, bytes: bytes,
-            rasterKey: rasterKey(comment), originX: bounds.width, velocity: velocity))
+            rasterKey: rasterKey(comment), originX: reverse ? -width : bounds.width, velocity: reverse ? velocity : -velocity,
+            baseFontSize: min(max(comment.fontSize * fontScale, 13), 58), displayFontSize: rasterKey(comment).size))
     }
     private func resetPresentation(at mediaTime: TimeInterval) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -912,6 +1155,7 @@ final class DanmakuOverlayNSView: NSView {
         active.removeAll(keepingCapacity: true); rasterBytes = 0
         waitingComments.removeAll(); lastFrameMediaTime = nil; rasters.reset()
         scrollingScheduler.reset(laneCount: scrollingLaneCount)
+        reverseScheduler.reset(laneCount: scrollingLaneCount)
         lastPresentedMediaTime = max(0, mediaTime - 0.15)
     }
 }
@@ -930,7 +1174,8 @@ struct PlayerDanmakuLayer: View {
                 fontScale: coordinator.fontScale,
                 opacity: coordinator.opacity,
                 displayArea: coordinator.displayArea,
-                density: coordinator.density
+                density: coordinator.density,
+                liveSessionID: coordinator.liveSessionID
             )
         }
     }
@@ -939,13 +1184,14 @@ struct PlayerDanmakuLayer: View {
 struct PlayerDanmakuPanel: View {
     @ObservedObject var coordinator: DanmakuSessionCoordinator
     let importXML: () -> Void
+    var showsTitle = true
     @State private var keyword = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("弹幕")
-                    .font(.system(size: 15, weight: .semibold))
+                Text(showsTitle ? "弹幕" : "启用弹幕")
+                    .font(.system(size: showsTitle ? 15 : 13, weight: showsTitle ? .semibold : .regular))
                 Spacer()
                 Toggle("", isOn: $coordinator.isEnabled)
                     .labelsHidden()
@@ -1073,6 +1319,7 @@ struct PlayerDanmakuPanel: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .font(.system(size: 13))
+            .disabled(coordinator.isLive)
         }
         .foregroundColor(.white.opacity(0.9))
         .onAppear {

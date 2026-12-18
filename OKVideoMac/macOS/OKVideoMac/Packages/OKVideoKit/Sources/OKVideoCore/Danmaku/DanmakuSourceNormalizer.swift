@@ -152,7 +152,9 @@ public enum DanmakuSourceNormalizer {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let url: URL?
-        if let absolute = URL(string: trimmed), absolute.scheme != nil {
+        if let live = LiveDanmakuReference(trimmed) {
+            url = live.url
+        } else if let absolute = URL(string: trimmed), absolute.scheme != nil {
             url = absolute
         } else if let baseURL {
             url = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
@@ -160,7 +162,7 @@ public enum DanmakuSourceNormalizer {
             url = nil
         }
         guard let url,
-              url.isFileURL || ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+              url.isFileURL || ["http", "https"].contains(url.scheme?.lowercased() ?? "") || LiveDanmakuReference(url) != nil else {
             return nil
         }
         let displayName = name?.trimmingCharacters(in: .whitespacesAndNewlines)

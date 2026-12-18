@@ -25,12 +25,15 @@ public struct ConfigurationPolicyHTTPClient: HTTPClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard !pattern.isEmpty else { return false }
+        // CatVod Util.containOrMatch accepts a literal host substring before
+        // trying the full regular expression. Keep the native wildcard forms
+        // below for existing configurations as well.
+        if host.contains(pattern) { return true }
         if pattern == "*" { return true }
         if pattern.hasPrefix("*.") {
             let suffix = String(pattern.dropFirst())
             return host.hasSuffix(suffix) || host == String(pattern.dropFirst(2))
         }
-        if host == pattern { return true }
         guard let regex = try? NSRegularExpression(
             pattern: pattern,
             options: [.caseInsensitive]

@@ -57,13 +57,32 @@ struct HomeView: View {
                     message: L10n.string("home.no-visible-providers.message", fallback: "The current configuration has no available providers, or all providers are hidden.")
                 )
         } else {
-            content
+            VStack(spacing: 12) {
+                content
+                if let detail = state.homeFailureDetails, state.homeLoadErrorMessage != nil {
+                    ConfigurationDisclosureGroup("诊断详情") {
+                        Text(detail).font(.caption).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("复制诊断") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(detail, forType: .string)
+                        }
+                    }.padding(.horizontal, 24).padding(.bottom, 12)
+                }
+            }
         }
     }
 
     @ViewBuilder
     private var content: some View {
-        if let key = state.selectedSiteKey,
+        if let descriptor = state.webHomeDescriptor {
+            if let session = try? state.makeWebHomeSession(descriptor) {
+                WebHomeHost(session: session, backRequest: state.webHomeBackRevision)
+                    .id(descriptor.identity + ":" + String(state.webHomeReloadRevision))
+            } else {
+                EmptyStateView(systemImage: "globe", title: "网页首页暂时无法打开", message: "网页会话未能初始化，请重试或重启应用。")
+            }
+        } else if let key = state.selectedSiteKey,
            state.siteCapability(for: key) == .unsupportedSpider {
             EmptyStateView(
                 systemImage: "shippingbox",

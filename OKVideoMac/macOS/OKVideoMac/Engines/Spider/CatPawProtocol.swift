@@ -8,6 +8,8 @@ enum CatPawRoute: String, CaseIterable, Sendable {
     case initialize = "init"
     case home
     case homeVod
+    case homeVideo
+    case live
     case category
     case detail
     case search
@@ -179,6 +181,7 @@ enum CatPawAuthorizationReasonCode: String, Equatable, Sendable {
 enum NodeAuthorizationCompletionMode: String, Equatable, Sendable {
     case explicitSignal
     case profileRevision
+    case providerCookies
 }
 
 struct CatPawAuthorizationScope: Equatable, Sendable {
@@ -518,6 +521,12 @@ struct CatPawPreparedInvocation: Sendable {
     let request: HTTPRequest
 }
 
+struct CatPawInitializationWebRequired: Error {
+    let message: CatPawHostMessage
+    let invocationID: String
+    let baseURL: URL
+}
+
 struct CatPawRouteResponse: Sendable {
     let route: CatPawRoute
     let value: JSONValue
@@ -536,6 +545,7 @@ final class CatPawRouteClient {
     private let moduleName: String
     private let requestHeaders: HTTPHeaders
     private let timeout: TimeInterval
+    private let extensionValue: JSONValue?
     private let httpClient: HTTPClient
     private let resolveRuntimeBaseURL: @Sendable () async throws -> URL
     private let initializationGate = CatPawInitializationGate()
@@ -552,10 +562,18 @@ final class CatPawRouteClient {
             site: site,
             fallbackSession: UUID().uuidString.lowercased()
         )
-        apiReference = site.api
+        // AppState may already have expanded a legacy relative route against
+        // the previous runtime port. Validate that original owner once, then
+        // keep only its path/query so a restart can bind the new owned port.
+        if let owned = try? FongMiNodeRoute.url(api: site.api, baseURL: baseURL) {
+            apiReference = FongMiNodeRoute.catalogAPI(owned.absoluteString, key: site.key, type: site.type)
+        } else {
+            apiReference = site.api
+        }
         moduleName = site.name
         requestHeaders = HTTPHeaders(site.header)
         timeout = TimeInterval(site.timeout ?? 60)
+        extensionValue = site.ext
         self.httpClient = httpClient
         self.capabilityRegistry = capabilityRegistry
         resolveRuntimeBaseURL = ensureRuntimeReady ?? { baseURL }
@@ -593,12 +611,13 @@ final class CatPawRouteClient {
 
         let baseURL = try await resolveRuntimeBaseURL()
         DetailPerformanceContext.current?.markRuntimeReady()
-        let apiURL = try ResourceResolver.resolve(apiReference, relativeTo: baseURL)
+        let apiURL = try FongMiNodeRoute.url(api: apiReference, baseURL: baseURL)
         let wasAlreadyInitialized = try await initializationGate.ensureInitialized(
             endpointKey: apiURL.absoluteString
         ) { [self] in
             try await initializeModule(
                 apiURL: apiURL,
+                runtimeBaseURL: baseURL,
                 httpClient: initializationHTTPClient ?? httpClient
             )
         }
@@ -611,12 +630,12 @@ final class CatPawRouteClient {
         headers["Content-Type"] = "application/json; charset=utf-8"
         headers["X-OKVideo-Invocation-ID"] = invocationID
         let request = HTTPRequest(
-            url: apiURL.appendingPathComponent(route.rawValue),
+            url: try FongMiNodeRoute.url(api: apiReference, endpoint: route.rawValue, baseURL: baseURL),
             method: .post,
             headers: headers,
             body: try JSONEncoder().encode(JSONValue.object(payload)),
             timeout: timeout,
-            maximumResponseBytes: 16 * 1_024 * 1_024,
+            maximumResponseBytes: route == .live ? LiveSourceLoader.maximumSourceSize : 16 * 1_024 * 1_024,
             retryPolicy: .none,
             allowsNonSuccessfulStatus: true
         )
@@ -694,22 +713,35 @@ final class CatPawRouteClient {
 
     private func initializeModule(
         apiURL: URL,
+        runtimeBaseURL: URL,
         httpClient: HTTPClient
     ) async throws {
         var headers = requestHeaders
         headers["Content-Type"] = "application/json; charset=utf-8"
+        let invocationID = UUID().uuidString.lowercased()
+        headers["X-OKVideo-Invocation-ID"] = invocationID
+        let ext = try FongMiNodeRoute.extensionString(extensionValue)
         let response = try await httpClient.send(
             HTTPRequest(
-                url: apiURL.appendingPathComponent(CatPawRoute.initialize.rawValue),
+                url: try FongMiNodeRoute.url(api: apiReference, endpoint: CatPawRoute.initialize.rawValue, baseURL: apiURL),
                 method: .post,
                 headers: headers,
-                body: Data("{}".utf8),
+                body: try JSONEncoder().encode(JSONValue.object(["ext": .string(ext), "extend": .string(ext)])),
                 timeout: min(timeout, 15),
                 maximumResponseBytes: 1 * 1_024 * 1_024,
                 retryPolicy: .none,
                 allowsNonSuccessfulStatus: true
             )
         )
+        let bridge = CatPawHostMessageBridge(httpClient: httpClient)
+        let effectiveID = response.headers["X-OKVideo-Invocation-ID"] ?? invocationID
+        var hostMessage = bridge.decodeHeader(response.headers["X-OKVideo-Host-Message"])
+        if hostMessage == nil, response.headers["X-OKVideo-Host-Message-Pending"] == "1" {
+            hostMessage = try await bridge.poll(invocationID: effectiveID, baseURL: runtimeBaseURL, waitMilliseconds: 0)
+        }
+        if let message = hostMessage, message.action == "openInternalWebview" {
+            throw CatPawInitializationWebRequired(message: message, invocationID: effectiveID, baseURL: runtimeBaseURL)
+        }
         if (200...299).contains(response.statusCode)
             || response.statusCode == 404
             || response.statusCode == 405 {
@@ -798,7 +830,7 @@ final class CatPawHostMessageBridge {
             HTTPRequest(
                 url: endpoint,
                 timeout: TimeInterval(waitMilliseconds) / 1_000 + 2,
-                maximumResponseBytes: 8 * 1_024,
+                maximumResponseBytes: 272 * 1_024,
                 retryPolicy: .none,
                 allowsNonSuccessfulStatus: true
             )
@@ -811,7 +843,7 @@ final class CatPawHostMessageBridge {
                 "Node 宿主操作轮询失败：HTTP 状态码 \(response.statusCode)"
             )
         }
-        guard response.body.count <= 4 * 1_024 else {
+        guard response.body.count <= 272 * 1_024 else {
             throw AppError.spider("Node 宿主操作响应过大")
         }
         return try? JSONDecoder().decode(
@@ -1045,16 +1077,21 @@ final class CatPawInteractiveRouteClient {
         waitsForLateMessage: (JSONValue, CatPawRoute) -> Bool,
         legacyAuthorization: (String) -> Bool
     ) async throws -> CatPawRouteResponse {
-        let invocation = try await routeClient.prepare(
-            route: route,
-            payload: payload
-        )
+        let invocation: CatPawPreparedInvocation
+        do { invocation = try await routeClient.prepare(route: route, payload: payload) }
+        catch let initialization as CatPawInitializationWebRequired {
+            throw try await authorizationCoordinator.authorizationRequired(hostMessage: initialization.message,
+                invocationID: initialization.invocationID, baseURL: initialization.baseURL)
+        }
         let rawResponse = try await httpClient.send(invocation.request)
         let invocationID = rawResponse.headers["X-OKVideo-Invocation-ID"]
             ?? invocation.invocationID
-        if let message = hostMessageBridge.decodeHeader(
-            rawResponse.headers["X-OKVideo-Host-Message"]
-        ), message.action == "openInternalWebview" {
+        var initialHostMessage = hostMessageBridge.decodeHeader(rawResponse.headers["X-OKVideo-Host-Message"])
+        if initialHostMessage == nil, rawResponse.headers["X-OKVideo-Host-Message-Pending"] == "1" {
+            initialHostMessage = try await hostMessageBridge.poll(invocationID: invocationID,
+                baseURL: invocation.baseURL, waitMilliseconds: 0)
+        }
+        if let message = initialHostMessage, message.action == "openInternalWebview" {
             throw try await authorizationCoordinator.authorizationRequired(
                 hostMessage: message,
                 invocationID: invocationID,
@@ -1135,6 +1172,19 @@ final class CatPawAuthorizationCoordinator {
               let options = hostMessage.opt.objectValue,
               let rawURL = options["url"]?.stringValue else {
             throw AppError.spider("Node 模块请求了不受支持的宿主操作")
+        }
+        if options["fongmiWeb"] == .bool(true) {
+            guard options["requestID"]?.stringValue == invocationID,
+                  let key = site.extra["okNodeProfileIdentity"]?.stringValue,
+                  key.count == 64, key.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                throw AppError.spider("Node 网页请求与当前源会话不匹配")
+            }
+            let web = try NodeProviderWebRequest(hostMessage.opt)
+            return NodeWebAuthorizationRequired(challengeID: UUID(), requestID: invocationID,
+                websiteURL: web.url, title: site.name,
+                message: "请在当前源的网页中完成操作。登录状态将保存在该源的独立会话中。",
+                provider: nil, profileRevision: nil, transport: "web",
+                completionMode: .providerCookies, providerWebRequest: web, webProfileKey: key)
         }
         let normalized = CatPawRuntimeURLResolver.normalize(
             rawURL,

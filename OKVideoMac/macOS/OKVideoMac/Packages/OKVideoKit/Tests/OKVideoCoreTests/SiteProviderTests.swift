@@ -315,6 +315,34 @@ final class SiteProviderTests: XCTestCase {
         XCTAssertTrue(home.recommendations.isEmpty)
     }
 
+    func testEmptyOptionalHomeVideoPreservesPrimaryRecommendations() throws {
+        let site = SiteConfiguration(key: "home-merge", name: "Home Merge", type: 3, api: "csp_Home")
+        let primary = JSONValue.string(
+            #"{"class":[{"type_id":"movies","type_name":"Movies"}],"list":[{"vod_id":"primary","vod_name":"Primary recommendation"}]}"#
+        )
+        let optionalResponses: [JSONValue?] = [
+            nil, .null, .string(""), .string("null"), .string("not-json"),
+            .object([:]), .string(#"{"list":[]}"#)
+        ]
+        for optional in optionalResponses {
+            let home = try SpiderResponseMapper.home(primary, homeVideoValue: optional, site: site, baseURL: nil)
+            XCTAssertEqual(home.recommendations.map(\.title), ["Primary recommendation"])
+            XCTAssertEqual(home.categories.map(\.name), ["Movies"])
+        }
+    }
+
+    func testNonemptyOptionalHomeVideoReplacesRecommendationsAndPreservesPrimaryCategories() throws {
+        let site = SiteConfiguration(key: "home-merge", name: "Home Merge", type: 3, api: "csp_Home")
+        let home = try SpiderResponseMapper.home(
+            .string(#"{"class":[{"type_id":"movies","type_name":"Movies"}],"list":[{"vod_id":"primary","vod_name":"Primary recommendation"}]}"#),
+            homeVideoValue: .string(#"{"class":[{"type_id":"other","type_name":"Other"}],"list":[{"vod_id":"replacement","vod_name":"Replacement recommendation"}]}"#),
+            site: site,
+            baseURL: nil
+        )
+        XCTAssertEqual(home.recommendations.map(\.title), ["Replacement recommendation"])
+        XCTAssertEqual(home.categories.map(\.name), ["Movies"])
+    }
+
     func testSpiderHomeDoesNotGuessActionsFromCategoryOrItemIdentifiers() throws {
         let site = SiteConfiguration(
             key: "generic-node-site",

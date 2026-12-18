@@ -49,14 +49,15 @@ public struct DanmakuLaneScheduler: Sendable {
         at mediaTime: TimeInterval,
         textWidth: Double,
         viewportWidth: Double,
-        lifetime: TimeInterval
+        lifetime: TimeInterval,
+        excludingLanes: Set<Int> = []
     ) -> DanmakuLaneReservation? {
         guard mediaTime.isFinite,
               textWidth.isFinite, textWidth > 0,
               viewportWidth.isFinite, viewportWidth > 0,
               lifetime.isFinite, lifetime > 0 else { return nil }
         let velocity = (viewportWidth + textWidth) / lifetime
-        for lane in 0..<availableLaneCount {
+        for lane in 0..<availableLaneCount where !excludingLanes.contains(lane) {
             if canUse(
                 reservations[lane],
                 at: mediaTime,

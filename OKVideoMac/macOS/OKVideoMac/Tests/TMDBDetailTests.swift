@@ -12,7 +12,7 @@ import OKVideoPersistence
         let work = try decoder.decode(TMDBWork.self, from: Data(#"{"id":1284041,"title":"最后孤屋","original_title":"The Last House","overview":"影片中文简介","runtime":117,"release_date":"2026-08-06"}"#.utf8))
         let resources = ["1080p中英字幕", "The.Last.House.2026.1080p.WEB-DL", "The.Last.House.2026.2160p.WEB-DL"].map { PlayEpisode(name: $0, url: "opaque:unchanged:\($0)") }
         let source = PlaySource(name: "夸父原1", episodes: resources)
-        let detail = VideoDetail(summary: .init(siteKey: "wogg", siteName: "玩偶哥哥", videoID: "last", title: "最后孤屋"), synopsis: "源站影片简介", playSources: [source])
+        let detail = VideoDetail(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "last", title: "最后孤屋"), synopsis: "源站影片简介", playSources: [source])
         for metadata in [nil, work] {
             let info = TMDBEpisodeInformation.make(detail: detail, work: metadata, season: nil, source: source, episode: resources[2])
             XCTAssertEqual(info.title, "最后孤屋")
@@ -172,7 +172,7 @@ import OKVideoPersistence
             throw XCTSkip("Set a private real-provider fixture directory to run live acceptance")
         }
         let root = URL(fileURLWithPath: path)
-        let site = SiteConfiguration(key: "nodejs_huban", name: "虎斑|4K", type: 3, api: "/spider/huban/3")
+        let site = SiteConfiguration(key: "fixture-catalog", name: "Fixture Catalog", type: 3, api: "/spider/fixture/3")
         var reports: [[String: Any]] = []
         for (file, title, year, expectedMatch) in [("luding-provider.json", "鹿鼎记2014", 2014, true), ("icecream-provider.json", "卖冰淇淋的人", 2026, true), ("qian-provider.json", "倩女幽魂", 1987, false), ("shendiao-provider.json", "神雕侠侣1995", 1995, false), ("tianlong-provider.json", "天龙八部", 2003, false)] {
             let data = try Data(contentsOf: root.appendingPathComponent(file))
@@ -528,8 +528,8 @@ import OKVideoPersistence
     func testNumberedTMDBPlaceholdersDoNotDuplicateEpisodeTitles() throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let sourceEpisode = PlayEpisode(name: "S01E01", url: "opaque:original:1")
-        let source = PlaySource(name: "夸克原画", episodes: [sourceEpisode])
-        let detail = VideoDetail(summary: .init(siteKey: "fixture", siteName: "Fixture", videoID: "show", title: "百日谎言", categoryName: "电视剧"), playSources: [source])
+        let source = PlaySource(name: "Fixture", episodes: [sourceEpisode])
+        let detail = VideoDetail(summary: .init(siteKey: "fixture", siteName: "Fixture", videoID: "show", title: "Synthetic series", categoryName: "电视剧"), playSources: [source])
         let item = EpisodeNameParser.presentation(for: sourceEpisode, categoryName: "电视剧")
         let heading = L10n.string("tmdb.episode.heading", fallback: "Season %d · Episode %d", 1, 1)
         func episode(_ name: String) throws -> TMDBEpisode {
@@ -1516,7 +1516,7 @@ extension TMDBDetailTests {
         let work = try decoder.decode(TMDBWork.self, from: Data(#"{"id":1550223,"title":"余光珍爱","media_type":"movie","release_date":"2025-10-15","credits":{"crew":[{"id":424258,"name":"Adolfo Alix Jr.","job":"Director"}]}}"#.utf8))
         let episodes = try decoder.decode(TMDBSeason.self, from: Data(#"{"season_number":1,"episodes":[]}"#.utf8))
         let store = TMDBRepository(client: TMDBRenderService(work: work, episodes: episodes)), model = TMDBDetailModel()
-        let detail = VideoDetail(summary: .init(siteKey: "wogg", siteName: "Wogg", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯")
+        let detail = VideoDetail(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯")
         XCTAssertFalse(model.needsMatchConfirmation)
         await model.load(repository: store, key: "review", input: .init(detail: detail))
         XCTAssertTrue(model.needsMatchConfirmation); XCTAssertNil(model.selection)
@@ -1536,7 +1536,7 @@ extension TMDBDetailTests {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         let work = try decoder.decode(TMDBWork.self, from: Data(#"{"id":1550223,"title":"余光珍爱","original_title":"The Time That Remains","media_type":"movie","release_date":"2025-10-15","overview":"等待确认的影片资料。","credits":{"crew":[{"id":424258,"name":"Adolfo Alix Jr.","job":"Director"}]}}"#.utf8))
         let season = try decoder.decode(TMDBSeason.self, from: Data(#"{"season_number":1,"episodes":[]}"#.utf8))
-        let detail = VideoDetail(summary: .init(siteKey: "wogg", siteName: "Wogg", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯", synopsis: "源站影片简介。", playSources: [.init(name: "线路 A", episodes: [.init(name: "版本 1", url: "opaque:source")])])
+        let detail = VideoDetail(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯", synopsis: "源站影片简介。", playSources: [.init(name: "线路 A", episodes: [.init(name: "版本 1", url: "opaque:source")])])
         let output = ProcessInfo.processInfo.environment["OKVIDEO_TMDB_DIRECTOR_VISUALS"].map { URL(fileURLWithPath: $0) }
         if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
         for width in [500.0, 900.0, 1600.0] {
@@ -1585,14 +1585,14 @@ extension TMDBDetailTests {
     }
     func testRelaxedTitleOnlyEntryDoesNotWaitForSourceAndSurvivesMissingDirectorTranslation() async throws {
         let model = TMDBDetailModel(), store = TMDBRepository(client: TMDBRelaxedUIProbe())
-        let card = VideoSummary(siteKey: "wogg", siteName: "玩偶哥哥", videoID: "remaining", title: "余光珍爱")
+        let card = VideoSummary(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "remaining", title: "余光珍爱")
         model.beginEntry(repository: store, key: "a", summary: card, availability: TMDBAvailability(), enabled: true, policy: .relaxed)
         defer { model.cancel() }
         try await waitUntil { model.selection != nil && !model.isPreparing }
         XCTAssertEqual(model.selection?.reference.id, 1550223); XCTAssertFalse(model.isAwaitingSourceIdentity)
         XCTAssertTrue(model.binding?.isRelaxed == true)
         let navigation = model.navigationID
-        let detail = VideoDetail(summary: .init(siteKey: "wogg", siteName: "玩偶哥哥", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯")
+        let detail = VideoDetail(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯")
         model.receive(detail: detail, key: "a")
         XCTAssertNotNil(model.selection, "No flicker when richer source evidence is merely missing a translation")
         try await waitUntil { !model.isPreparing }
@@ -1629,7 +1629,7 @@ extension TMDBDetailTests {
         XCTAssertNil(model.selection); XCTAssertTrue(model.needsMatchConfirmation)
     }
     func testRelaxedMetadataAndToggleKeepPageGeometry() async throws {
-        let detail = VideoDetail(summary: .init(siteKey: "wogg", siteName: "Wogg", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯", synopsis: "源站简介。", playSources: [.init(name: "线路 A", episodes: [.init(name: "版本 1", url: "opaque:source")])])
+        let detail = VideoDetail(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "remaining", title: "余光珍爱", year: "2025"), director: "小阿多弗·亚历克斯", synopsis: "源站简介。", playSources: [.init(name: "线路 A", episodes: [.init(name: "版本 1", url: "opaque:source")])])
         let output = ProcessInfo.processInfo.environment["OKVIDEO_TMDB_DIRECTOR_VISUALS"].map { URL(fileURLWithPath: $0) }
         if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
         for width in [500.0, 900.0, 1600.0] {
@@ -2374,7 +2374,7 @@ private actor TMDBDeadEndJobProbe: TMDBServing {
 
 extension TMDBDetailTests {
     private func deadEndSource(year: String = "2026", category: String = "喜剧 恐怖 奇幻", director: String = "金多珉", actors: String? = "李宰旭 高旻示 金敏荷 李熙俊") -> VideoDetail {
-        .init(summary: .init(siteKey: "wogg", siteName: "玩偶哥哥", videoID: "dead-end", title: "末路兼职", year: year, categoryName: category),
+        .init(summary: .init(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "dead-end", title: "末路兼职", year: year, categoryName: category),
               director: director, actors: actors, playSources: [.init(name: "夸父原 2", episodes: (1...8).map { .init(name: "第 \($0) 集", url: "opaque:original:\($0)") })])
     }
 
@@ -2420,7 +2420,7 @@ extension TMDBDetailTests {
             (deadEndSource(director: "홍길동"), .directorConflict)]
         for (detail, reason) in cases {
             let model = TMDBDetailModel(), store = TMDBRepository(client: TMDBDeadEndJobProbe())
-            let card = VideoSummary(siteKey: "wogg", siteName: "玩偶哥哥", videoID: "dead-end", title: "末路兼职")
+            let card = VideoSummary(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: "dead-end", title: "末路兼职")
             model.beginEntry(repository: store, key: "dead-end", summary: card, availability: TMDBAvailability(), enabled: true, policy: .relaxed)
             defer { model.cancel() }
             try await waitUntil { model.selection != nil && !model.isPreparing }

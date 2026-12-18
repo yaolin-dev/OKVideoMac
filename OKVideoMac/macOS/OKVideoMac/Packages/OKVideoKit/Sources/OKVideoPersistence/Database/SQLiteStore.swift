@@ -415,17 +415,40 @@ public actor SQLiteStore:
         return primaryResult == SQLITE_CORRUPT || primaryResult == SQLITE_NOTADB
     }
 
-    /// A refresh updates content only. It cannot create a deleted row, change
-    /// activation, or overwrite a newer publication accepted while downloading.
-    public func refreshActiveConfiguration(_ configuration: StoredConfiguration, expectedUpdatedAt: Date) throws -> Bool {
+    /// A refresh cannot create a deleted row, change activation, or overwrite a
+    /// newer publication. A resolved depot may explicitly pin its HTTP child
+    /// together with the new content; ordinary refreshes retain source identity.
+    public func refreshActiveConfiguration(_ configuration: StoredConfiguration, expectedUpdatedAt: Date,
+                                           resolvedDepotSource: URL? = nil,
+                                           depotTrail: [ConfigurationDepotSelection] = []) throws -> Bool {
         try Task.checkCancellation()
-        try connection.execute("""
-            UPDATE configurations SET base_url=?,raw_data=?,updated_at=?
-            WHERE id=? AND is_active=1 AND updated_at=?
-            """, bindings: [.optional(configuration.baseURL?.absoluteString), .blob(configuration.rawData),
-                .double(configuration.updatedAt.timeIntervalSince1970), .text(configuration.id.uuidString),
-                .double(expectedUpdatedAt.timeIntervalSince1970)])
-        return connection.lastChangedRowCount() == 1
+        if let resolvedDepotSource {
+            guard configuration.sourceKind == .remote,
+                  ["http", "https"].contains(resolvedDepotSource.scheme?.lowercased() ?? ""),
+                  resolvedDepotSource.host != nil else {
+                throw AppError.configuration("仓库刷新子入口必须是 HTTP/HTTPS 地址")
+            }
+        }
+        return try connection.transaction {
+            try connection.execute("""
+                UPDATE configurations SET base_url=?,raw_data=?,updated_at=?,
+                    source_value=CASE WHEN source_kind='remote' THEN COALESCE(?,source_value) ELSE source_value END
+                WHERE id=? AND is_active=1 AND updated_at=?
+                """, bindings: [.optional(configuration.baseURL?.absoluteString), .blob(configuration.rawData),
+                    .double(configuration.updatedAt.timeIntervalSince1970), .optional(resolvedDepotSource?.absoluteString),
+                    .text(configuration.id.uuidString),
+                    .double(expectedUpdatedAt.timeIntervalSince1970)])
+            guard connection.lastChangedRowCount() == 1 else { return false }
+            if !depotTrail.isEmpty {
+                guard resolvedDepotSource?.absoluteString == configuration.sourceValue else {
+                    throw AppError.configuration("仓库关联与刷新入口不一致")
+                }
+                let existing = try readDepotTrail(configurationID: configuration.id)
+                try writeDepotTrail(existing + depotTrail, configuration: configuration)
+            }
+            try Task.checkCancellation()
+            return true
+        }
     }
 
     public func saveConfiguration(_ configuration: StoredConfiguration) throws {
@@ -438,16 +461,62 @@ public actor SQLiteStore:
     /// post-commit configuration list. Cancellation before the transaction's
     /// final read rolls the entire import back.
     public func commitImportedConfiguration(
-        _ configuration: StoredConfiguration
+        _ configuration: StoredConfiguration,
+        depotTrail: [ConfigurationDepotSelection] = []
     ) throws -> [StoredConfiguration] {
         try Task.checkCancellation()
         return try connection.transaction {
             try Task.checkCancellation()
             try writeConfiguration(configuration)
+            try writeDepotTrail(depotTrail, configuration: configuration)
             try Task.checkCancellation()
             let values = try readConfigurations()
             try Task.checkCancellation()
             return values
+        }
+    }
+
+    /// The association is local metadata; exported configuration bytes remain unchanged.
+    public func configurationDepotTrail(id: UUID) throws -> [ConfigurationDepotSelection] {
+        guard let record = try readConfigurations().first(where: { $0.id == id }) else { return [] }
+        let trail = try readDepotTrail(configurationID: id)
+        try Self.validateDepotTrail(trail, configuration: record)
+        return trail
+    }
+
+    private static func depotKey(_ id: UUID) -> String { "configuration.depot.v1." + id.uuidString }
+
+    private func readDepotTrail(configurationID: UUID) throws -> [ConfigurationDepotSelection] {
+        guard let value = try setting(forKey: Self.depotKey(configurationID)) else { return [] }
+        let data = try JSONEncoder().encode(value)
+        guard data.count <= 65_536 else { throw AppError.configuration("仓库关联数据过大") }
+        return try JSONDecoder().decode([ConfigurationDepotSelection].self, from: data)
+    }
+
+    private func writeDepotTrail(_ trail: [ConfigurationDepotSelection], configuration: StoredConfiguration) throws {
+        try Self.validateDepotTrail(trail, configuration: configuration)
+        guard !trail.isEmpty else { try setSetting(nil, forKey: Self.depotKey(configuration.id)); return }
+        let data = try JSONEncoder().encode(trail)
+        guard data.count <= 65_536 else { throw AppError.configuration("仓库关联数据过大") }
+        try setSetting(JSONDecoder().decode(JSONValue.self, from: data), forKey: Self.depotKey(configuration.id))
+    }
+
+    private static func validateDepotTrail(_ trail: [ConfigurationDepotSelection], configuration: StoredConfiguration) throws {
+        guard !trail.isEmpty else { return }
+        func validURL(_ url: URL) -> Bool {
+            ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host?.isEmpty == false
+                && url.absoluteString.utf8.count <= 8192
+        }
+        guard trail.count <= 16, configuration.sourceKind == .remote,
+              trail.last?.childURL.absoluteString == configuration.sourceValue else {
+            throw AppError.configuration("仓库关联与所选配置不一致")
+        }
+        for (index, selection) in trail.enumerated() {
+            guard validURL(selection.childURL), selection.parentURL.map(validURL) ?? true,
+                  selection.parentName.utf8.count <= 8192, selection.childName.count <= 160,
+                  index == 0 || trail[index - 1].childURL == selection.parentURL else {
+                throw AppError.configuration("仓库关联无效或超过限制")
+            }
         }
     }
 
@@ -608,6 +677,7 @@ public actor SQLiteStore:
             try deletePlaybackSkipRules(configurationID: id)
             try deletePlaybackCompletionMarkers(configurationID: id)
             try deleteDanmakuBindings(configurationID: id)
+            try setSetting(nil, forKey: Self.depotKey(id))
         }
     }
 

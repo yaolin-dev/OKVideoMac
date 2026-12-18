@@ -38,16 +38,16 @@ final class ConfigurationParserTests: XCTestCase {
         XCTAssertEqual(value.sites[2].ext, .array([.integer(1), .bool(true), .null]))
     }
 
-    func testDuplicateSiteKeyKeepsLastFongMiEntry() throws {
+    func testDuplicateSiteKeyKeepsFirstFongMiEntry() throws {
         let data = try fixture("config-invalid", extension: "json")
         let configuration = try ConfigurationParser().parse(data)
 
         XCTAssertEqual(configuration.sites.count, 1)
         XCTAssertEqual(configuration.sites[0].key, "same")
-        XCTAssertEqual(configuration.sites[0].name, "Second")
+        XCTAssertEqual(configuration.sites[0].name, "First")
         XCTAssertEqual(
             configuration.sites[0].api,
-            "https://example.invalid/two"
+            "https://example.invalid/one"
         )
     }
 

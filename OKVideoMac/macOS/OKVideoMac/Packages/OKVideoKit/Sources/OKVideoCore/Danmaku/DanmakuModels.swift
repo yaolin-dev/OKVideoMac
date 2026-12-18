@@ -177,6 +177,7 @@ public enum DanmakuSearchCapability: Equatable, Sendable {
     case providerWebPage(url: URL, headers: HTTPHeaders)
     /// A TVBox/FongMi configured endpoint or template.
     case configuredEndpoint(value: String)
+    case resolvedEndpoint(DanmakuServiceEndpoint)
 }
 
 public struct DanmakuPlaybackContext: Equatable, Sendable {
@@ -210,6 +211,7 @@ public enum DanmakuMode: Int, Codable, Equatable, Sendable {
     case scrolling = 1
     case bottom = 4
     case top = 5
+    case reverse = 6
 }
 
 public struct DanmakuComment: Codable, Equatable, Identifiable, Sendable {
@@ -219,6 +221,7 @@ public struct DanmakuComment: Codable, Equatable, Identifiable, Sendable {
     public var fontSize: Double
     public var color: UInt32
     public var text: String
+    public var gradientColors: [UInt32]?
 
     public init(
         id: String,

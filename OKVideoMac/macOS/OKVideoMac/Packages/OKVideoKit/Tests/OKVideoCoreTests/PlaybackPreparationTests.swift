@@ -6,6 +6,21 @@ final class PlaybackPreparationTests: XCTestCase {
     private let media = "https://media.example.invalid/video.mp4"
     private let mp4 = Data([0, 0, 0, 24] + Array("ftypisom".utf8))
 
+    func testExplicitlyEmptyDirectAddressRemainsDistinctFromAProviderErrorOrMissingField() throws {
+        let site = SiteConfiguration(key: "fixture", name: "Fixture", type: 3, api: "fixture")
+        for value in [JSONValue.string(" "), .array([]), .object(["values": .array([])])] {
+            XCTAssertThrowsError(try SpiderResponseMapper.player(.object(["url": value, "parse": .integer(0), "jx": .integer(0)]), site: site)) {
+                XCTAssertEqual($0 as? ProviderPlaybackError, .emptyAddress)
+            }
+        }
+        XCTAssertThrowsError(try SpiderResponseMapper.player(.object(["url": .string(""), "msg": .string("Login required")]), site: site)) {
+            XCTAssertEqual($0 as? ProviderPlaybackError, ProviderPlaybackError("Login required"))
+        }
+        XCTAssertThrowsError(try SpiderResponseMapper.player(.object(["parse": .integer(0)]), site: site)) {
+            XCTAssertNil($0 as? ProviderPlaybackError)
+        }
+    }
+
     func testProviderFailureFieldsWinOverStaleURLAndPreserveExplanation() throws {
         for field in ["message", "msg", "error"] {
             for nested in [false, true] {

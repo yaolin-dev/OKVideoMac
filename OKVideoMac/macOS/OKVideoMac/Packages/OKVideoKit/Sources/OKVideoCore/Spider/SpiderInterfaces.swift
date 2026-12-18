@@ -248,6 +248,15 @@ public actor SpiderEngine {
         )
     }
 
+    public func manualVideoCheck() async throws -> JSONValue {
+        try ensureInitialized()
+        return try await runtime.invoke(.init(method: .sniffer))
+    }
+    public func isVideoFormat(_ url: String) async throws -> JSONValue {
+        try ensureInitialized()
+        return try await runtime.invoke(.init(method: .isVideo, arguments: [.string(url)]))
+    }
+
     public func action(_ action: String) async throws -> JSONValue {
         try ensureInitialized()
         return try await runtime.invoke(

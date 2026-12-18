@@ -3,6 +3,7 @@ import Combine
 import SwiftUI
 import XCTest
 import OKVideoCore
+import OKVideoPersistence
 @testable import OKVideoMac
 
 final class PictureInPictureOwnershipTests: XCTestCase {
@@ -278,6 +279,398 @@ final class PictureInPictureOwnershipTests: XCTestCase {
         } catch {
             NSLog("[PiP-TEST] native failure: status=%@ position=%f dimensions=%dx%d canEnter=%d visible=%d occlusion=%lu render=%@", String(describing: latest.status), latest.position, latest.videoWidth, latest.videoHeight, coordinator.canEnter, window.isVisible, window.occlusionState.rawValue, host.surface.readinessDiagnosticsForTesting)
             coordinator.end(); host.tearDown(); reader.cancel(); window.close(); await player.shutdown(); throw error
+        }
+    }
+}
+
+/// Isolated native feasibility gate. The production coordinator is deliberately
+/// unchanged here: one existing render surface and overlay enter one PiP host.
+@MainActor final class PictureInPictureDanmakuPrototypeTests: XCTestCase {
+    private func wait(line: UInt = #line, _ condition: () -> Bool) async throws {
+        for _ in 0..<400 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        throw NSError(domain: "PiPDanmakuPrototype", code: Int(line), userInfo: [NSLocalizedDescriptionKey: "Native condition timed out at line \(line)"])
+    }
+    private func captureComposition(_ name: String) async throws {
+        // The system PiP belongs to PIPAgent. Keep cross-process visual
+        // inspection in the external acceptance runner, not in the app.
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["OKVIDEO_PLAYER_UI_VISUAL_OUTPUT"])
+        let directory = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let result = directory.appendingPathComponent(name + ".json")
+        try? FileManager.default.removeItem(at: result)
+        try JSONSerialization.data(withJSONObject: ["name": name]).write(to: directory.appendingPathComponent("request.json"), options: .atomic)
+        try await wait { FileManager.default.fileExists(atPath: result.path) }
+        let evidence = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: Any])
+        XCTAssertEqual(evidence["verified"] as? Bool, true, "External system-PiP pixel gate must verify both video and overlay")
+        let image = try Data(contentsOf: directory.appendingPathComponent(name + ".png"))
+        let attachment = XCTAttachment(data: image, uniformTypeIdentifier: "public.png")
+        attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+    }
+    func testOriginalVideoAndDanmakuInSystemPictureInPicture() async throws {
+        guard let fixture = ProcessInfo.processInfo.environment["OKVIDEO_PIP_FIXTURE"],
+              ProcessInfo.processInfo.environment["OKVIDEO_PLAYER_UI_VISUAL_OUTPUT"] != nil else {
+            throw XCTSkip("Requires the synthetic fixture and external system-PiP visual acceptance runner")
+        }
+        let player = try MPVPlayerClient(teardownMode: .fullDestroy, audioPreference: .init(muted: true), mediaProxyResolver: { _ in .direct })
+        try await player.enableLocalRenderDiagnosticsForTesting()
+        let coordinator = PlayerPictureInPictureCoordinator { _, _ in }
+        let window = NSWindow(contentRect: .init(x: 150, y: 180, width: 640, height: 360), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let host = MPVRenderHostView(player: player, pictureInPicture: coordinator, onError: { XCTFail($0.localizedDescription) }, onSurfaceReady: { _ in }, onSurfaceUnavailable: { _ in })
+        let overlay = DanmakuOverlayNSView(frame: host.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        let timeline = DanmakuTimeline(comments: (0..<120).map { i in
+            DanmakuComment(id: "synthetic-\(i)", time: Double(i) * 0.5 + 0.1, mode: .scrolling, fontSize: 25, color: 0x00ffff, text: "同步弹幕 · PiP \(i)")
+        })
+        // Prototype-only scheduling lets us evaluate native composition before
+        // changing the production occlusion/lifecycle policy.
+        let driver = DanmakuDisplayDriver { overlay.renderFrame(at: $0) }
+        var latest = PlayerSnapshot()
+        let reader = Task { @MainActor in
+            for await event in player.events { if case .snapshot(let snapshot, _) = event {
+                latest = snapshot
+                overlay.update(timeline: timeline, timelineRevision: 1, snapshot: snapshot, offset: 0, fontScale: 1, opacity: 1, displayArea: .full, density: .high)
+                overlay.stopSchedulingForTesting()
+            } }
+        }
+        let bridge = OKNativePiPBridge(), content = NSViewController()
+        var returned = false
+        bridge.onDidClose = { returned = true }
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 360)
+        host.surface.frame = host.bounds
+        window.contentView = host; overlay.frame = host.bounds; host.addSubview(overlay)
+        host.layoutSubtreeIfNeeded(); host.surface.synchronizeDrawableAfterWindowLayout()
+        NSApp.setActivationPolicy(.regular); NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+        do {
+            try await wait {
+                if !window.isKeyWindow || !window.occlusionState.contains(.visible) {
+                    NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+                }
+                host.surface.frame = host.bounds
+                host.surface.synchronizeDrawableAfterWindowLayout()
+                return host.surface.isReadyForPictureInPicture
+            }
+            try await player.load(ResolvedMedia(url: URL(fileURLWithPath: fixture), headers: [:], siteKey: "synthetic", sourceName: "Synthetic", episodeName: "PiP Composition"), startPosition: nil, requestID: UUID())
+            driver.start(displayID: CGMainDisplayID())
+            try await wait { latest.position > 1 && overlay.activeCommentCount > 0 }
+            let gl = host.surface.openGLContext
+            let composition = NSView(frame: host.bounds); composition.wantsLayer = true
+            host.surface.setPictureInPicturePresentation(true)
+            host.surface.removeFromSuperview(); overlay.removeFromSuperview()
+            composition.addSubview(host.surface); composition.addSubview(overlay)
+            host.surface.frame = composition.bounds; overlay.frame = composition.bounds
+            content.view = composition
+            XCTAssertNil(bridge.present(content, window: window, rect: host.bounds, aspect: .init(width: 640, height: 360), playing: true, title: "Synthetic PiP Danmaku"))
+            try await wait { host.surface.window != nil && host.surface.window !== window }
+            host.surface.synchronizeDrawableAfterWindowLayout()
+            window.orderOut(nil)
+            let position = latest.position, frames = host.surface.renderedFramesForTesting
+            try await wait { latest.position > position + 1 && host.surface.renderedFramesForTesting > frames + 10 && overlay.activeCommentCount > 0 }
+            XCTAssertTrue(host.surface.openGLContext === gl)
+            let now = ProcessInfo.processInfo.systemUptime
+            let expected = latest.position + max(0, now - (latest.positionSampleUptime ?? now)) * latest.speed
+            XCTAssertEqual(overlay.animationMediaTime(at: now), expected, accuracy: 0.35)
+            try await captureComposition("prototype-playing")
+            try await player.pause(); try await wait { latest.status == .paused }
+            let paused = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+            try await Task.sleep(nanoseconds: 400_000_000)
+            XCTAssertEqual(overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime), paused, accuracy: 0.02)
+            try await captureComposition("prototype-paused")
+            try await player.play(); try await wait { latest.status == .playing && overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime) > paused + 0.6 }
+            try await captureComposition("prototype-resumed")
+            window.makeKeyAndOrderFront(nil)
+            XCTAssertNil(bridge.dismiss(content, window: window, rect: host.bounds))
+            try await wait { returned }
+            bridge.invalidate(); driver.stop(); host.surface.setPictureInPicturePresentation(false); host.restoreSurface()
+            overlay.removeFromSuperview(); overlay.frame = host.bounds; host.addSubview(overlay)
+            XCTAssertTrue(host.surface.openGLContext === gl)
+            host.tearDown(); overlay.stopSchedulingForTesting(); reader.cancel(); window.close(); await player.shutdown()
+        } catch {
+            NSLog("[PiP-DANMAKU] failure status=%@ position=%f windowVisible=%d hidden=%d occlusion=%lu surface=%@ hostBounds=%@ surfaceBounds=%@", String(describing: latest.status), latest.position, window.isVisible, NSApp.isHidden, window.occlusionState.rawValue, host.surface.readinessDiagnosticsForTesting, NSStringFromRect(host.bounds), NSStringFromRect(host.surface.bounds))
+            bridge.invalidate(); driver.stop(); host.surface.setPictureInPicturePresentation(false); host.restoreSurface()
+            host.tearDown(); overlay.stopSchedulingForTesting(); reader.cancel(); window.close(); await player.shutdown(); throw error
+        }
+    }
+}
+
+@MainActor final class PictureInPictureDanmakuGeometryTests: XCTestCase {
+    private func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<250 { if condition() { return }; try await Task.sleep(nanoseconds: 10_000_000) }
+        throw NSError(domain: "PiPDanmakuGeometry", code: 1)
+    }
+    private func fixture() -> (NSWindow, NSView, PlayerDanmakuViewport, DanmakuOverlayNSView) {
+        let window = NSWindow(contentRect: .init(x: 100, y: 100, width: 800, height: 450), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let root = window.contentView!
+        let videoHost = NSView(frame: root.bounds), video = NSView(frame: root.bounds)
+        videoHost.addSubview(video); root.addSubview(videoHost)
+        let viewport = PlayerDanmakuViewport(frame: root.bounds)
+        let overlay = DanmakuOverlayNSView(frame: viewport.bounds)
+        overlay.autoresizingMask = [.width, .height]; viewport.addSubview(overlay); root.addSubview(viewport)
+        root.addSubview(NSView(frame: root.bounds))
+        return (window, video, viewport, overlay)
+    }
+    private func update(_ overlay: DanmakuOverlayNSView, status: PlayerStatus = .paused,
+                        buffering: Bool = false, seeking: Bool = false) {
+        var snapshot = PlayerSnapshot(status: status, position: 1)
+        snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
+        snapshot.isPausedForCache = buffering; snapshot.isSeeking = seeking
+        overlay.update(timeline: .init(comments: [.init(id: "same", time: 1, mode: .scrolling, fontSize: 25, color: 0x00ffff, text: "Retained moving comment")]), timelineRevision: 1,
+            snapshot: snapshot, offset: 0, fontScale: 1, opacity: 1, displayArea: .full, density: .medium)
+    }
+    func testResizeAndReturnKeepExistingCommentClockAndRestoreOrder() async throws {
+        let (source, video, viewport, overlay) = fixture()
+        let parent = try XCTUnwrap(viewport.superview), originalIndex = parent.subviews.firstIndex(of: viewport)
+        let remote = NSWindow(contentRect: .init(x: 100, y: 100, width: 320, height: 180), styleMask: [], backing: .buffered, defer: false)
+        remote.isReleasedWhenClosed = false
+        defer { overlay.stopSchedulingForTesting(); source.close(); remote.close() }
+        update(overlay); try await wait { overlay.activeCommentCount == 1 }
+        let root = try XCTUnwrap(overlay.layer?.sublayers?.first), glyph = try XCTUnwrap(root.sublayers?.first)
+        let oldSize = glyph.bounds.size
+        let oldAnimation = try XCTUnwrap(glyph.animation(forKey: DanmakuOverlayNSView.scrollingAnimationKey) as? CABasicAnimation)
+        let oldTime = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+        let presentation = PlayerPictureInPictureContentView(video: video, danmaku: viewport)
+        remote.contentView = presentation
+        presentation.frame = .init(x: 0, y: 0, width: 320, height: 180)
+        presentation.layoutSubtreeIfNeeded(); viewport.layoutSubtreeIfNeeded(); overlay.layoutSubtreeIfNeeded()
+        XCTAssertTrue(root.sublayers?.contains { $0 === glyph } == true)
+        XCTAssertEqual(overlay.activeCommentCount, 1)
+        XCTAssertEqual(glyph.bounds.width, oldSize.width * 0.65, accuracy: 0.1)
+        XCTAssertEqual(overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime), oldTime, accuracy: 0.01)
+        let small = try XCTUnwrap(glyph.animation(forKey: DanmakuOverlayNSView.scrollingAnimationKey) as? CABasicAnimation)
+        XCTAssertEqual(small.beginTime, oldAnimation.beginTime); XCTAssertEqual(small.duration, oldAnimation.duration)
+        XCTAssertEqual((small.fromValue as? NSNumber)?.doubleValue, 320)
+        presentation.frame.size = .init(width: 480, height: 270)
+        presentation.layoutSubtreeIfNeeded(); overlay.layoutSubtreeIfNeeded()
+        XCTAssertEqual(glyph.bounds.width, oldSize.width * 0.75, accuracy: 0.1)
+        parent.frame.size = .init(width: 900, height: 500)
+        presentation.restoreDanmaku(); presentation.restoreDanmaku()
+        overlay.layoutSubtreeIfNeeded()
+        XCTAssertTrue(viewport.superview === parent)
+        XCTAssertEqual(parent.subviews.firstIndex(of: viewport), originalIndex)
+        XCTAssertEqual(viewport.frame, parent.bounds)
+        XCTAssertEqual(glyph.bounds.width, oldSize.width, accuracy: 0.1)
+        XCTAssertEqual(glyph.bounds.height, oldSize.height, accuracy: 0.1)
+        XCTAssertEqual(overlay.activeCommentCount, 1)
+        XCTAssertEqual(overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime), oldTime, accuracy: 0.01)
+        XCTAssertFalse(presentation.isPresentationActive)
+    }
+    func testSmallWindowReadabilityFloorDoesNotStackExistingComments() async throws {
+        let (source, video, viewport, overlay) = fixture()
+        source.level = .floating; source.setFrameOrigin(.init(x: 100, y: 120)); source.orderFrontRegardless()
+        viewport.frame.size = .init(width: 800, height: 50); overlay.frame = viewport.bounds
+        let stream = UUID()
+        let first = DanmakuComment(id: "collision-0", time: 0.05, mode: .scrolling, fontSize: 25, color: 0xffffff, text: "ABCDEFGHIJ")
+        var timeline = DanmakuTimeline(comments: [first])
+        var snapshot = PlayerSnapshot(status: .playing, position: 0)
+        snapshot.speed = 4; snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
+        overlay.update(timeline: timeline, timelineRevision: 1, snapshot: snapshot,
+            offset: 0, fontScale: 1, opacity: 1, displayArea: .full, density: .medium, liveSessionID: stream)
+        let remote = NSWindow(contentRect: .init(x: 100, y: 100, width: 320, height: 180), styleMask: [], backing: .buffered, defer: false)
+        remote.isReleasedWhenClosed = false
+        defer { overlay.stopSchedulingForTesting(); source.close(); remote.close() }
+        try await wait { overlay.renderFrame(at: ProcessInfo.processInfo.systemUptime); return overlay.activeCommentCount == 1 }
+        let firstGlyph = try XCTUnwrap(overlay.layer?.sublayers?.first?.sublayers?.first)
+        // Place the next item just after a safe full-size admission. A font
+        // readability floor then makes proportional viewport shrink insufficient.
+        let second = DanmakuComment(id: "collision-1", time: first.time + Double(firstGlyph.bounds.width) / 140 + 0.04,
+            mode: .scrolling, fontSize: 25, color: 0xffffff, text: "ABCDEFGHIJ")
+        timeline = .init(comments: [first, second])
+        snapshot.position = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+        snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
+        overlay.update(timeline: timeline, timelineRevision: 2, snapshot: snapshot,
+            offset: 0, fontScale: 1, opacity: 1, displayArea: .full, density: .medium, liveSessionID: stream)
+        try await wait { overlay.renderFrame(at: ProcessInfo.processInfo.systemUptime); return overlay.activeCommentCount == 2 }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        snapshot.status = .paused; snapshot.position = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+        snapshot.positionSampleUptime = ProcessInfo.processInfo.systemUptime
+        overlay.update(timeline: timeline, timelineRevision: 2, snapshot: snapshot,
+            offset: 0, fontScale: 1, opacity: 1, displayArea: .full, density: .medium, liveSessionID: stream)
+        let presentation = PlayerPictureInPictureContentView(video: video, danmaku: viewport)
+        remote.contentView = presentation; presentation.frame.size = .init(width: 320, height: 180)
+        presentation.layoutSubtreeIfNeeded(); overlay.layoutSubtreeIfNeeded()
+        let root = try XCTUnwrap(overlay.layer?.sublayers?.first), time = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+        XCTAssertEqual(overlay.activeCommentCount, 2, "Resize must retain the admitted comments, not replay the timeline")
+        let visible = try (root.sublayers ?? []).filter { !$0.isHidden }.compactMap { layer -> CGRect? in
+            let animation = try XCTUnwrap(layer.animation(forKey: DanmakuOverlayNSView.scrollingAnimationKey) as? CABasicAnimation)
+            let from = try XCTUnwrap(animation.fromValue as? NSNumber).doubleValue
+            let to = try XCTUnwrap(animation.toValue as? NSNumber).doubleValue
+            let x = from + (to - from) * max(0, time - animation.beginTime) / animation.duration
+            let rect = CGRect(x: x, y: layer.position.y, width: layer.bounds.width, height: layer.bounds.height).intersection(overlay.bounds)
+            return rect.isEmpty || rect.isNull ? nil : rect
+        }
+        XCTAssertFalse(visible.isEmpty)
+        for i in visible.indices { for j in visible.indices where j > i { XCTAssertFalse(visible[i].intersects(visible[j])) } }
+        presentation.restoreDanmaku()
+    }
+
+    func testOwnedRemoteVisibilityStopsOnPauseBufferSeekAndDetach() {
+        let (source, video, viewport, overlay) = fixture()
+        let remote = NSWindow(contentRect: .init(x: 100, y: 100, width: 400, height: 225), styleMask: [], backing: .buffered, defer: false)
+        remote.isReleasedWhenClosed = false
+        let presentation = PlayerPictureInPictureContentView(video: video, danmaku: viewport)
+        remote.contentView = presentation; presentation.layoutSubtreeIfNeeded()
+        defer { presentation.restoreDanmaku(); overlay.stopSchedulingForTesting(); source.close(); remote.close() }
+        XCTAssertFalse(remote.occlusionState.contains(.visible))
+        update(overlay, status: .playing); XCTAssertTrue(overlay.isDisplayDriverRunning)
+        update(overlay, status: .paused); XCTAssertFalse(overlay.isDisplayDriverRunning)
+        update(overlay, status: .playing, buffering: true); XCTAssertFalse(overlay.isDisplayDriverRunning)
+        update(overlay, status: .playing, seeking: true); XCTAssertFalse(overlay.isDisplayDriverRunning)
+        update(overlay, status: .playing); XCTAssertTrue(overlay.isDisplayDriverRunning)
+        viewport.removeFromSuperview(); XCTAssertFalse(overlay.isDisplayDriverRunning)
+        presentation.addSubview(viewport); update(overlay, status: .playing)
+        XCTAssertTrue(overlay.isDisplayDriverRunning)
+        presentation.restoreDanmaku()
+        XCTAssertFalse(overlay.isDisplayDriverRunning, "Ordinary hidden windows must retain their original throttling")
+    }
+}
+
+@MainActor final class PictureInPictureDanmakuNativeTests: XCTestCase {
+    private func wait(line: UInt = #line, _ condition: () -> Bool) async throws {
+        for _ in 0..<500 { if condition() { return }; try await Task.sleep(nanoseconds: 20_000_000) }
+        throw NSError(domain: "PiPDanmakuNative", code: Int(line), userInfo: [NSLocalizedDescriptionKey: "Native PiP condition at line \(line)"])
+    }
+    private func capture(_ name: String) async throws {
+        let directory = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["OKVIDEO_PLAYER_UI_VISUAL_OUTPUT"]))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let result = directory.appendingPathComponent(name + ".json")
+        try? FileManager.default.removeItem(at: result)
+        try JSONSerialization.data(withJSONObject: ["name": name]).write(to: directory.appendingPathComponent("request.json"), options: .atomic)
+        try await wait { FileManager.default.fileExists(atPath: result.path) }
+        let evidence = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: Any])
+        XCTAssertEqual(evidence["verified"] as? Bool, true)
+        let attachment = XCTAttachment(data: try Data(contentsOf: directory.appendingPathComponent(name + ".png")), uniformTypeIdentifier: "public.png")
+        attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+    }
+    private func renderer(in view: NSView) -> DanmakuOverlayNSView? {
+        if let renderer = view as? DanmakuOverlayNSView { return renderer }
+        return view.subviews.lazy.compactMap { self.renderer(in: $0) }.first
+    }
+    private func logGeometry(_ label: String, overlay: DanmakuOverlayNSView, hosting: NSView) {
+        let root = overlay.layer?.sublayers?.first
+        let glyphs = (root?.sublayers ?? []).prefix(3).map { glyph -> String in
+            let a = glyph.animation(forKey: DanmakuOverlayNSView.scrollingAnimationKey) as? CABasicAnimation
+            return "hidden=\(glyph.isHidden) size=\(glyph.bounds.size) model=\(glyph.position) presentation=\(String(describing:glyph.presentation()?.position)) begin=\(a?.beginTime ?? -1) duration=\(a?.duration ?? -1) from=\(String(describing:a?.fromValue)) to=\(String(describing:a?.toValue))"
+        }.joined(separator: " | ")
+        NSLog("[PiP-GEOMETRY] %@ hosting=%@ overlay=%@ root=%@ media=%f local=%f rate=%f glyphs=%@", label, NSStringFromRect(hosting.bounds), NSStringFromRect(overlay.bounds), NSStringFromRect(root?.frame ?? .zero), overlay.animationMediaTime(at:ProcessInfo.processInfo.systemUptime), root?.convertTime(CACurrentMediaTime(),from:nil) ?? -1, root?.speed ?? -1, glyphs)
+    }
+    func testProductionSwiftUIOverlayResizePauseSeekReturnAndReplacement() async throws {
+        guard let fixture = ProcessInfo.processInfo.environment["OKVIDEO_PIP_FIXTURE"],
+              ProcessInfo.processInfo.environment["OKVIDEO_PLAYER_UI_VISUAL_OUTPUT"] != nil else {
+            throw XCTSkip("Requires the synthetic fixture and external system-PiP visual acceptance runner")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pip-danmaku-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let xml = directory.appendingPathComponent("synthetic.xml")
+        let comments = (0..<240).map { "<d p=\"\(Double($0) * 0.25 + 0.1),1,25,65535,0,0,0,\($0)\">PiP 同步弹幕 \($0)</d>" }.joined()
+        try Data(("<i>" + comments + "</i>").utf8).write(to: xml)
+        let player = try MPVPlayerClient(teardownMode: .fullDestroy, audioPreference: .init(muted: true), mediaProxyResolver: { _ in .direct })
+        try await player.enableLocalRenderDiagnosticsForTesting()
+        let state = AppState(environment: nil)
+        let coordinator = PlayerPictureInPictureCoordinator { playing, _ in
+            Task { if playing { try await player.play() } else { try await player.pause() } }
+        }
+        state.pictureInPicture = coordinator; state.isPlayerPresented = true
+        state.danmaku.autoMatchEnabled = false; state.danmaku.isEnabled = true
+        state.danmaku.fontScale = 1; state.danmaku.opacity = 1; state.danmaku.displayArea = .full
+        let contentID = DanmakuContentIdentity(configurationID: UUID(), siteKey: "fixture", contentID: "synthetic")
+        let source = DanmakuSourceDescriptor(stable: .init(kind: .localBookmark, provider: "local", resourceID: xml.path, displayName: "Synthetic"), runtime: .init(url: xml, runtimeGeneration: 1))
+        let context = DanmakuPlaybackContext(ecosystem: .tvBox, contentIdentity: contentID,
+            editionIdentity: .init(episode: .init(content: contentID, episodeID: "1", title: "Synthetic"), editionID: "fixture"),
+            providedSources: [source], searchCapabilities: [], runtimeGeneration: 1)
+        let store = try SQLiteStore(databaseURL: directory.appendingPathComponent("state.sqlite"))
+        state.danmaku.begin(context: context, playbackSessionID: UUID(), database: store)
+        let controller = PlayerPlaybackWindowController(appState: state); controller.prewarm()
+        let window = try XCTUnwrap(controller.windowForTesting)
+        window.level = .floating; window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.setContentSize(.init(width: 800, height: 450))
+        window.setFrameOrigin(.init(x: 120, y: 140))
+        let root = try XCTUnwrap(window.contentView)
+        let videoContainer = try XCTUnwrap(root.subviews.compactMap { $0 as? PlayerFullscreenContentView }.first)
+        let viewport = try XCTUnwrap(root.subviews.compactMap { $0 as? PlayerDanmakuViewport }.first)
+        let host = MPVRenderHostView(player: player, pictureInPicture: coordinator, onError: { XCTFail($0.localizedDescription) }, onSurfaceReady: { _ in }, onSurfaceUnavailable: { _ in })
+        host.frame = videoContainer.bounds; host.surface.frame = host.bounds; host.autoresizingMask = [.width, .height]; videoContainer.addSubview(host)
+        let hosting = PlayerOverlayHostingView(rootView: PlayerPlaybackDanmakuRoot(appState: state))
+        if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
+        hosting.frame = viewport.bounds; hosting.autoresizingMask = [.width, .height]; viewport.addSubview(hosting)
+        let forwarding = coordinator.objectWillChange.sink { state.objectWillChange.send() }
+        defer { forwarding.cancel() }
+        var latest = PlayerSnapshot()
+        let reader = Task { @MainActor in
+            for await event in player.events { if case .snapshot(let snapshot, _) = event {
+                latest = snapshot; state.playerSnapshotState.update(snapshot)
+                coordinator.update(snapshot: snapshot, title: "Synthetic PiP Danmaku")
+            } }
+        }
+        NSApp.setActivationPolicy(.regular); NSApp.unhide(nil); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+        do {
+            try await wait {
+                window.level = .floating
+                if !window.occlusionState.contains(.visible) {
+                    NSApp.unhide(nil); window.orderFrontRegardless()
+                }
+                root.layoutSubtreeIfNeeded(); host.surface.frame = host.bounds
+                host.surface.synchronizeDrawableAfterWindowLayout()
+                return host.surface.isReadyForPictureInPicture
+            }
+            try await player.load(ResolvedMedia(url: URL(fileURLWithPath: fixture), headers: [:], siteKey: "synthetic", sourceName: "Synthetic", episodeName: "PiP Integration"), startPosition: nil, requestID: UUID())
+            try await wait { coordinator.canEnter && (self.renderer(in: hosting)?.activeCommentCount ?? 0) > 0 }
+            let overlay = try XCTUnwrap(renderer(in: hosting)), gl = host.surface.openGLContext
+            coordinator.toggle(); try await wait { coordinator.session.phase == .active && overlay.isDisplayDriverRunning }
+            XCTAssertTrue(renderer(in: hosting) === overlay, "Entering PiP must not recreate the SwiftUI overlay")
+            logGeometry("entered", overlay: overlay, hosting: hosting)
+            window.miniaturize(nil)
+            let before = latest.position, frames = host.surface.renderedFramesForTesting
+            try await wait { latest.position > before + 0.8 && host.surface.renderedFramesForTesting > frames + 10 }
+            logGeometry("playing", overlay: overlay, hosting: hosting)
+            try await capture("integration-playing-hidden-main")
+            XCTAssertTrue(overlay.isDisplayDriverRunning)
+            try await player.pause(); try await wait { latest.status == .paused && !overlay.isDisplayDriverRunning }
+            logGeometry("paused-before-resize", overlay: overlay, hosting: hosting)
+            let time = overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime), time, accuracy: 0.02)
+            let composition = try XCTUnwrap(host.surface.superview as? PlayerPictureInPictureContentView)
+            if let remoteParent = composition.superview {
+                XCTAssertEqual(composition.frame.size.width, remoteParent.bounds.width, accuracy: 1)
+                XCTAssertEqual(composition.frame.size.height, remoteParent.bounds.height, accuracy: 1)
+            }
+            let oldSize = composition.frame.size
+            composition.setFrameSize(.init(width: 320, height: 180)); composition.layoutSubtreeIfNeeded(); overlay.layoutSubtreeIfNeeded()
+            XCTAssertEqual(overlay.animationMediaTime(at: ProcessInfo.processInfo.systemUptime), time, accuracy: 0.02)
+            XCTAssertTrue(renderer(in: hosting) === overlay)
+            composition.setFrameSize(oldSize); composition.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 300_000_000)
+            logGeometry("paused-after-resize", overlay: overlay, hosting: hosting)
+            try await capture("integration-paused")
+            try await player.setSpeed(2); try await player.play()
+            try await wait { latest.status == .playing && latest.speed == 2 && overlay.isDisplayDriverRunning }
+            try await player.seek(to: 20)
+            try await wait { latest.position > 20 && !latest.isSeeking && overlay.activeCommentCount > 0 }
+            let now = ProcessInfo.processInfo.systemUptime
+            XCTAssertEqual(overlay.animationMediaTime(at: now), latest.position + max(0, now - (latest.positionSampleUptime ?? now)) * latest.speed, accuracy: 0.4)
+            try await capture("integration-rate-and-seek")
+            coordinator.returnToPlayer(); try await wait { !coordinator.isPresented && host.surface.window === window }
+            XCTAssertTrue(viewport.superview === root); XCTAssertEqual(viewport.frame, root.bounds)
+            XCTAssertFalse(window.isMiniaturized); XCTAssertEqual(state.danmaku.fontScale, 1)
+            XCTAssertTrue(renderer(in: hosting) === overlay); XCTAssertTrue(host.surface.openGLContext === gl)
+            try await wait { coordinator.canEnter }; coordinator.toggle()
+            try await wait { coordinator.session.phase == .active }
+            window.performClose(nil); XCTAssertFalse(window.isVisible)
+            let next = latest.position; try await wait { latest.position > next + 0.8 && overlay.isDisplayDriverRunning }
+            coordinator.playerWillChange(to: UUID())
+            XCTAssertFalse(coordinator.isPresented); XCTAssertTrue(viewport.superview === root)
+            XCTAssertTrue(host.surface.superview === host)
+            state.danmaku.endSession(); coordinator.end(); host.tearDown(); reader.cancel(); window.close(); await player.shutdown()
+        } catch {
+            NSLog("[PiP-DANMAKU-INTEGRATION] status=%@ time=%f phase=%@ overlay=%d surface=%@ window=%@ visible=%d mini=%d occlusion=%lu host=%@ drawable=%@", String(describing: latest.status), latest.position, String(describing: coordinator.session.phase), renderer(in: hosting)?.activeCommentCount ?? -1, host.surface.readinessDiagnosticsForTesting, NSStringFromRect(window.frame), window.isVisible, window.isMiniaturized, window.occlusionState.rawValue, NSStringFromRect(host.bounds), NSStringFromRect(host.surface.bounds))
+            state.danmaku.endSession(); coordinator.end(); host.tearDown(); reader.cancel(); window.close(); await player.shutdown(); throw error
         }
     }
 }

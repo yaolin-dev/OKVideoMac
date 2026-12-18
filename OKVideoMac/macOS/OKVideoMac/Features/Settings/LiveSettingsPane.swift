@@ -318,7 +318,7 @@ struct LiveSourceSettingsPane: View {
                 epgEditingSource = source
             }
             .disabled(state.isSavingEPGPreferences)
-            if source.sourceKind == .remote {
+            if ProviderLiveSourcePolicy.canRefresh(source) {
                 if state.refreshingLiveSourceIDs.contains(source.id) {
                     AppActivityIndicator(size: .small)
                     Button(SettingsL10n.string("settings.common.cancel", "Cancel")) {
@@ -387,6 +387,9 @@ struct LiveSourceSettingsPane: View {
     }
 
     private func sourceDescription(_ source: StoredLiveSource) -> String {
+        if ProviderLiveSourcePolicy.reference(source) != nil {
+            return SettingsL10n.string("settings.live.source.dynamic", "Dynamic provider · cached channel list")
+        }
         switch source.sourceKind {
         case .remote:
             guard let value = source.sourceValue,

@@ -81,6 +81,8 @@ public struct ResolvedMedia: Equatable, Sendable {
     public var subtitlePreferenceIdentity: String? = nil
     /// Host-owned playback preference snapshot; never decoded from a provider.
     public var mediaProxyPreference: Bool? = nil
+    /// Captured host network scope. Never decoded from a provider or saved in history.
+    public var sourceRequestContext: ConfigurationRequestContext? = nil
     public var mediaNetworkRouteOverride: PlaybackMediaNetworkRoute? = nil
     /// File-local stop boundary for a bounded catch-up programme.
     public var playbackDurationLimit: TimeInterval? = nil
@@ -88,7 +90,15 @@ public struct ResolvedMedia: Equatable, Sendable {
     public var url: URL
     public var headers: HTTPHeaders
     public var format: String?
-    public var subtitles: [URL]
+    public var subtitleTracks: [PlaybackSubtitle]
+    public var subtitles: [URL] {
+        get { subtitleTracks.map(\.url) }
+        set { subtitleTracks = PlaybackSubtitle.replacingURLs(newValue, in: subtitleTracks) }
+    }
+    public var skipSegments: [PlaybackSkipSegment]
+    public var timeshift: PlaybackTimeshift?
+    /// Provider Result.position in milliseconds, converted only by playback.
+    public var providerPositionMilliseconds: Double?
     public var siteKey: String
     public var sourceName: String
     public var episodeName: String
@@ -106,6 +116,10 @@ public struct ResolvedMedia: Equatable, Sendable {
         headers: HTTPHeaders,
         format: String? = nil,
         subtitles: [URL] = [],
+        subtitleTracks: [PlaybackSubtitle]? = nil,
+        skipSegments: [PlaybackSkipSegment] = [],
+        timeshift: PlaybackTimeshift? = nil,
+        providerPositionMilliseconds: Double? = nil,
         siteKey: String,
         sourceName: String,
         episodeName: String,
@@ -121,7 +135,10 @@ public struct ResolvedMedia: Equatable, Sendable {
         self.url = url
         self.headers = headers
         self.format = format
-        self.subtitles = subtitles
+        self.subtitleTracks = subtitleTracks ?? subtitles.map { PlaybackSubtitle(url: $0) }
+        self.skipSegments = skipSegments
+        self.timeshift = timeshift
+        self.providerPositionMilliseconds = providerPositionMilliseconds
         self.siteKey = siteKey
         self.sourceName = sourceName
         self.episodeName = episodeName
@@ -165,6 +182,7 @@ public enum PlaybackPreparationIssue: Error, Equatable, LocalizedError, Sendable
     case missingParser
     case httpStatus(Int)
     case nonMedia
+    case emptyAddress
 
     public var allowsAutomaticRefresh: Bool {
         if case .httpStatus(let status) = self { return [401, 403, 404, 408, 410, 429].contains(status) || status >= 500 }
@@ -181,6 +199,7 @@ public enum PlaybackPreparationIssue: Error, Equatable, LocalizedError, Sendable
             default: return "媒体线路返回 HTTP 状态码 \(status)"
             }
         case .nonMedia: return "该地址返回了网页或错误数据，未取得可播放的媒体。"
+        case .emptyAddress: return ProviderPlaybackError.emptyAddress.localizedDescription
         }
     }
 }
@@ -199,20 +218,57 @@ public struct ParsedMedia: Equatable, Sendable {
     public var url: URL
     public var headers: HTTPHeaders
     public var format: String?
+    public var subtitleTracks: [PlaybackSubtitle]
+    public var subtitles: [URL] {
+        get { subtitleTracks.map(\.url) }
+        set { subtitleTracks = PlaybackSubtitle.replacingURLs(newValue, in: subtitleTracks) }
+    }
+    public var skipSegments: [PlaybackSkipSegment]
+    public var timeshift: PlaybackTimeshift?
+    public var providerPositionMilliseconds: Double?
+    public var parserName: String?
+    public var drm: JSONValue?
 
-    public init(url: URL, headers: HTTPHeaders = [:], format: String? = nil) {
+    public init(url: URL, headers: HTTPHeaders = [:], format: String? = nil,
+                subtitles: [URL] = [], subtitleTracks: [PlaybackSubtitle]? = nil,
+                skipSegments: [PlaybackSkipSegment] = [], timeshift: PlaybackTimeshift? = nil,
+                providerPositionMilliseconds: Double? = nil, parserName: String? = nil, drm: JSONValue? = nil) {
         self.url = url
         self.headers = headers
         self.format = format
+        self.subtitleTracks = subtitleTracks ?? subtitles.map { PlaybackSubtitle(url: $0) }
+        self.skipSegments = skipSegments
+        self.timeshift = timeshift
+        self.providerPositionMilliseconds = providerPositionMilliseconds
+        self.parserName = parserName
+        self.drm = drm
     }
 }
 
 public protocol ParseExecutor {
+    func supports(parser: ParseConfiguration) -> Bool
+    func resolve(parser: ParseConfiguration, inputURL: String, headers: HTTPHeaders,
+                 flag: String, allParsers: [ParseConfiguration]) async throws -> ParsedMedia
+    func resolve(parser: ParseConfiguration, inputURL: String, headers: HTTPHeaders,
+                 flag: String, allParsers: [ParseConfiguration], clickScript: String?) async throws -> ParsedMedia
     func resolve(
         parser: ParseConfiguration,
         inputURL: String,
         headers: HTTPHeaders
     ) async throws -> ParsedMedia
+}
+
+public extension ParseExecutor {
+    func supports(parser: ParseConfiguration) -> Bool { [0, 1].contains(parser.type) }
+    func resolve(parser: ParseConfiguration, inputURL: String, headers: HTTPHeaders,
+                 flag: String, allParsers: [ParseConfiguration], clickScript: String?) async throws -> ParsedMedia {
+        try await resolve(parser: parser, inputURL: inputURL, headers: headers,
+                          flag: flag, allParsers: allParsers)
+    }
+    func resolve(parser: ParseConfiguration, inputURL: String, headers: HTTPHeaders,
+                 flag: String, allParsers: [ParseConfiguration]) async throws -> ParsedMedia {
+        try await resolve(parser: parser, inputURL: inputURL, headers: headers)
+    }
 }
 
 public protocol MediaProbe {
@@ -445,38 +501,82 @@ public struct JSONParseExecutor: ParseExecutor {
               ["http", "https"].contains(endpoint.scheme?.lowercased() ?? "") else {
             throw AppError.parsing("解析器 \(parser.name) 生成了非法 URL")
         }
-        let mergedHeaders = headers.merging(HTTPHeaders(parser.headers))
+        try Task.checkCancellation()
+        let requestHeaders = parser.requestHeaders(fallback: headers)
         let response = try await httpClient.send(
             HTTPRequest(
                 url: endpoint,
-                headers: mergedHeaders,
+                headers: requestHeaders,
                 timeout: 15,
+                totalTimeout: 15,
                 maximumResponseBytes: 2 * 1_024 * 1_024,
                 retryPolicy: HTTPRetryPolicy(maximumRetries: 1)
             )
         )
+        try Task.checkCancellation()
         let root = try JSONDecoder().decode(JSONValue.self, from: response.body)
         guard case .object(let object) = root else {
             throw AppError.parsing("解析器 \(parser.name) 响应顶层不是对象")
         }
 
-        let rawURL = Self.string(object["url"])
-            ?? object["data"]?.objectValue.flatMap { Self.string($0["url"]) }
-        guard let rawURL, let mediaURL = URL(string: rawURL),
-              ["http", "https", "file"].contains(mediaURL.scheme?.lowercased() ?? "") else {
+        let rawURL = Self.nonEmptyString(object["url"])
+            ?? object["data"]?.objectValue.flatMap { Self.nonEmptyString($0["url"]) }
+        guard let rawURL, let mediaURL = URL(string: rawURL) else {
             throw AppError.parsing("解析器 \(parser.name) 未返回有效媒体 URL")
         }
-        let responseHeaders = Self.allowedHeaders(from: object["header"])
+        let metadata = Self.nonEmptyString(object["url"]) == nil
+            ? object["data"]?.objectValue ?? object : object
+        let drm = metadata["drm"] ?? object["drm"]
+        try NativePlaybackRequirements.validate(drm: object["drm"])
+        try NativePlaybackRequirements.validate(url: mediaURL, drm: drm)
+        guard ["http", "https", "file"].contains(mediaURL.scheme?.lowercased() ?? ""),
+              MediaURLClassifier.isSupportedAbsoluteMediaURL(mediaURL) else {
+            throw AppError.parsing("解析器 \(parser.name) 未返回有效媒体 URL")
+        }
+        // A top-level FongMi header set is authoritative. Keep the older
+        // header-object extension when no such set is supplied.
+        let topLevelHeaders = Self.fongMiHeaders(object)
+        let responseHeaders = topLevelHeaders.dictionary.isEmpty
+            ? requestHeaders.merging(HTTPHeaders(Self.allowedHeaders(from: object["header"])))
+            : topLevelHeaders
         return ParsedMedia(
             url: mediaURL,
-            headers: mergedHeaders.merging(HTTPHeaders(responseHeaders)),
-            format: Self.string(object["format"])
+            headers: responseHeaders,
+            format: Self.string(metadata["format"]),
+            subtitleTracks: FongMiPlaybackMetadata.subtitles(metadata["subs"]),
+            skipSegments: FongMiPlaybackMetadata.skips(metadata["skips"]),
+            timeshift: FongMiPlaybackMetadata.timeshift(metadata["timeshift"]),
+            providerPositionMilliseconds: FongMiPlaybackMetadata.positionMilliseconds(metadata["position"]),
+            drm: drm
         )
     }
 
     private static func string(_ value: JSONValue?) -> String? {
         guard case .string(let value) = value else { return nil }
         return value
+    }
+
+    private static func nonEmptyString(_ value: JSONValue?) -> String? {
+        guard let value = string(value), !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return value
+    }
+
+    private static func fongMiHeaders(_ object: [String: JSONValue]) -> HTTPHeaders {
+        var headers = HTTPHeaders()
+        // Canonical User-Agent wins over its ua alias if both are supplied.
+        for key in object.keys.sorted(by: { ($0.lowercased() == "ua" ? 0 : 1, $0) < ($1.lowercased() == "ua" ? 0 : 1, $1) }) {
+            let name: String
+            switch key.lowercased() {
+            case "ua", "user-agent": name = "User-Agent"
+            case "referer": name = "Referer"
+            case "cookie": name = "Cookie"
+            default: continue
+            }
+            if let value = object[key]?.stringValue, !value.contains("\r"), !value.contains("\n") {
+                headers[name] = value
+            }
+        }
+        return headers
     }
 
     private static func allowedHeaders(from value: JSONValue?) -> [String: String] {
@@ -558,6 +658,8 @@ public struct PlaybackResolver {
             if candidate.result.needsParsing && MediaURLClassifier.isDirectMediaURL(candidate.result.url) {
                 options.append((nil, candidate.result.url))
             }
+            let drmIssue = NativePlaybackRequirements.drmIssue(candidate.result.drm)
+            if drmIssue != nil { options = [(nil, candidate.result.url)] }
             if options.isEmpty, candidate.result.needsParsing {
                 continuation.yield(.preparationIssue(.missingParser))
                 failureMessages.append("\(candidate.sourceName)：\(PlaybackPreparationIssue.missingParser.localizedDescription)")
@@ -597,13 +699,17 @@ public struct PlaybackResolver {
                 continuation.yield(.attempting(attempt))
 
                 do {
+                    if let drmIssue { throw drmIssue }
                     let parsed: ParsedMedia
                     if let parser {
                         continuation.yield(.state(.resolving))
                         parsed = try await parseExecutor.resolve(
                             parser: parser,
                             inputURL: inputURL,
-                            headers: candidate.result.headers
+                            headers: candidate.result.headers,
+                            flag: candidate.result.flag,
+                            allParsers: request.parsers,
+                            clickScript: candidate.result.click
                         )
                     } else {
                         guard let url = URL(string: inputURL) else {
@@ -615,6 +721,7 @@ public struct PlaybackResolver {
                             format: candidate.result.format
                         )
                     }
+                    try NativePlaybackRequirements.validate(url: parsed.url, drm: parsed.drm)
                     guard MediaURLClassifier.isSupportedAbsoluteMediaURL(
                         parsed.url
                     ) else {
@@ -642,11 +749,14 @@ public struct PlaybackResolver {
                         url: parsed.url,
                         headers: parsed.headers,
                         format: parsed.format ?? candidate.result.format,
-                        subtitles: candidate.result.subtitles,
+                        subtitleTracks: parsed.subtitleTracks.isEmpty ? candidate.result.subtitleTracks : parsed.subtitleTracks,
+                        skipSegments: parsed.skipSegments.isEmpty ? candidate.result.skipSegments : parsed.skipSegments,
+                        timeshift: parsed.timeshift ?? candidate.result.timeshift,
+                        providerPositionMilliseconds: parsed.providerPositionMilliseconds ?? candidate.result.position,
                         siteKey: candidate.siteKey,
                         sourceName: candidate.sourceName,
                         episodeName: candidate.episodeName,
-                        parserName: parser?.name,
+                        parserName: parsed.parserName ?? parser?.name,
                         networkPolicy: candidate.result.networkPolicy,
                         transferReceipt: candidate.result.transferReceipt,
                         danmakuContext: candidate.danmakuContext
@@ -655,6 +765,10 @@ public struct PlaybackResolver {
                     if let mediaLoader {
                         do {
                             try await mediaLoader(resolved, attempt)
+                        } catch let issue as PlaybackPreparationIssue {
+                            throw issue
+                        } catch is CancellationError {
+                            throw CancellationError()
                         } catch {
                             if candidate.result.validationPolicy
                                 == .playerAuthoritative,
@@ -710,7 +824,12 @@ public struct PlaybackResolver {
         for result: SitePlaybackResult,
         all parsers: [ParseConfiguration]
     ) -> [ParseConfiguration] {
-        let supported = parsers.filter { $0.type == 0 || $0.type == 1 }
+        let supported = parsers.filter { parseExecutor.supports(parser: $0) }
+        if result.usesSourceWebPage,
+           result.playURL == nil || result.playURL?.isEmpty == true || result.playURL?.hasPrefix("http") == true {
+            let source = ParseConfiguration(name: "源内网页", type: 0, url: result.playURL ?? "")
+            if parseExecutor.supports(parser: source) { return [source] + supported }
+        }
         if let playURL = result.playURL {
             if playURL.hasPrefix("parse:") {
                 let name = String(playURL.dropFirst("parse:".count))

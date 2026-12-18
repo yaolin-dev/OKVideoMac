@@ -2,9 +2,9 @@ import XCTest
 @testable import OKVideoCore
 
 final class TMDBCapturedTests: XCTestCase {
-    func testRealLanxiangNormalAndColorAutomaticallyMatchInSeparateEmptyStores() async throws {
+    func testCapturedNormalAndDecoratedTitlesMatchInSeparateEmptyStores() async throws {
         guard let prefix = ProcessInfo.processInfo.environment["OKVIDEOMAC_TMDB_CAPTURE_PREFIX"] else { throw XCTSkip("Opt-in captured provider acceptance") }
-        let site = SiteConfiguration(key: "nodejs_huban", name: "虎斑|4K", type: 3, api: "/spider/huban/3")
+        let site = SiteConfiguration(key: "fixture-catalog", name: "Fixture Catalog", type: 3, api: "/spider/fixture/3")
         for variant in ["provider", "color-provider"] {
             let data = try Data(contentsOf: URL(fileURLWithPath: prefix + variant + ".json"))
             let detail = try SpiderResponseMapper.detail(JSONDecoder().decode(JSONValue.self, from: data), site: site, baseURL: nil)
@@ -54,9 +54,9 @@ extension TMDBCapturedTests {
         }
         let sources = URL(fileURLWithPath: sourcePath), responses = URL(fileURLWithPath: responsePath)
         for kind in TMDBCredential.Kind.allCases {
-            for (name, expected, automatic) in [("suspect-wogg", 319851, true), ("kingfisher-wogg", 283319, false), ("last-wogg", 1284041, true), ("wogg-tv", 289078, true)] {
-                let raw = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: sources.appendingPathComponent(name + "-detail.json")))
-                let detail = try SpiderResponseMapper.detail(raw, site: .init(key: "wogg", name: "Wogg", type: 3, api: "csp_WoGGGuard"), baseURL: nil)
+            for (name, expected, automatic) in [("series-a", 319851, true), ("series-b", 283319, false), ("movie-a", 1284041, true), ("series-c", 289078, true)] {
+                let raw = try JSONDecoder().decode(JSONValue.self, from: captureData(in: sources, named: name + "-detail.json"))
+                let detail = try SpiderResponseMapper.detail(raw, site: .init(key: "fixture-catalog", name: "Fixture Catalog", type: 3, api: "csp_Fixture"), baseURL: nil)
                 let input = TMDBMatchInput(detail: detail)
                 var withoutResources = detail; withoutResources.playSources = []
                 XCTAssertTrue(input == TMDBMatchInput(detail: withoutResources), "Resource filenames influenced identity")
@@ -81,9 +81,9 @@ extension TMDBCapturedTests {
                             lineStills += map.values.filter { $0.stillPath != nil }.count
                         }
                         if index == 0 {
-                            if name == "suspect-wogg" { XCTAssertEqual(lineStills, 6) }
-                            if name == "wogg-tv" { XCTAssertEqual(lineStills, 22) }
-                            if name == "kingfisher-wogg" { XCTAssertEqual(lineStills, 0, "Conflicting S03 resources must not borrow S01 artwork") }
+                            if name == "series-a" { XCTAssertEqual(lineStills, 6) }
+                            if name == "series-c" { XCTAssertEqual(lineStills, 22) }
+                            if name == "series-b" { XCTAssertEqual(lineStills, 0, "Conflicting S03 resources must not borrow S01 artwork") }
                         }
                         totalStills += lineStills
                     }
@@ -135,8 +135,8 @@ extension TMDBCapturedTests {
         guard let path = ProcessInfo.processInfo.environment["OKVIDEO_TMDB_DIRECTOR_FIXTURES"] else {
             throw XCTSkip("Private unedited provider and TMDB captures required")
         }
-        let folder = URL(fileURLWithPath: path), source = try Data(contentsOf: folder.appendingPathComponent("remaining-wogg-detail.json"))
-        let detail = try SpiderResponseMapper.detail(JSONDecoder().decode(JSONValue.self, from: source), site: .init(key: "wogg", name: "玩偶哥哥", type: 3, api: "csp_WoGGGuard"), baseURL: nil)
+        let folder = URL(fileURLWithPath: path), source = try captureData(in: folder, named: "director-provider-detail.json")
+        let detail = try SpiderResponseMapper.detail(JSONDecoder().decode(JSONValue.self, from: source), site: .init(key: "fixture-catalog", name: "Fixture Catalog", type: 3, api: "csp_Fixture"), baseURL: nil)
         let input = TMDBMatchInput(detail: detail), transport = TMDBDirectorReplayTransport(folder: folder)
         XCTAssertNil(input.type); XCTAssertEqual(input.principalActors.count, 0)
         XCTAssertEqual(detail.director, "小阿多弗·亚历克斯")
@@ -179,12 +179,12 @@ extension TMDBCapturedTests {
     func testRemainingRealUniqueTitleMatchesBeforeSourceLinesOnlyWhenRelaxed() async throws {
         guard let path = ProcessInfo.processInfo.environment["OKVIDEO_TMDB_DIRECTOR_FIXTURES"] else { throw XCTSkip("Private captures required") }
         let folder = URL(fileURLWithPath: path)
-        let data = try Data(contentsOf: folder.appendingPathComponent("remaining-wogg-detail.json"))
-        let detail = try SpiderResponseMapper.detail(JSONDecoder().decode(JSONValue.self, from: data), site: .init(key: "wogg", name: "玩偶哥哥", type: 3, api: "csp_WoGGGuard"), baseURL: nil)
+        let data = try captureData(in: folder, named: "director-provider-detail.json")
+        let detail = try SpiderResponseMapper.detail(JSONDecoder().decode(JSONValue.self, from: data), site: .init(key: "fixture-catalog", name: "Fixture Catalog", type: 3, api: "csp_Fixture"), baseURL: nil)
         let sourceBefore = detail.playSources
         let transport = TMDBDirectorReplayTransport(folder: folder)
         let repo = TMDBRepository(client: TMDBClient(credential: try .init(kind: .readAccessToken, value: "replay-only"), httpClient: transport))
-        let card = VideoSummary(siteKey: "wogg", siteName: "玩偶哥哥", videoID: detail.summary.videoID, title: "余光珍爱")
+        let card = VideoSummary(siteKey: "fixture-catalog", siteName: "Fixture Catalog", videoID: detail.summary.videoID, title: "余光珍爱")
         let early = try await repo.prepare(key: "real", input: .init(detail: .init(summary: card)), persistBinding: false, policy: .relaxed)
         guard case .matched(let movie, let preview) = early else { return XCTFail("Title-only unique result should appear before provider details") }
         XCTAssertEqual(movie.reference.id, 1550223); XCTAssertTrue(preview.isRelaxed); XCTAssertNotNil(movie.work.artworkPath(.backdrop))
@@ -199,4 +199,17 @@ extension TMDBCapturedTests {
         guard case .candidates = strict else { return XCTFail("Turning off must reverify with strict rules") }
         XCTAssertEqual(detail.playSources, sourceBefore)
     }
+}
+
+/// Optional private filename mapping keeps capture provenance out of source.
+/// A caller may instead name files using the anonymous logical names directly.
+private func captureData(in directory: URL, named name: String) throws -> Data {
+    let manifest = directory.appendingPathComponent("replay-files.json")
+    let mapping = FileManager.default.fileExists(atPath: manifest.path)
+        ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: manifest)) : [:]
+    let file = mapping[name] ?? name
+    guard !file.isEmpty, file != ".", file != "..", !file.contains("/"), !file.contains("\\") else {
+        throw TMDBError.invalidInput
+    }
+    return try Data(contentsOf: directory.appendingPathComponent(file))
 }

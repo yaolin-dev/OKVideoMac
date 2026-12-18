@@ -92,4 +92,90 @@ final class MediaProxyPreferenceTests: XCTestCase {
         } catch { XCTAssertTrue(error is AppError) }
     }
 
+    func testSourceScopeRoutesRemoteMediaAndPreservesExistingSystemProxyFallback() async throws {
+        var original = media("https://video.example/master.m3u8")
+        original.sourceRequestContext = .init(configurationID: "fixture", hosts: ["video.example=192.0.2.1"], networkPolicy: .system)
+        let plan = MediaPlaybackNetworkPlan.make(media: original, enabled: true, settings: settings)
+        XCTAssertEqual(plan.route, .providerManaged); XCTAssertEqual(plan.decision, .direct)
+        let policy = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(Data(base64Encoded: XCTUnwrap(plan.bridgePolicy)))) as? [String: Any])
+        XCTAssertEqual((policy["https"] as? [String: Any])?["port"] as? Int, 8912)
+        let token = UUID().uuidString
+        let endpoint = URL(string: "http://127.0.0.1:19978/v1/source-network/" + token)!
+        let prepared = try await MediaBridgeNetworkPreparation.prepare(original, plan: plan, sourceEndpoint: endpoint) { request in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(body["sourceNetworkToken"] as? String, token)
+            XCTAssertEqual(body["url"] as? String, "https://video.example/master.m3u8")
+            XCTAssertFalse((body["headers"] as? [String: String] ?? [:]).keys.contains { $0.hasPrefix("X-OKVideo-") })
+            return (Data(#"{"ok":true,"path":"/proxy/media/12345678-1234-1234-1234-123456789abc"}"#.utf8),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+        }
+        XCTAssertEqual(prepared.sourceRequestContext, original.sourceRequestContext)
+        XCTAssertEqual(prepared.url.host, "127.0.0.1")
+        XCTAssertEqual(original.url.host, "video.example")
+    }
+    func testExternalSubtitlesRetainMetadataAndPolicyWithoutCrossOriginSecrets() async throws {
+        var original = media("https://video.example/movie.mkv")
+        original.headers = ["Authorization": "Bearer fixture", "Cookie": "fixture=secret", "User-Agent": "Fixture"]
+        original.sourceRequestContext = .init(configurationID: "fixture", hosts: ["video.example=192.0.2.1"], networkPolicy: .system)
+        original.subtitleTracks = [
+            .init(url: URL(string: "https://video.example/sub.srt")!, name: "Original", language: "en"),
+            .init(url: URL(string: "https://subtitles.example/sub.srt")!, name: "Translation", language: "zh"),
+            .init(url: URL(fileURLWithPath: "/tmp/fixture.srt"), name: "Local", language: "fr")]
+        let originalURL = original.url
+        let prepared = try await MediaBridgeNetworkPreparation.prepare(original,
+            plan: .make(media: original, enabled: false, settings: [:]),
+            sourceEndpoint: URL(string: "http://127.0.0.1:19978/v1/source-network/" + UUID().uuidString)!) { request in
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                let url = try XCTUnwrap(URL(string: XCTUnwrap(body["url"] as? String)))
+                let headers = HTTPHeaders(body["headers"] as? [String: String] ?? [:])
+                XCTAssertNotNil(body["sourceNetworkToken"])
+                if url.host == originalURL.host {
+                    XCTAssertEqual(headers["Authorization"], "Bearer fixture"); XCTAssertEqual(headers["Cookie"], "fixture=secret")
+                } else { XCTAssertNil(headers["Authorization"]); XCTAssertNil(headers["Cookie"]) }
+                XCTAssertEqual(headers["User-Agent"], "Fixture")
+                return (Data(("{\"ok\":true,\"path\":\"/proxy/media/" + UUID().uuidString + "\"}").utf8),
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+        XCTAssertEqual(prepared.subtitleTracks.map(\.name), original.subtitleTracks.map(\.name))
+        XCTAssertEqual(prepared.subtitleTracks.map(\.language), original.subtitleTracks.map(\.language))
+        XCTAssertEqual(prepared.subtitleTracks[0].url.host, "127.0.0.1")
+        XCTAssertEqual(prepared.subtitleTracks[1].url.host, "127.0.0.1")
+        XCTAssertNotEqual(prepared.subtitleTracks[0].url, prepared.subtitleTracks[1].url)
+        XCTAssertEqual(prepared.subtitleTracks[2].url, original.subtitleTracks[2].url)
+    }
+    func testSourceScopeDoesNotWrapNodeControlLocalFileOrNonHTTPTransport() async throws {
+        for address in ["http://127.0.0.1:34567/proxy", "file:///tmp/fixture.mp4", "rtsp://video.example/live"] {
+            var original = media(address)
+            original.sourceRequestContext = .init(configurationID: "fixture", hosts: ["video.example=192.0.2.1"], networkPolicy: .system)
+            let plan = MediaPlaybackNetworkPlan.make(media: original, enabled: false, settings: [:])
+            XCTAssertNil(plan.bridgePolicy)
+            let result = try await MediaBridgeNetworkPreparation.prepare(original, plan: plan) { _ in
+                XCTFail("Local provider control must retain its existing transport"); throw CancellationError()
+            }
+            XCTAssertEqual(result.url, original.url)
+        }
+    }
+    func testMissingSourceCapabilityCannotSilentlyLoadDirectMedia() async throws {
+        var original = media("https://video.example/a.mp4")
+        original.sourceRequestContext = .init(configurationID: "fixture", hosts: ["video.example=192.0.2.1"], networkPolicy: .system)
+        let plan = MediaPlaybackNetworkPlan.make(media: original, enabled: false, settings: [:])
+        do {
+            _ = try await MediaBridgeNetworkPreparation.prepare(original, plan: plan) { _ in XCTFail("Not ready"); throw CancellationError() }
+            XCTFail("Source routing was bypassed")
+        } catch { XCTAssertTrue(error is AppError) }
+    }
+    func testSourceScopeDisablesOnlyTheInMemoryMasterOptimization() async throws {
+        var original = media("https://video.example/master.m3u8")
+        original.sourceRequestContext = .init(configurationID: "fixture", hosts: ["video.example=192.0.2.1"], networkPolicy: .system)
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1920x1080\nhigh.m3u8\n"
+        original.hlsStartupSelection = try XCTUnwrap(HLSStartupSelection.select(from: Data(master.utf8), baseURL: original.url))
+        let prepared = try await MediaBridgeNetworkPreparation.prepare(original,
+            plan: .make(media: original, enabled: false, settings: [:]),
+            sourceEndpoint: URL(string: "http://127.0.0.1:19978/v1/source-network/" + UUID().uuidString)!) { request in
+                (Data(#"{"ok":true,"path":"/proxy/media/12345678-1234-1234-1234-123456789abc"}"#.utf8),
+                 HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+        XCTAssertNil(prepared.hlsStartupSelection); XCTAssertNotNil(original.hlsStartupSelection)
+    }
+
 }

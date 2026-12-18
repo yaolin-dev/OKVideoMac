@@ -23,7 +23,7 @@ settings:
     CLANG_ENABLE_MODULES: true
     MARKETING_VERSION: 0.9.4
     OKVIDEOMAC_APP_BUNDLE_IDENTIFIER: com.okvideomac.OKVideoMac
-    CURRENT_PROJECT_VERSION: 208
+    CURRENT_PROJECT_VERSION: 246
     OKVIDEOMAC_SPARKLE_ROOT: $(SRCROOT)/Vendor/Build/Sparkle
     OKVIDEOMAC_CRASH_REPORT_DSN: ""
     OKVIDEOMAC_UPDATE_FEED_URL: ""
@@ -66,6 +66,11 @@ targets:
       - path: App
       - path: Features
       - path: Engines
+        excludes:
+          - Spider/FongMiCompanionEngine.swift
+          - Spider/FongMiCompanionRuntime.swift
+          - Spider/FongMiCompanionUI.swift
+          - Spider/FongMiSpiderSession.swift
       - path: Player
       - path: Resources
         excludes: [SubtitleFonts]
@@ -283,6 +288,10 @@ targets:
     deploymentTarget: "12.0"
     sources:
       - path: Tests
+      - path: Engines/Spider/FongMiCompanionEngine.swift
+      - path: Engines/Spider/FongMiCompanionRuntime.swift
+      - path: Engines/Spider/FongMiCompanionUI.swift
+      - path: Engines/Spider/FongMiSpiderSession.swift
       - path: Native/DASHSmoke/fixtures/legacy.mp4
         buildPhase: resources
     dependencies:

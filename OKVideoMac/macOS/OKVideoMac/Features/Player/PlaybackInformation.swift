@@ -95,14 +95,17 @@ struct PlaybackInformationPanel: View {
     let selectedAudioTrack: MediaTrack?
     var networkRoute: PlaybackMediaNetworkRoute? = nil
     var networkSpeed: String? = nil
+    var showsTitle = true
     @State private var showsStatistics = false
     @State private var didCopy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(L10n.string("player.info.title", fallback: "Playback Information"), systemImage: "info.circle")
-                    .font(.system(size: 15, weight: .semibold))
+                if showsTitle {
+                    Label(L10n.string("player.info.title", fallback: "Playback Information"), systemImage: "info.circle")
+                        .font(.system(size: 15, weight: .semibold))
+                }
                 Spacer()
                 Button {
                     PlaybackInfoPresentation.copy(PlaybackInfoPresentation.copyText(info: info, originalName: originalName,

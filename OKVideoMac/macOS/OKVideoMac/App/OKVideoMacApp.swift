@@ -653,6 +653,7 @@ final class PlayerPlaybackWindowController: NSObject, NSWindowDelegate {
             let danmaku = PlayerDanmakuViewport(frame: content.bounds)
             content.addSubview(danmaku)
             playerDanmakuContainer = danmaku
+            appState?.pictureInPicture.attachDanmakuViewport(danmaku)
             let overlay = PlayerFullscreenOverlayView(frame: content.bounds)
             content.addSubview(overlay)
             playerOverlayContainer = overlay
@@ -1241,6 +1242,7 @@ final class PlayerPlaybackWindowController: NSObject, NSWindowDelegate {
         appState?.setPlayerWindowKey(false)
         hostingController?.view.removeFromSuperview()
         overlayHostingView?.removeFromSuperview()
+        if let viewport = playerDanmakuContainer { appState?.pictureInPicture.detachDanmakuViewport(viewport) }
         danmakuHostingView?.removeFromSuperview()
         if let window {
             WindowTransitionCoordinator.state(for: window).cancel(explicitGeometryKey)
@@ -1709,7 +1711,7 @@ struct PlayerPlaybackDanmakuRoot: View {
 
     var body: some View {
         ZStack {
-            if appState.isPlayerPresented, !appState.isLivePlayback, !appState.pictureInPicture.isPresented {
+            if appState.isPlayerPresented, !appState.isLivePlayback {
                 PlayerDanmakuLayer(coordinator: appState.danmaku, snapshotState: appState.playerSnapshotState)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)

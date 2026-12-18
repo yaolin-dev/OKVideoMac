@@ -146,7 +146,8 @@ struct AppEnvironment {
             nodeBundleRuntime: NodeBundleRuntimeService(
                 applicationSupportDirectory: directories.applicationSupport,
                 cacheDirectory: directories.caches,
-                remoteHTTPClient: interactiveHTTPClient
+                remoteHTTPClient: interactiveHTTPClient,
+                prepareSourceNetwork: { try await androidDexBridge.sourceNetworkEndpoint(for: $0) }
             ),
             androidRuntimeManager: androidRuntimeManager,
             androidRuntimeModeCoordinator: androidRuntimeModeCoordinator,

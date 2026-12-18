@@ -12,9 +12,15 @@ final class WKWebSniffer: NSObject, WebSnifferClient {
     private var continuation: CheckedContinuation<SniffedMedia, Error>?
     private var activeRequest: WebSniffRequest?
     private var timeoutTask: Task<Void, Never>?
+    var candidateValidator: ((URL) async -> Bool?)?
+    private var requestGeneration = UUID()
+    private var candidateTasks: [UUID: Task<Void, Never>] = [:]
 
     func sniff(_ request: WebSniffRequest) async throws -> SniffedMedia {
         cancel()
+        try Task.checkCancellation()
+        requestGeneration = UUID()
+        let generation = requestGeneration
         guard ["http", "https"].contains(request.url.scheme?.lowercased() ?? "") else {
             throw AppError.parsing(L10n.string("web-sniffer.scheme.invalid", fallback: "Web sniffing only allows HTTP/HTTPS pages."))
         }
@@ -51,11 +57,16 @@ final class WKWebSniffer: NSObject, WebSnifferClient {
             operation: {
                 try await withCheckedThrowingContinuation { continuation in
                     self.continuation = continuation
+                    guard !Task.isCancelled else {
+                        self.finish(.failure(CancellationError()))
+                        return
+                    }
                     webView.load(urlRequest)
                 }
             },
             onCancel: {
                 Task { @MainActor in
+                    guard self.requestGeneration == generation else { return }
                     self.finish(.failure(AppError.cancelled))
                 }
             }
@@ -106,14 +117,31 @@ final class WKWebSniffer: NSObject, WebSnifferClient {
         guard let request = activeRequest,
               let url = URL(string: rawURL),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              matches(url: url, patterns: request.mediaPatterns) else {
+              !request.configurationPolicy.excludes(url) else {
             return
         }
 
+        if let candidateValidator {
+            let generation = requestGeneration
+            let id = UUID()
+            candidateTasks[id] = Task { [weak self] in
+                defer { self?.candidateTasks.removeValue(forKey: id) }
+                let decision = await candidateValidator(url)
+                guard !Task.isCancelled, let self, self.requestGeneration == generation, self.activeRequest != nil,
+                      decision ?? (request.configurationPolicy.recognizesMedia(url) || self.matches(url: url, patterns: request.mediaPatterns)) else { return }
+                self.acceptCandidate(url, sourcePage: sourcePage)
+            }
+        } else if request.configurationPolicy.recognizesMedia(url) || matches(url: url, patterns: request.mediaPatterns) {
+            acceptCandidate(url, sourcePage: sourcePage)
+        }
+    }
+
+    private func acceptCandidate(_ url: URL, sourcePage: String?) {
+        let generation = requestGeneration
         webView?.configuration.websiteDataStore.httpCookieStore.getAllCookies {
             [weak self] cookies in
             Task { @MainActor in
-                guard let self, let request = self.activeRequest else { return }
+                guard let self, let request = self.activeRequest, self.requestGeneration == generation else { return }
                 var headers = request.headers
                 if !cookies.isEmpty {
                     headers["Cookie"] = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"]
@@ -178,6 +206,8 @@ final class WKWebSniffer: NSObject, WebSnifferClient {
     private func finish(_ result: Result<SniffedMedia, Error>) {
         guard let continuation else { return }
         self.continuation = nil
+        candidateTasks.values.forEach { $0.cancel() }
+        candidateTasks.removeAll()
         timeoutTask?.cancel()
         timeoutTask = nil
         webView?.stopLoading()
@@ -263,23 +293,28 @@ extension WKWebSniffer: WKNavigationDelegate {
         let blocksPrivateTarget = activeRequest?.allowsPrivateNetworkAccess == false
             && scheme != "about"
             && Self.isPrivateNetworkURL(url)
-        decisionHandler(allowsScheme && !blocksPrivateTarget ? .allow : .cancel)
+        let blockedAd = activeRequest?.configurationPolicy.isAd(url) == true
+        decisionHandler(allowsScheme && !blocksPrivateTarget && !blockedAd ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard let script = activeRequest?.clickScript, !script.isEmpty else { return }
-        webView.evaluateJavaScript(script) { [weak self] _, error in
-            if let error {
-                Task { @MainActor in
-                    self?.finish(
-                        .failure(
-                            AppError.parsing(
-                                L10n.string("web-sniffer.click-script.failed", fallback: "Click script failed: %@", error.localizedDescription)
-                            )
-                        )
-                    )
-                }
-            }
+        guard let request = activeRequest, self.webView === webView else { return }
+        var scripts = request.configurationPolicy.scripts(for: webView.url ?? request.url)
+        if let click = request.clickScript, !click.isEmpty {
+            scripts.removeAll { $0 == click }
+            scripts.insert(click, at: 0)
+        }
+        evaluateScripts(scripts, at: 0, webView: webView, generation: requestGeneration)
+    }
+
+    private func evaluateScripts(_ scripts: [String], at index: Int, webView: WKWebView, generation: UUID) {
+        guard requestGeneration == generation, activeRequest != nil,
+              self.webView === webView, index < scripts.count else { return }
+        // FongMi WebViewRules runs the selected click script before rules and
+        // continues after a script error. DOM timing can make a click optional.
+        webView.evaluateJavaScript(scripts[index]) { [weak self, weak webView] _, _ in
+            guard let webView else { return }
+            self?.evaluateScripts(scripts, at: index + 1, webView: webView, generation: generation)
         }
     }
 

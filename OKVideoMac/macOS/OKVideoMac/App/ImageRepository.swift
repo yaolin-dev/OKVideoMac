@@ -10,44 +10,76 @@ struct InlineImageRequest: Equatable {
 
     static func parse(_ value: URL) -> InlineImageRequest {
         let raw = value.absoluteString
-        let supportedHeaders = [
-            ("@Referer=", "Referer"),
-            ("@User-Agent=", "User-Agent"),
-            ("@Cookie=", "Cookie"),
-            ("@Origin=", "Origin")
-        ]
-        let matches = supportedHeaders.compactMap { marker, header -> (String.Index, String, String)? in
-            raw.range(of: marker, options: [.caseInsensitive]).map {
-                ($0.lowerBound, marker, header)
-            }
-        }
-        .sorted { $0.0 < $1.0 }
-
-        guard let first = matches.first,
-              let imageURL = URL(string: String(raw[..<first.0])) else {
+        guard ["http", "https"].contains(value.scheme?.lowercased() ?? "") else {
             return InlineImageRequest(url: value, headers: [:])
         }
-
-        var headers = HTTPHeaders()
-        for (index, match) in matches.enumerated() {
-            guard let markerRange = raw.range(
-                of: match.1,
-                options: [.caseInsensitive],
-                range: match.0..<raw.endIndex
-            ) else {
-                continue
-            }
-            let end = index + 1 < matches.count
-                ? matches[index + 1].0
-                : raw.endIndex
-            let encodedValue = String(raw[markerRange.upperBound..<end])
-            let decodedValue = encodedValue.removingPercentEncoding ?? encodedValue
-            if !decodedValue.isEmpty {
-                headers[match.2] = decodedValue
+        let markers = ["@Headers=", "@Referer=", "@User-Agent=", "@Cookie=", "@Origin="]
+        func firstMarker(in text: String) -> Range<String.Index>? {
+            markers.compactMap { text.range(of: $0, options: .caseInsensitive) }
+                .min { $0.lowerBound < $1.lowerBound }
+        }
+        guard let first = firstMarker(in: raw), let imageURL = URL(string: String(raw[..<first.lowerBound])) else {
+            return InlineImageRequest(url: value, headers: [:])
+        }
+        let encoded = String(raw[first.lowerBound...])
+        guard encoded.utf8.count <= 48 * 1024 else { return InlineImageRequest(url: imageURL, headers: [:]) }
+        var suffix = encoded.removingPercentEncoding ?? encoded
+        var structured = HTTPHeaders(), individual = HTTPHeaders()
+        while let marker = markers.first(where: { suffix.lowercased().hasPrefix($0.lowercased()) }) {
+            suffix.removeFirst(marker.count)
+            if marker == "@Headers=" {
+                // Find the JSON boundary structurally: @ characters and marker
+                // text inside a quoted cookie/header are part of its value.
+                guard let end = jsonObjectEnd(in: suffix) else { break }
+                let json = String(suffix[..<end])
+                if let data = json.data(using: .utf8),
+                   let values = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                    for name in values.keys.sorted() {
+                        let name = name.caseInsensitiveCompare("ua") == .orderedSame ? "User-Agent" : name
+                        let original = values[name] ?? values.first { $0.key.caseInsensitiveCompare("ua") == .orderedSame }?.value
+                        if let original, validHeader(name, original) { structured[name] = original }
+                    }
+                }
+                suffix = String(suffix[end...])
+            } else {
+                let end = firstMarker(in: suffix)?.lowerBound ?? suffix.endIndex
+                let header = String(marker.dropFirst().dropLast()), text = String(suffix[..<end])
+                if validHeader(header, text) { individual[header] = text }
+                suffix = String(suffix[end...])
             }
         }
-        return InlineImageRequest(url: imageURL, headers: headers)
+        return InlineImageRequest(url: imageURL, headers: structured.merging(individual))
     }
+
+    private static func jsonObjectEnd(in text: String) -> String.Index? {
+        var depth = 0, quoted = false, escaped = false, started = false
+        for index in text.indices {
+            let c = text[index]
+            if !started {
+                if c.isWhitespace { continue }
+                guard c == "{" else { return nil }; started = true
+            }
+            if quoted {
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { quoted = false }
+            } else if c == "\"" { quoted = true }
+            else if c == "{" { depth += 1 }
+            else if c == "}" {
+                depth -= 1
+                if depth == 0 { return text.index(after: index) }
+            }
+        }
+        return nil
+    }
+
+    private static func validHeader(_ name: String, _ value: String) -> Bool {
+        let token = CharacterSet(charactersIn: "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        return !name.isEmpty && !value.isEmpty && name.utf8.count <= 256 && value.utf8.count <= 16 * 1024
+            && name.unicodeScalars.allSatisfy(token.contains)
+            && !value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
+    }
+
 }
 
 struct ImageCacheIdentity: Hashable, Sendable {

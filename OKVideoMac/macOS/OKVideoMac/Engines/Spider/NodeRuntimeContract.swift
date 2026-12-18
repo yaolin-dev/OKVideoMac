@@ -44,6 +44,46 @@ enum NodeRuntimeContractDetector {
     }
 }
 
+/// One indirection only. The descriptor is data extracted from the checked
+/// entry, not a new trust root obtained from a provider's update service.
+struct NodeSecondaryArtifact: Decodable, Equatable, Sendable {
+    let url: URL
+    let md5: String
+    let size: Int
+    let sha256: String?
+
+    static func descriptor(in entry: Data, requiresPin: Bool) throws -> Self? {
+        guard entry.count <= 2 * 1024 * 1024,
+              let source = String(data: entry, encoding: .utf8),
+              source.contains("catServerFactory"), source.contains("md5"),
+              source.contains("module.exports"), source.contains("require"),
+              !source.contains("catDartServerPort") || !source.contains("DEV_HTTP_PORT")
+        else { return nil }
+
+        guard let value = try? NodeStaticSyntax.parse(Self.self, source: source, mode: "loader")
+        else { return nil } // The existing detector still rejects partial contracts.
+        guard let parts = URLComponents(url: value.url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
+              host.contains("."), !host.hasSuffix("."), !host.hasSuffix(".localhost"),
+              !host.hasSuffix(".local"), !host.contains(":"),
+              host.split(separator: ".").last?.first?.isLetter == true,
+              parts.port == nil || (1...65535).contains(parts.port ?? 0),
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              !parts.path.isEmpty, (1...(32 * 1024 * 1024)).contains(value.size),
+              isHex(value.md5, length: 32),
+              value.sha256.map({ isHex($0, length: 64) }) ?? !requiresPin
+        else { throw NodeBundleRuntimeError.integrityRejected("二级模块描述或可信摘要无效") }
+        return Self(url: value.url, md5: value.md5.lowercased(), size: value.size,
+                    sha256: value.sha256?.lowercased())
+    }
+
+    private static func isHex(_ string: String, length: Int) -> Bool {
+        string.utf8.count == length && string.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+    }
+}
+
 enum ContractBConfigBuilder {
     /// This remains the compatibility fallback for bundles that do not ship a
     /// separately checksummed, data-only companion configuration.
@@ -63,7 +103,7 @@ enum ContractBConfigBuilder {
     }
 
     static func validate(_ data: Data) throws {
-        guard data.count <= 1_024 * 1_024 else {
+        guard data.count <= FongMiNodeManifest.maximumConfigurationBytes else {
             throw NodeBundleRuntimeError.configurationContractInvalid
         }
         let value: Any
@@ -81,9 +121,19 @@ enum ContractBConfigBuilder {
         }
     }
 
+    // Publisher configuration is allowed 2 MiB; the host message and profile
+    // store retain their existing 1 MiB bound. An accepted profile must be
+    // readable by the runtime after restart.
+    static func validateProfile(_ data: Data) throws {
+        guard data.count <= 1_024 * 1_024 else {
+            throw NodeBundleRuntimeError.configurationContractInvalid
+        }
+        try validate(data)
+    }
+
     static func mergeDefaults(_ defaults: Data, userValues: Data) throws -> Data {
         try validate(defaults)
-        guard defaults.count <= 1_024 * 1_024,
+        guard defaults.count <= FongMiNodeManifest.maximumConfigurationBytes,
               userValues.count <= 1_024 * 1_024,
               let defaultObject = try JSONSerialization.jsonObject(with: defaults)
                 as? [String: Any],
@@ -152,30 +202,22 @@ enum ContractBConfigBuilder {
 /// limited to JSON-compatible literals plus JavaScript identifier keys,
 /// comments, single-quoted strings, and trailing commas.
 enum ContractBCompanionConfigParser {
-    private static let assignmentMarkers = [
-        "var index_config_default =",
-        "let index_config_default =",
-        "const index_config_default =",
-        "export default",
-        "module.exports =",
-        "exports.default ="
-    ]
+    private struct Export: Decodable { let literal: String }
 
     static func normalizedConfiguration(from data: Data) throws -> Data {
-        guard data.count <= 1_024 * 1_024,
-              let source = String(data: data, encoding: .utf8),
-              let markerRange = assignmentMarkers.compactMap({ marker in
-                  source.range(of: marker).map { (range: $0, marker: marker) }
-              }).min(by: { $0.range.lowerBound < $1.range.lowerBound })
-        else {
+        guard data.count <= FongMiNodeManifest.maximumConfigurationBytes,
+              let source = String(data: data, encoding: .utf8) else {
             throw NodeBundleRuntimeError.configurationContractInvalid
         }
-        let suffix = source[markerRange.range.upperBound...]
-        var parser = StaticJavaScriptValueParser(String(suffix))
+        // Follow the syntax of the export without calling a getter, a helper,
+        // or any other publisher expression. The previous data limits still apply.
+        guard let literal = try? NodeStaticSyntax.parse(
+            Export.self, source: source, mode: "configuration"
+        ).literal else { throw NodeBundleRuntimeError.companionConfigurationSyntaxUnsupported }
+        var parser = StaticJavaScriptValueParser(literal)
         let value = try parser.parseRootObject()
         let normalized = try JSONSerialization.data(
-            withJSONObject: value,
-            options: [.sortedKeys, .withoutEscapingSlashes]
+            withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]
         )
         try ContractBConfigBuilder.validate(normalized)
         return normalized
@@ -243,7 +285,7 @@ private struct StaticJavaScriptValueParser {
             } else {
                 key = try parseIdentifier()
             }
-            guard !key.isEmpty else { throw invalid }
+            guard !key.isEmpty, key != "__proto__", result[key] == nil else { throw invalid }
             skipTrivia()
             try consume(":")
             result[key] = try parseValue(depth: depth)
@@ -456,7 +498,7 @@ enum NodeRuntimeContractFactory {
             return NodeRuntimeLaunchPlan(
                 contract: .service,
                 launcherScript: contractALauncher,
-                environmentAdditions: [:],
+                environmentAdditions: transferEnvironment.filter { $0.key.hasPrefix("OKVIDEO_SOURCE_NETWORK_") },
                 readinessPolicy: .serviceHealthIdentity,
                 stateFileURL: nil,
                 cleanupURLs: []
@@ -480,6 +522,7 @@ enum NodeRuntimeContractFactory {
                     ofItemAtPath: configURL.path
                 )
                 try? FileManager.default.removeItem(at: stateURL)
+                try? FileManager.default.removeItem(atPath: stateURL.path + ".host")
             } catch {
                 try? FileManager.default.removeItem(at: configURL)
                 try? FileManager.default.removeItem(at: stateURL)
@@ -493,17 +536,22 @@ enum NodeRuntimeContractFactory {
                     "DEV_HTTP_PORT": String(port),
                     "OKVIDEO_CONTRACT_B_CONFIG_PATH": configURL.path,
                     "OKVIDEO_CONTRACT_B_STATE_PATH": stateURL.path,
-                    "OKVIDEO_CONTRACT_B_PROFILE_PATH": profileURL.path
+                    "OKVIDEO_CONTRACT_B_PROFILE_PATH": profileURL.path,
+                    "OKVIDEO_CONTRACT_B_HOST_TOKEN": UUID().uuidString + UUID().uuidString
                 ].merging(transferEnvironment) { _, transfer in transfer },
                 readinessPolicy: .hostIntegratedConfiguration,
                 stateFileURL: stateURL,
-                cleanupURLs: [configURL, stateURL]
+                cleanupURLs: [configURL, stateURL, URL(fileURLWithPath: stateURL.path + ".host")]
             )
         }
     }
 
     private static let contractALauncher = #"""
     'use strict';
+    if (process.env.OKVIDEO_SOURCE_NETWORK_MODULE) {
+      const context = JSON.parse(require('fs').readFileSync(process.env.OKVIDEO_SOURCE_NETWORK_CONTEXT, 'utf8'));
+      require(process.env.OKVIDEO_SOURCE_NETWORK_MODULE).installSourceNetwork(context);
+    }
     const bundlePath = process.env.OKVIDEO_BUNDLE_PATH;
     const parentPID = Number(process.env.OKVIDEO_PARENT_PID || 0);
     let runtime = null;
@@ -547,6 +595,10 @@ enum NodeRuntimeContractFactory {
     const crypto = require('crypto');
     const { Readable } = require('stream');
     const { AsyncLocalStorage } = require('async_hooks');
+    if (process.env.OKVIDEO_SOURCE_NETWORK_MODULE) {
+      const context = JSON.parse(require('fs').readFileSync(process.env.OKVIDEO_SOURCE_NETWORK_CONTEXT, 'utf8'));
+      require(process.env.OKVIDEO_SOURCE_NETWORK_MODULE).installSourceNetwork(context);
+    }
     const bundlePath = process.env.OKVIDEO_BUNDLE_PATH;
     const configPath = process.env.OKVIDEO_CONTRACT_B_CONFIG_PATH;
     const statePath = process.env.OKVIDEO_CONTRACT_B_STATE_PATH;
@@ -572,11 +624,27 @@ enum NodeRuntimeContractFactory {
     const baiduMediaSessions = new Map();
     let hostBridgeServer = null;
     let hostBridgePort = 0;
+    const nativeHostToken = process.env.OKVIDEO_CONTRACT_B_HOST_TOKEN || '';
+    const nativeHostRequests = new Map();
+    const nativeHostQueue = [];
+    let nativeHostWaiter = null;
     const originalFetch = globalThis.fetch;
     const originalHTTPRequest = http.request;
     const originalHTTPSRequest = https.request;
     const runtimeGeneration = crypto.randomUUID();
     const playbackContexts = new Map();
+    // Retain identity only, never the response/socket, after the 65-second
+    // action mailbox expires. A movie's timer may query play info hours later.
+    const playbackInvocationOwners = new Map();
+    const playbackHostOwnerTTL = 8 * 60 * 60 * 1000;
+    function playbackHostOwner(id) {
+      const now = Date.now();
+      for (const [key, value] of playbackInvocationOwners) {
+        if (now - value.createdAt > playbackHostOwnerTTL) playbackInvocationOwners.delete(key);
+      }
+      return playbackInvocationOwners.get(id) || null;
+    }
+
     const playbackContextTTLMilliseconds = 15 * 60 * 1000;
     const playbackContextLimit = 64;
     const playbackQueryKeys = {
@@ -823,14 +891,14 @@ enum NodeRuntimeContractFactory {
     };
 
     function isPrivateOrLoopbackIPv4(hostname) {
-      if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') {
+      if (['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'].includes(hostname)) {
         return true;
       }
       const parts = hostname.split('.').map(Number);
       if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
         return false;
       }
-      return parts[0] === 10 ||
+      return parts[0] === 127 || parts[0] === 10 ||
         (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
         (parts[0] === 192 && parts[1] === 168);
     }
@@ -930,10 +998,41 @@ enum NodeRuntimeContractFactory {
         }
         return { action: 'authorizationRequired', opt };
       }
-      if (value.action === 'openInternalWebview') {
-        const url = normalizeOwnedLoopbackURL(value.opt.url);
-        if (!url) return null;
+      if (value.action === 'openInternalWebview' || value.action === 'openWeb') {
+        const owned = normalizeOwnedLoopbackURL(value.opt.url);
+        let parsed;
+        try { parsed = new URL(owned || value.opt.url); } catch (_) { return null; }
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+            typeof value.opt.url !== 'string' || Buffer.byteLength(value.opt.url) > 8192) return null;
+        // Runtime-local addresses must belong to this process. Remote login
+        // pages retain their real origin and never escape to another app.
+        if (!owned && (['localhost','[::1]','::1','0.0.0.0'].includes(parsed.hostname) ||
+            /^127\./.test(parsed.hostname))) return null;
+        const url = parsed.toString();
         const opt = { url };
+        if (value.action === 'openWeb' || !owned || value.opt.mode != null || value.opt.cookie != null) {
+          opt.fongmiWeb = true;
+          if (value.opt.mode != null) {
+            if (!['browser','view'].includes(value.opt.mode)) return null;
+            opt.mode = value.opt.mode;
+          }
+          if (value.opt.cookie != null) {
+            if (!Array.isArray(value.opt.cookie) || value.opt.cookie.length > 64) return null;
+            opt.cookie = [];
+            for (const group of value.opt.cookie) {
+              if (!group || !Array.isArray(group.keys) || group.keys.length < 1 || group.keys.length > 128 ||
+                  !group.keys.every(key => typeof key === 'string' && key.length <= 1024 &&
+                    /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key))) return null;
+              let target;
+              try { target = new URL(group.url == null ? url : (normalizeOwnedLoopbackURL(group.url) || group.url)); }
+              catch (_) { return null; }
+              if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
+                  target.toString().length > 8192) return null;
+              opt.cookie.push({url:target.toString(), keys:group.keys});
+            }
+          }
+          if (Buffer.byteLength(JSON.stringify(opt)) > 262144) return null;
+        }
         for (const key of ['challengeID', 'requestID', 'provider', 'profileRevision', 'transport']) {
           if (typeof value.opt[key] === 'string' && value.opt[key].length <= 256) {
             opt[key] = value.opt[key];
@@ -1107,6 +1206,7 @@ enum NodeRuntimeContractFactory {
         // either order; without this copy, cancelling the losing monitor can
         // consume and discard the only structured authorization event.
         if (message.action === 'toast' ||
+            message.action === 'openInternalWebview' ||
             message.action === 'authorizationRequired') {
           context.hostMessages.push(message);
         }
@@ -1544,6 +1644,107 @@ enum NodeRuntimeContractFactory {
       }
     }
 
+    function enqueueNativeHost(value, response, context) {
+      if (!nativeHostToken || nativeHostRequests.size >= 32 ||
+          !value.opt || typeof value.opt !== 'object' || Array.isArray(value.opt)) return false;
+      const opt = {};
+      const playbackAction = ['getPlayInfo', 'clearDanmu', 'danmuPush'].includes(value.action);
+      if (playbackAction) {
+        if (!context || !context.playbackContext) return false;
+        // Only host-attested /play or media-proxy ownership is forwarded.
+        // Ignore identity fields supplied in opt, including on an empty push.
+        Object.assign(opt, optionsWithPlaybackContext(context, {}, 'play'));
+        if (value.action === 'danmuPush') {
+          const accepted = acceptHostMessage(value, context.id);
+          if (!accepted) return false;
+          opt.payload = accepted.opt;
+        }
+      } else if (value.action !== 'getUserAgent') {
+        if (typeof value.opt.url !== 'string' || value.opt.url.length > 8192) return false;
+        let url;
+        try { url = new URL(normalizeOwnedLoopbackURL(value.opt.url) || value.opt.url); }
+        catch (_) { return false; }
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false;
+        opt.url = url.toString();
+        if (value.action === 'setCookie') {
+          if (typeof value.opt.cookie !== 'string' || Buffer.byteLength(value.opt.cookie) > 4096) return false;
+          opt.cookie = value.opt.cookie;
+        }
+      }
+      const id = crypto.randomUUID();
+      const entry = { id, action: value.action, opt, response, timer: null };
+      entry.timer = setTimeout(() => finishNativeHost(id, {ok:false, success:false, code:-1}), 10000);
+      entry.timer.unref();
+      nativeHostRequests.set(id, entry);
+      nativeHostQueue.push(id);
+      if (nativeHostWaiter) nativeHostWaiter();
+      response.once('close', () => {
+        if (response.destroyed) finishNativeHost(id, {ok:false, success:false, code:-1});
+      });
+      return true;
+    }
+
+    function finishNativeHost(id, result) {
+      const entry = nativeHostRequests.get(id);
+      if (!entry) return false;
+      nativeHostRequests.delete(id);
+      const queued = nativeHostQueue.indexOf(id);
+      if (queued >= 0) nativeHostQueue.splice(queued, 1);
+      clearTimeout(entry.timer);
+      if (!entry.response.destroyed && !entry.response.writableEnded) {
+        entry.response.statusCode = 200;
+        entry.response.end(JSON.stringify(result));
+      }
+      return true;
+    }
+
+    function receiveNativeHost(request, response) {
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (!nativeHostToken || request.headers['x-okvideo-host-capability'] !== nativeHostToken) {
+        response.statusCode = 403; response.end('{}'); return;
+      }
+      if (request.method === 'GET' && request.url === '/native-host') {
+        if (nativeHostWaiter) nativeHostWaiter();
+        let timer = null;
+        const finish = () => {
+          if (nativeHostWaiter === finish) nativeHostWaiter = null;
+          clearTimeout(timer);
+          if (response.destroyed || response.writableEnded) return;
+          const id = nativeHostQueue.shift();
+          const entry = id ? nativeHostRequests.get(id) : null;
+          response.end(JSON.stringify(entry ? {id, action:entry.action, opt:entry.opt} : null));
+        };
+        if (nativeHostQueue.length) finish();
+        else {
+          nativeHostWaiter = finish;
+          timer = setTimeout(finish, 1500);
+          timer.unref();
+          response.once('close', () => {
+            if (nativeHostWaiter === finish) nativeHostWaiter = null;
+            clearTimeout(timer);
+          });
+        }
+        return;
+      }
+      const match = /^\/native-host\/([a-f0-9-]{36})$/.exec(request.url || '');
+      if (request.method !== 'POST' || !match) { response.statusCode = 404; response.end('{}'); return; }
+      let body = ''; let overflow = false;
+      request.setEncoding('utf8');
+      request.on('data', chunk => {
+        if (overflow) return;
+        body += chunk;
+        if (Buffer.byteLength(body) > 65536) { overflow = true; body = ''; }
+      });
+      request.on('end', () => {
+        let value = null;
+        if (!overflow) { try { value = JSON.parse(body); } catch (_) {} }
+        const valid = value && typeof value.success === 'boolean' &&
+          value.code === (value.success ? 0 : -1);
+        response.statusCode = valid && finishNativeHost(match[1], value) ? 200 : 400;
+        response.end('{}');
+      });
+    }
+
     function receiveHostMessage(request, response) {
       let body = '';
       let exceededLimit = false;
@@ -1566,6 +1767,16 @@ enum NodeRuntimeContractFactory {
 
         const invocationID = invocationIDFromRequest(request);
         const context = invocationID ? invocations.get(invocationID) : null;
+        if (value && value.action === 'danmuPush' && value.opt && value.opt.url === '') {
+          value = {action:'clearDanmu', opt:{}};
+        }
+        if (value && ['getCookie', 'setCookie', 'getUserAgent', 'getPlayInfo', 'clearDanmu', 'danmuPush'].includes(value.action)) {
+          if (!enqueueNativeHost(value, response, context || playbackHostOwner(invocationID))) {
+            response.statusCode = 400;
+            response.end('{"ok":false,"success":false,"code":-1}');
+          }
+          return;
+        }
         if (value && value.action === 'queryProfile') {
           response.statusCode = 200;
           response.end(JSON.stringify(readProfile()));
@@ -1574,7 +1785,7 @@ enum NodeRuntimeContractFactory {
         if (value && value.action === 'saveProfile') {
           const saved = writeProfile(value.opt);
           response.statusCode = saved ? 200 : 400;
-          response.end(saved ? '{"ok":true}' : '{"ok":false}');
+          response.end(saved ? '{"ok":true,"success":true,"code":0}' : '{"ok":false,"success":false,"code":-1}');
           return;
         }
 
@@ -1628,12 +1839,17 @@ enum NodeRuntimeContractFactory {
               : publishRuntimeHostMessage(context, accepted))
           : publishHostMessage(context, accepted));
         response.statusCode = published ? 200 : 400;
-        response.end(published ? '{"ok":true}' : '{"ok":false}');
+        response.end(published ? '{"ok":true,"success":true,"code":0}' : '{"ok":false,"success":false,"code":-1}');
       });
     }
 
     function attachHostMessageHeader(context) {
       if (context.response.headersSent || context.hostMessages.length === 0 || context.attached) return;
+      if (Buffer.byteLength(JSON.stringify(context.hostMessages[0])) > 4096) {
+        context.response.setHeader('X-OKVideo-Host-Message-Pending', '1');
+        context.attached = true;
+        return;
+      }
       const message = context.hostMessages.shift();
       const encoded = Buffer.from(JSON.stringify(message), 'utf8').toString('base64');
       context.attached = true;
@@ -1644,6 +1860,10 @@ enum NodeRuntimeContractFactory {
       if (hostBridgeServer && hostBridgePort > 0) return Promise.resolve();
       return new Promise((resolve, reject) => {
         const bridge = http.createServer((request, response) => {
+          if ((request.url || '').startsWith('/native-host')) {
+            receiveNativeHost(request, response);
+            return;
+          }
           if (request.method === 'POST' && request.url === '/msg') {
             receiveHostMessage(request, response);
             return;
@@ -1651,6 +1871,9 @@ enum NodeRuntimeContractFactory {
           response.statusCode = 404;
           response.end();
         });
+        bridge.headersTimeout = 5000;
+        bridge.requestTimeout = 15000;
+        bridge.maxHeadersCount = 64;
         const fail = (error) => {
           if (hostBridgeServer === bridge) hostBridgeServer = null;
           hostBridgePort = 0;
@@ -1674,6 +1897,10 @@ enum NodeRuntimeContractFactory {
             }
             hostBridgeServer = bridge;
             hostBridgePort = address.port;
+            const state = {pid:process.pid, port:hostBridgePort, token:nativeHostToken};
+            const temporary = statePath + '.host.tmp-' + process.pid;
+            fs.writeFileSync(temporary, JSON.stringify(state), {mode:0o600});
+            fs.renameSync(temporary, statePath + '.host');
             resolve();
           }
         );
@@ -2048,6 +2275,13 @@ enum NodeRuntimeContractFactory {
           waiters: [],
           removalTimer: null
         };
+        if (playbackContext && request.method === 'POST' && requestURL.pathname.endsWith('/play')) {
+          playbackHostOwner(null);
+          playbackInvocationOwners.set(invocationID, {playbackContext, createdAt: Date.now()});
+          while (playbackInvocationOwners.size > playbackContextLimit) {
+            playbackInvocationOwners.delete(playbackInvocationOwners.keys().next().value);
+          }
+        }
         invocations.set(invocationID, context);
         response.setHeader('X-OKVideo-Invocation-ID', invocationID);
         response.once('finish', () => scheduleInvocationRemoval(context));
@@ -2087,6 +2321,17 @@ enum NodeRuntimeContractFactory {
           attachHostMessageHeader(context);
           return originalEnd.apply(response, args);
         };
+        // IncomingMessage events are emitted by the socket's existing async
+        // resource, outside the run() used to call the handler. Publishers
+        // which await their POST body otherwise lose the invocation before
+        // calling /msg. Bind only these owned stream emitters, preserving
+        // listener identity/removal and avoiding a global EventEmitter patch.
+        for (const emitter of [request, response]) {
+          const originalEmit = emitter.emit;
+          emitter.emit = function emitInInvocation(...args) {
+            return invocationStorage.run(invocationID, () => originalEmit.apply(this, args));
+          };
+        }
         invocationStorage.run(invocationID, () => handler(request, response));
       });
       server[managedListener] = true;
@@ -2140,7 +2385,8 @@ enum NodeRuntimeContractFactory {
       } catch (_) {
         config = publisherConfig;
       }
-      runtime = require(bundlePath);
+      const loadedRuntime = require(bundlePath);
+      runtime = typeof loadedRuntime?.start === 'function' ? loadedRuntime : loadedRuntime?.default;
       if (!runtime || typeof runtime.start !== 'function' || typeof runtime.stop !== 'function') {
         throw new Error('contract-b lifecycle exports rejected');
       }

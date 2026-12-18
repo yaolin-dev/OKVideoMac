@@ -24,6 +24,7 @@ struct PlayerView: View {
     @State private var volumeButtonHovering = false
     @State private var volumePopoverHovering = false
     @State private var activeUtilityPanel: PlayerUtilityPanel?
+    @State private var utilityPanelReturnTarget: PlayerUtilityPanel?
     @State private var inspectedPlayerEpisode: EpisodePresentation?
     @State private var playerEpisodeLocateRevision = 0
     @State private var playerEpisodePageIndex = 0
@@ -214,6 +215,7 @@ struct PlayerView: View {
             updatePlaybackActivityOverlay(isActive: false)
             updatePlaybackActivityOverlay(isActive: hasTransientPlaybackActivity)
         }
+        .onChange(of: activeUtilityPanel) { if $0 == nil { utilityPanelReturnTarget = nil } }
         .onChange(of: state.isPlayerWindowKey) { if !$0 { dismissProgressPreview(); controlTooltip.dismiss() } }
         .onChange(of: scrubPosition != nil) { _ in updateTooltipAvailability() }
         .onChange(of: isFullScreenTransitioning) { transitioning in
@@ -303,6 +305,7 @@ struct PlayerView: View {
             guard id != nil else { return }
             inspectedPlayerEpisode = nil
             playerEpisodePageIndex = 0
+            utilityPanelReturnTarget = nil
             activeUtilityPanel = .episodes
             revealControls()
         }
@@ -549,12 +552,28 @@ struct PlayerView: View {
 
                 if (isFailed || liveLoadingSlow), state.canRetryCurrentPlayback,
                    state.playbackPreparationIssue != .missingParser,
-                   !state.canRetryHistoryPlayback, !state.canOpenNodeConfigurationForPlaybackFailure {
+                   (!state.canRetryHistoryPlayback || state.hasEmptyPlaybackAddress), !state.canOpenNodeConfigurationForPlaybackFailure {
                     HStack(spacing: 12) {
+                        let owner = state.playbackPresentationID
                         Button(L10n.string("common.retry", fallback: "Try Again")) {
-                            Task { await state.retryCurrentPlayback() }
+                            Task { await state.retryCurrentPlayback(expectedRequestID: owner) }
                         }
                         .buttonStyle(.borderedProminent)
+                        if !state.emptyAddressAlternateSources.isEmpty {
+                            Menu(L10n.string("player.source.switch-line", fallback: "Switch Stream")) {
+                                ForEach(state.emptyAddressAlternateSources) { line in
+                                    if line.episodes.count == 1, let episode = line.episodes.first {
+                                        Button(line.name) { Task { await state.switchEmptyAddressSource(line, episode: episode, requestID: owner) } }
+                                    } else {
+                                        Menu(line.name) {
+                                            ForEach(line.episodes) { episode in
+                                                Button(episode.name) { Task { await state.switchEmptyAddressSource(line, episode: episode, requestID: owner) } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }.fixedSize()
+                        }
                         if state.isLivePlayback {
                             Button(L10n.string("live.next-channel", fallback: "Next Channel")) {
                                 Task { await state.switchLiveChannel(by: 1) }
@@ -577,7 +596,7 @@ struct PlayerView: View {
                     }
                 }
 
-                if isFailed, state.canRetryHistoryPlayback {
+                if isFailed, state.canRetryHistoryPlayback, !state.hasEmptyPlaybackAddress {
                     VStack(alignment: .leading, spacing: 8) {
                         Button(L10n.string("common.retry", fallback: "Try Again")) {
                             state.retryHistoryPlayback()
@@ -867,6 +886,7 @@ struct PlayerView: View {
         Button(title) {
             inspectedPlayerEpisode = nil
             if panel == .episodes { alignPlayerEpisodePageWithCurrentEpisode() }
+            utilityPanelReturnTarget = nil
             activeUtilityPanel = panel
             keepControlsVisible()
         }
@@ -909,6 +929,7 @@ struct PlayerView: View {
             }
         )
         .disabled(!state.canSeekPlayback)
+        .help(!state.canSeekPlayback && state.playerSnapshot.isSeekable == false ? L10n.string("player.seek.unsupported", fallback: "This stream does not support seeking. Playback can continue.") : "")
         .frame(height: 16)
         .playerPresentationProbe("timeline")
         .shadow(
@@ -1103,8 +1124,7 @@ struct PlayerView: View {
         panel: PlayerUtilityPanel,
         help: String
     ) -> some View {
-        let isActive = activeUtilityPanel == panel || (panel == .settings &&
-            [.audio, .danmaku, .information, .playbackOptions].contains(where: { $0 == activeUtilityPanel }))
+        let isActive = activeUtilityPanel == panel || (panel == .settings && utilityPanelReturnTarget == .settings)
         return Button {
             if isActive || panel != .episodes {
                 inspectedPlayerEpisode = nil
@@ -1114,6 +1134,7 @@ struct PlayerView: View {
             }
             // This is a direct manipulation control. Publish the panel in the
             // same event turn so its first button can be hit immediately.
+            utilityPanelReturnTarget = nil
             activeUtilityPanel = isActive ? nil : panel
             keepControlsVisible()
         } label: {
@@ -1152,31 +1173,33 @@ struct PlayerView: View {
         case .danmaku:
             danmakuPanel(maximumSize: maximumSize)
         case .information:
-            playerPanel(width: 420, maximumSize: maximumSize) {
+            playerPanel(width: 420, maximumSize: maximumSize,
+                title: L10n.string("player.info.title", fallback: "Playback Information")) {
                 PlaybackInformationPanel(info: state.playerSnapshot.mediaInfo,
                     originalName: state.playerSnapshot.mediaInfo == nil ? nil : state.currentPlayerEpisodePresentation?.originalName,
                     duration: playerSnapshotState.displayedDuration,
                     selectedAudioTrack: state.playerSnapshot.tracks.first { $0.type == .audio && $0.isSelected },
                     networkRoute: state.playerSnapshot.mediaNetworkRoute,
-                    networkSpeed: state.playerNetworkSpeedDescription)
+                    networkSpeed: state.playerNetworkSpeedDescription, showsTitle: false)
             }
         case .settings:
             playbackSettingsPanel(maximumSize: maximumSize)
         case .playbackOptions:
-            playerPanel(width: 370, maximumSize: maximumSize) {
-                VStack(alignment: .leading, spacing: 12) {
-                    panelHeader(title: L10n.string("player.picture-sound", fallback: "Picture & Sound"), detail: nil)
-                    pictureAndSoundSettings
-                }
+            playerPanel(width: 370, maximumSize: maximumSize,
+                title: L10n.string("player.picture-sound", fallback: "Picture & Sound")) {
+                pictureAndSoundSettings
             }
+        case .skip:
+            playbackSkipPanel(maximumSize: maximumSize)
         }
     }
 
     private func danmakuPanel(maximumSize: CGSize) -> some View {
-        playerPanel(width: 390, maximumSize: maximumSize) {
+        playerPanel(width: 390, maximumSize: maximumSize,
+            title: L10n.string("player.danmaku", fallback: "Danmaku")) {
             PlayerDanmakuPanel(
                 coordinator: state.danmaku,
-                importXML: chooseDanmakuXML
+                importXML: chooseDanmakuXML, showsTitle: false
             )
         }
     }
@@ -1388,12 +1411,10 @@ struct PlayerView: View {
 
     private func audioTrackPanel(maximumSize: CGSize) -> some View {
         let tracks = state.playerSnapshot.tracks.filter { $0.type == .audio }
-        return playerPanel(width: 340, maximumSize: maximumSize) {
+        return playerPanel(width: 340, maximumSize: maximumSize,
+            title: L10n.string("player.audio-tracks", fallback: "Audio Tracks"),
+            detail: L10n.string("player.track-count", fallback: "%d tracks", tracks.count)) {
             VStack(alignment: .leading, spacing: 10) {
-                panelHeader(
-                    title: L10n.string("player.audio-tracks", fallback: "Audio Tracks"),
-                    detail: L10n.string("player.track-count", fallback: "%d tracks", tracks.count)
-                )
                 if tracks.isEmpty {
                     panelEmptyState(L10n.string("player.no-audio-tracks", fallback: "No Audio Tracks"))
                 } else {
@@ -1430,14 +1451,13 @@ struct PlayerView: View {
         let tracks = state.playerSnapshot.tracks.filter {
             $0.type == .subtitle
         }
-        return playerPanel(width: 360, maximumSize: maximumSize) {
+        return playerPanel(width: 360, maximumSize: maximumSize,
+            title: L10n.string("player.subtitles", fallback: "Subtitles"),
+            detail: L10n.string("player.track-count", fallback: "%d tracks", tracks.count)) {
             Group {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        panelHeader(
-                            title: L10n.string("player.subtitles", fallback: "Subtitles"),
-                            detail: L10n.string("player.track-count", fallback: "%d tracks", tracks.count)
-                        )
+                        Text(L10n.string("player.subtitles.on", fallback: "Show Subtitles"))
                         Spacer()
                         Toggle(
                             "",
@@ -1591,180 +1611,174 @@ struct PlayerView: View {
     }
 
     private func playbackSettingsPanel(maximumSize: CGSize) -> some View {
-        playerPanel(width: 370, maximumSize: maximumSize) {
-            Group {
-                VStack(alignment: .leading, spacing: 12) {
-                    panelHeader(title: L10n.string("player.settings", fallback: "Playback Settings"), detail: nil)
-                    if !state.isLivePlayback {
-                        HStack(spacing: 8) {
-                            panelActionButton(L10n.string("player.seek-back-10", fallback: "Back 10 Seconds")) {
-                                Task { await state.seek(by: -10) }
-                            }
-                            panelActionButton(L10n.string("player.seek-forward-10", fallback: "Forward 10 Seconds")) {
-                                Task { await state.seek(by: 10) }
-                            }
-                        }.disabled(!state.canSeekPlayback)
+        playerPanel(width: 370, maximumSize: maximumSize,
+            title: L10n.string("player.settings", fallback: "Playback Settings")) {
+            VStack(alignment: .leading, spacing: 10) {
+                if state.hasPlaybackQualityChoices {
+                    panelOptionGrid(title: L10n.string("player.quality", fallback: "Quality"),
+                        values: state.selectablePlaybackQualities.map { $0.name },
+                        selected: state.selectedPlaybackQualityName) { name in
+                        guard let quality = state.selectablePlaybackQualities.first(where: { $0.name == name }) else { return }
+                        Task { await state.switchPlaybackQuality(quality) }
                     }
-                    if state.hasPlaybackQualityChoices {
-                        panelOptionGrid(
-                            title: L10n.string("player.quality", fallback: "Quality"),
-                            values: state.selectablePlaybackQualities.map { $0.name },
-                            selected: state.selectedPlaybackQualityName
-                        ) { selectedName in
-                            guard let quality = state.selectablePlaybackQualities.first(
-                                where: { $0.name == selectedName }
-                            ) else { return }
-                            Task { await state.switchPlaybackQuality(quality) }
-                        }
-                    }
-
-                    settingsDestination(.audio, symbol: "waveform", title: L10n.string("player.audio-tracks", fallback: "Audio Tracks"))
-                    settingsDestination(.danmaku, symbol: "text.bubble", title: L10n.string("player.danmaku", fallback: "Danmaku"))
-                    settingsDestination(.information, symbol: "info.circle", title: L10n.string("player.info.title", fallback: "Playback Information"))
-                    if state.livePlaybackChannel == nil {
-                        panelDivider
-
-                        HStack {
-                            Text(L10n.string("player.autoplay-next", fallback: "Autoplay Next Episode"))
-                            Spacer()
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { state.autoPlayNextEpisode },
-                                    set: { enabled in
-                                        Task {
-                                            await state.setAutoPlayNextEpisode(enabled)
-                                        }
-                                    }
-                                )
-                            )
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                        }
-
-                        panelDivider
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(
-                                L10n.string(
-                                    "player.skip.title",
-                                    fallback: "Skip Opening and Ending"
-                                )
-                            )
-                            .font(.system(size: 13, weight: .semibold))
-
-                            Toggle(
-                                L10n.string(
-                                    "player.skip.all-episodes",
-                                    fallback: "Apply to All Episodes on This Line"
-                                ),
-                                isOn: Binding(
-                                    get: {
-                                        state.playbackSkipAppliesToAllEpisodes
-                                    },
-                                    set: {
-                                        state.setPlaybackSkipAppliesToAllEpisodes($0)
-                                    }
-                                )
-                            )
-                            .toggleStyle(.checkbox)
-
-                            playbackSkipEditorRow(
-                                title: L10n.string(
-                                    "player.skip.opening",
-                                    fallback: "Opening"
-                                ),
-                                value: state.playbackSkipOpeningEnd,
-                                enabled: state.playbackSkipOpeningEnabled,
-                                setTitle: L10n.string(
-                                    "player.skip.set-opening",
-                                    fallback: "Set Current Position as Opening End"
-                                ),
-                                canMark: state.canMarkPlaybackOpening,
-                                setEnabled: { enabled in
-                                    Task {
-                                        await state.setPlaybackOpeningSkipEnabled(
-                                            enabled
-                                        )
-                                    }
-                                },
-                                adjust: { delta in
-                                    Task {
-                                        await state.adjustPlaybackOpening(by: delta)
-                                    }
-                                },
-                                mark: {
-                                    Task {
-                                        await state.markPlaybackOpeningAtCurrentPosition()
-                                    }
-                                }
-                            )
-
-                            playbackSkipEditorRow(
-                                title: L10n.string(
-                                    "player.skip.ending",
-                                    fallback: "Ending"
-                                ),
-                                value: state.playbackSkipEndingDuration,
-                                enabled: state.playbackSkipEndingEnabled,
-                                setTitle: L10n.string(
-                                    "player.skip.set-ending",
-                                    fallback: "Set Current Position as Ending Start"
-                                ),
-                                canMark: state.canMarkPlaybackEnding,
-                                setEnabled: { enabled in
-                                    Task {
-                                        await state.setPlaybackEndingSkipEnabled(
-                                            enabled
-                                        )
-                                    }
-                                },
-                                adjust: { delta in
-                                    Task {
-                                        await state.adjustPlaybackEnding(by: delta)
-                                    }
-                                },
-                                mark: {
-                                    Task {
-                                        await state.markPlaybackEndingAtCurrentPosition()
-                                    }
-                                }
-                            )
-
-                            Button(
-                                L10n.string(
-                                    "player.skip.clear",
-                                    fallback: "Clear These Skip Points"
-                                )
-                            ) {
-                                Task {
-                                    await state.clearSelectedPlaybackSkipRule()
-                                }
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                        }
-
-                    }
-
-                    if !state.isLivePlayback {
-                        panelDivider
-                        panelOptionGrid(
-                            title: L10n.string("player.speed", fallback: "Playback Speed"),
-                            values: speeds.map(formatPlaybackSpeed),
-                            selected: formatPlaybackSpeed(state.playerSnapshot.speed)
-                        ) { selectedSpeed in
-                            guard let index = speeds.map(formatPlaybackSpeed)
-                                .firstIndex(of: selectedSpeed) else { return }
-                            Task { await state.setPlayerSpeed(speeds[index]) }
-                        }
-
-                    }
-
-                    settingsDestination(.playbackOptions, symbol: "slider.horizontal.3",
-                        title: L10n.string("player.picture-sound", fallback: "Picture & Sound"))
+                    .playerPresentationProbe("settings-quality")
                 }
+                if !state.isLivePlayback {
+                    panelOptionGrid(title: L10n.string("player.speed", fallback: "Playback Speed"),
+                        values: speeds.map(formatPlaybackSpeed),
+                        selected: formatPlaybackSpeed(state.playerSnapshot.speed)) { value in
+                        guard let index = speeds.map(formatPlaybackSpeed).firstIndex(of: value) else { return }
+                        Task { await state.setPlayerSpeed(speeds[index]) }
+                    }
+                    .playerPresentationProbe("settings-speed")
+                    panelDivider
+                }
+                VStack(spacing: 2) {
+                    settingsDestination(.playbackOptions, symbol: "slider.horizontal.3",
+                        title: L10n.string("player.picture-sound", fallback: "Picture & Sound"),
+                        summary: state.playerContentMode.displayTitle + (state.playerAspectRatio.map { " · " + $0 } ?? ""))
+                    settingsDestination(.audio, symbol: "waveform",
+                        title: L10n.string("player.audio-tracks", fallback: "Audio Tracks"), summary: audioTrackSummary)
+                    PlayerSubtitleStateView(model: state.playerSubtitleState) { selection in
+                        settingsDestination(.subtitles, symbol: "captions.bubble",
+                            title: L10n.string("player.subtitles", fallback: "Subtitles"), summary: subtitleSummary(selection))
+                    }
+                    PlayerDanmakuEnabledView(coordinator: state.danmaku) { enabled in
+                        settingsDestination(.danmaku, symbol: "text.bubble",
+                            title: L10n.string("player.danmaku", fallback: "Danmaku"),
+                            summary: L10n.string(enabled ? "settings.common.enabled" : "settings.common.disabled",
+                                fallback: enabled ? "Enabled" : "Disabled"))
+                    }
+                }
+                if !state.isLivePlayback {
+                    panelDivider
+                    HStack {
+                        Text(L10n.string("player.autoplay-next", fallback: "Autoplay Next Episode"))
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { state.autoPlayNextEpisode },
+                            set: { enabled in Task { await state.setAutoPlayNextEpisode(enabled) } }))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    }
+                    .padding(.horizontal, 10).frame(minHeight: 32)
+                    .playerPresentationProbe("settings-autoplay")
+                    settingsDestination(.skip, symbol: "forward.end",
+                        title: L10n.string("player.skip.title", fallback: "Skip Opening and Ending"), summary: playbackSkipSummary)
+                }
+                panelDivider
+                settingsDestination(.information, symbol: "info.circle",
+                    title: L10n.string("player.info.title", fallback: "Playback Information"))
+            }
+        }
+    }
+
+    private var audioTrackSummary: String {
+        let tracks = state.playerSnapshot.tracks.filter { $0.type == .audio }
+        return tracks.first(where: \.isSelected).map(trackLabel)
+            ?? L10n.string(tracks.isEmpty ? "player.no-audio-tracks" : "common.automatic",
+                fallback: tracks.isEmpty ? "No Audio Tracks" : "Automatic")
+    }
+
+    private func subtitleSummary(_ selection: PlayerSubtitleState.Selection) -> String {
+        guard selection.enabled else { return L10n.string("common.off", fallback: "Off") }
+        return state.playerSnapshot.tracks.first { $0.type == .subtitle && $0.id == selection.trackID }.map(trackLabel)
+            ?? L10n.string("player.no-embedded-subtitles", fallback: "No Embedded Subtitles")
+    }
+
+    private var playbackSkipSummary: String {
+        func value(_ time: TimeInterval?, enabled: Bool) -> String {
+            guard let time else { return L10n.string("player.skip.not-set", fallback: "Not Set") }
+            return enabled ? formatTime(time) : L10n.string("common.off", fallback: "Off")
+        }
+        return L10n.string("player.skip.summary", fallback: "Opening %@ · Ending %@",
+            value(state.playbackSkipOpeningEnd, enabled: state.playbackSkipOpeningEnabled),
+            value(state.playbackSkipEndingDuration, enabled: state.playbackSkipEndingEnabled))
+    }
+
+    private func playbackSkipPanel(maximumSize: CGSize) -> some View {
+        playerPanel(width: 370, maximumSize: maximumSize,
+            title: L10n.string("player.skip.title", fallback: "Skip Opening and Ending")) {
+            VStack(alignment: .leading, spacing: 12) {
+                playbackSkipEditorRow(
+                    title: L10n.string(
+                        "player.skip.opening",
+                        fallback: "Opening"
+                    ),
+                    value: state.playbackSkipOpeningEnd,
+                    enabled: state.playbackSkipOpeningEnabled,
+                    setTitle: L10n.string(
+                        "player.skip.set-opening",
+                        fallback: "Set Current Position as Opening End"
+                    ),
+                    canMark: state.canMarkPlaybackOpening,
+                    setEnabled: { enabled in
+                        Task {
+                            await state.setPlaybackOpeningSkipEnabled(
+                                enabled
+                            )
+                        }
+                    },
+                    adjust: { delta in
+                        Task {
+                            await state.adjustPlaybackOpening(by: delta)
+                        }
+                    },
+                    mark: {
+                        Task {
+                            await state.markPlaybackOpeningAtCurrentPosition()
+                        }
+                    }
+                )
+
+                playbackSkipEditorRow(
+                    title: L10n.string(
+                        "player.skip.ending",
+                        fallback: "Ending"
+                    ),
+                    value: state.playbackSkipEndingDuration,
+                    enabled: state.playbackSkipEndingEnabled,
+                    setTitle: L10n.string(
+                        "player.skip.set-ending",
+                        fallback: "Set Current Position as Ending Start"
+                    ),
+                    canMark: state.canMarkPlaybackEnding,
+                    setEnabled: { enabled in
+                        Task {
+                            await state.setPlaybackEndingSkipEnabled(
+                                enabled
+                            )
+                        }
+                    },
+                    adjust: { delta in
+                        Task {
+                            await state.adjustPlaybackEnding(by: delta)
+                        }
+                    },
+                    mark: {
+                        Task {
+                            await state.markPlaybackEndingAtCurrentPosition()
+                        }
+                    }
+                )
+                panelDivider
+                Toggle(L10n.string("player.skip.all-episodes", fallback: "Apply to All Episodes on This Line"),
+                    isOn: Binding(get: { state.playbackSkipAppliesToAllEpisodes },
+                        set: { state.setPlaybackSkipAppliesToAllEpisodes($0) }))
+                    .toggleStyle(.checkbox)
+                Text(L10n.string("player.skip.scope-help", fallback: "Switching the scope shows the settings saved for that scope."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                panelDivider
+                Button(
+                    L10n.string(
+                        "player.skip.clear",
+                        fallback: "Clear These Skip Points"
+                    )
+                ) {
+                    Task {
+                        await state.clearSelectedPlaybackSkipRule()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption)
             }
         }
     }
@@ -1772,20 +1786,32 @@ struct PlayerView: View {
     private var pictureAndSoundSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             panelOptionGrid(
-                title: L10n.string("player.aspect-ratio", fallback: "Aspect Ratio"),
-                values: ["automatic", "16:9", "4:3", "2.35:1"],
-                selected: state.playerAspectRatio ?? "automatic",
-                displayTitle: { value in
-                    value == "automatic"
-                        ? L10n.string("common.automatic", fallback: "Automatic")
-                        : value
+                title: L10n.string("player.display-mode", fallback: "Video Display"),
+                values: PlayerContentMode.allCases.map(\.rawValue),
+                selected: state.playerContentMode.rawValue,
+                displayTitle: { PlayerContentMode(rawValue: $0)?.displayTitle ?? $0 }
+            ) { value in
+                guard let mode = PlayerContentMode(rawValue: value) else { return }
+                Task { await state.setPlayerContentMode(mode) }
+            }
+            Text(L10n.string("player.display-mode.help", fallback: "Fit shows the entire image. Fill preserves proportions and crops the edges."))
+                .font(.caption).foregroundStyle(.secondary)
+            PlayerDisclosureGroup(L10n.string("player.aspect-correction.advanced", fallback: "Advanced Aspect Correction")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    panelOptionGrid(
+                        title: L10n.string("player.aspect-correction", fallback: "Aspect Correction"),
+                        values: ["automatic", "16:9", "4:3", "2.35:1"],
+                        selected: state.playerAspectRatio ?? "automatic",
+                        displayTitle: { value in
+                            value == "automatic" ? L10n.string("common.automatic", fallback: "Automatic") : value
+                        }
+                    ) { ratio in
+                        Task { await state.setPlayerAspectRatio(ratio == "automatic" ? nil : ratio) }
+                    }
+                    Text(L10n.string("player.aspect-correction.help", fallback: "Only use this when the source has incorrect aspect information. Forced ratios can stretch the image."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            ) { ratio in
-                Task {
-                    await state.setPlayerAspectRatio(
-                        ratio == "automatic" ? nil : ratio
-                    )
-                }
+                .playerPresentationProbe("aspect-correction-options")
             }
 
             HStack {
@@ -1927,14 +1953,19 @@ struct PlayerView: View {
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
-    private func settingsDestination(_ panel: PlayerUtilityPanel, symbol: String, title: String) -> some View {
+    private func settingsDestination(_ panel: PlayerUtilityPanel, symbol: String, title: String, summary: String? = nil) -> some View {
         Button {
+            utilityPanelReturnTarget = .settings
             activeUtilityPanel = panel
             keepControlsVisible()
         } label: {
             HStack(spacing: 10) {
                 Label(title, systemImage: symbol)
-                Spacer()
+                Spacer(minLength: 8)
+                if let summary {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.tail).frame(maxWidth: 150, alignment: .trailing)
+                }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
@@ -1943,6 +1974,7 @@ struct PlayerView: View {
         }
         .buttonStyle(PlayerPanelButtonStyle())
         .accessibilityIdentifier("player.settings.\(panel)")
+        .accessibilityValue(summary ?? "")
         #if OKVIDEO_PERFORMANCE_TEST
         .background(PlayerPanelPresenterBoundary(name: "settings.\(panel)"))
         #endif
@@ -1951,26 +1983,32 @@ struct PlayerView: View {
     private func playerPanel<Content: View>(
         width: CGFloat,
         maximumSize: CGSize,
+        title: String? = nil,
+        detail: String? = nil,
         scrollContent: Bool = true,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
         VStack(spacing: 8) {
             HStack {
-                if activeUtilityPanel == .audio || activeUtilityPanel == .danmaku || activeUtilityPanel == .information || activeUtilityPanel == .playbackOptions {
+                if let returnTarget = utilityPanelReturnTarget {
                     Button {
-                        activeUtilityPanel = .settings
+                        utilityPanelReturnTarget = nil
+                        activeUtilityPanel = returnTarget
                         keepControlsVisible()
                     } label: {
-                        Label(L10n.string("player.settings", fallback: "Playback Settings"), systemImage: "chevron.left")
-                            .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.left").frame(width: 28, height: 28)
                     }
+                    .accessibilityLabel(L10n.string("player.settings.back", fallback: "Back to Playback Settings"))
                     .buttonStyle(PlayerPanelButtonStyle())
                     .accessibilityIdentifier("player.settings.back")
                     #if OKVIDEO_PERFORMANCE_TEST
                     .background(PlayerPanelPresenterBoundary(name: "settings.back"))
                     #endif
                 }
-                Spacer()
+                if let title {
+                    panelHeader(title: title, detail: detail).lineLimit(1)
+                }
+                Spacer(minLength: 0)
                 Button {
                     activeUtilityPanel = nil
                     scheduleControlsHide()
@@ -1986,8 +2024,11 @@ struct PlayerView: View {
                 .background(PlayerPanelPresenterBoundary(name: "settings.close"))
                 #endif
             }
+            .accessibilityIdentifier("player.panel.header")
+            .playerPresentationProbe("settings-header")
             if scrollContent {
                 PlayerUtilityPanelContent(maximumHeight: max(1, maximumSize.height - 64)) { content() }
+                    .id(activeUtilityPanel)
             } else {
                 content()
             }
@@ -2216,11 +2257,11 @@ struct PlayerView: View {
     }
 
     private var hasSeekActivity: Bool {
-        playerSnapshotState.pendingSeekTarget != nil || state.playerSnapshot.isSeeking
+        state.rangeSeekTarget != nil || playerSnapshotState.pendingSeekTarget != nil || state.playerSnapshot.isSeeking
     }
 
     private var hasTransientPlaybackActivity: Bool {
-        playerSnapshotState.pendingSeekTarget != nil || PlayerActivityOverlayPolicy.isActive(
+        state.rangeSeekTarget != nil || playerSnapshotState.pendingSeekTarget != nil || PlayerActivityOverlayPolicy.isActive(
             snapshot: state.playerSnapshot
         )
     }
@@ -2560,7 +2601,16 @@ struct PlayerView: View {
 
             Divider()
 
-            Menu(L10n.string("player.aspect-ratio", fallback: "Aspect Ratio")) {
+            Menu(L10n.string("player.display-mode", fallback: "Video Display")) {
+                ForEach(PlayerContentMode.allCases, id: \.rawValue) { mode in
+                    Button {
+                        Task { await state.setPlayerContentMode(mode) }
+                    } label: {
+                        Label(mode.displayTitle, systemImage: state.playerContentMode == mode ? "checkmark" : "")
+                    }
+                }
+            }
+            Menu(L10n.string("player.aspect-correction.advanced", fallback: "Advanced Aspect Correction")) {
                 Button(L10n.string("common.automatic", fallback: "Automatic")) {
                     Task { await state.setPlayerAspectRatio(nil) }
                 }
@@ -2977,7 +3027,7 @@ enum PlayerEpisodePagePolicy {
     }
 }
 
-private enum PlayerUtilityPanel: Equatable {
+private enum PlayerUtilityPanel: Hashable {
     case information
     case episodes
     case audio
@@ -2985,6 +3035,7 @@ private enum PlayerUtilityPanel: Equatable {
     case danmaku
     case settings
     case playbackOptions
+    case skip
 }
 
 private extension View {
@@ -4631,4 +4682,19 @@ private struct PlayerSubtitleStateView<Content: View>: View {
     @ObservedObject var model: PlayerSubtitleState
     let content: (PlayerSubtitleState.Selection) -> Content
     var body: some View { content(model.selection) }
+}
+
+private extension PlayerContentMode {
+    var displayTitle: String {
+        switch self {
+        case .fit: return L10n.string("player.display-mode.fit", fallback: "Fit to Window")
+        case .fill: return L10n.string("player.display-mode.fill", fallback: "Crop to Fill")
+        }
+    }
+}
+
+private struct PlayerDanmakuEnabledView<Content: View>: View {
+    @ObservedObject var coordinator: DanmakuSessionCoordinator
+    let content: (Bool) -> Content
+    var body: some View { content(coordinator.isEnabled) }
 }

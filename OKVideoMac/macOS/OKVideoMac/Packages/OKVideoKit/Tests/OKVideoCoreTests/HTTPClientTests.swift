@@ -431,6 +431,29 @@ final class HTTPClientTests: XCTestCase {
         XCTAssertEqual(request.headers["User-Agent"], "PolicyAgent")
     }
 
+    func testConfigurationHeaderRulesMatchFongMiHostSubstringsAndLaterRulesWin() async throws {
+        let recorder = HeaderRecordingHTTPClient()
+        let client = ConfigurationPolicyHTTPClient(base: recorder, rules: [
+            .init(host: "example.invalid", header: .object(["X-Source": .string("parent"), "User-Agent": .string("first")])),
+            .init(host: "api\\..*\\.invalid", header: .object(["User-Agent": .string("last")])),
+            .init(host: "[", header: .object(["X-Invalid": .string("bad")])),
+            .init(host: "", header: .object(["X-Empty": .string("bad")]))
+        ])
+        _ = try await client.send(.init(url: URL(string: "https://api.example.invalid/list")!, headers: ["Accept": "application/json"]))
+        let first = await recorder.lastRequest
+        let matched = try XCTUnwrap(first)
+        XCTAssertEqual(matched.headers["X-Source"], "parent")
+        XCTAssertEqual(matched.headers["User-Agent"], "last")
+        XCTAssertEqual(matched.headers["Accept"], "application/json")
+        XCTAssertNil(matched.headers["X-Invalid"])
+        XCTAssertNil(matched.headers["X-Empty"])
+
+        _ = try await client.send(.init(url: URL(string: "https://unrelated.invalid/list")!))
+        let second = await recorder.lastRequest
+        XCTAssertNil(second?.headers["X-Source"])
+        XCTAssertNil(second?.headers["User-Agent"])
+    }
+
     func testRedirectDiagnosticsDescribeUpgradeDowngradeAndCrossHost() throws {
         let http = try XCTUnwrap(URL(string: "http://origin.invalid/bundle"))
         let https = try XCTUnwrap(URL(string: "https://cdn.invalid/bundle"))

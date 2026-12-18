@@ -54,6 +54,16 @@ struct DetailRequestStatusView: View {
                 }
             } else if let message = state.detailLoadState.message {
                 Text(message).textSelection(.enabled)
+                if let details = state.detailFailureDetails {
+                    ConfigurationDisclosureGroup("诊断详情") {
+                        Text(details).font(.caption).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("复制诊断") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(details, forType: .string)
+                        }
+                    }.accessibilityIdentifier("detail.failure-diagnostics")
+                }
                 HStack {
                     Button(L10n.string("common.retry", fallback: "Retry")) {
                         Task { await state.refreshDetail() }

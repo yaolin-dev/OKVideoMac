@@ -161,18 +161,18 @@ public struct SiteConfiguration: Codable, Equatable, Identifiable, Sendable {
         var object = try decodeJSONObject(from: decoder)
         key = object.removeString("key") ?? ""
         name = object.removeString("name") ?? ""
-        type = object.removeInt("type") ?? 0
+        type = try object.removeInt("type") ?? 0
         api = object.removeString("api") ?? ""
         ext = object.removeValue("ext")
         jar = object.removeString("jar")
         click = object.removeString("click")
         playURL = object.removeString("playUrl")
-        hide = object.removeInt("hide") ?? 0
-        indexs = object.removeInt("indexs") ?? 0
-        timeout = object.removeInt("timeout")
-        searchable = object.removeInt("searchable") ?? 1
-        changeable = object.removeInt("changeable") ?? 1
-        quickSearch = object.removeInt("quickSearch") ?? 1
+        hide = try object.removeInt("hide") ?? 0
+        indexs = try object.removeInt("indexs") ?? 0
+        timeout = try object.removeInt("timeout")
+        searchable = try object.removeInt("searchable") ?? 1
+        changeable = try object.removeInt("changeable") ?? 1
+        quickSearch = try object.removeInt("quickSearch") ?? 1
         categories = object.removeStringArray("categories")
         header = object.removeStringDictionary("header")
         style = try object.removeDecoded("style", default: nil)
@@ -230,13 +230,26 @@ public struct ParseConfiguration: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var headers: [String: String] {
-        ext?.objectValue?["header"]?.stringDictionaryValue ?? [:]
+        let value = ext?.objectValue?["header"]
+        if let encoded = value?.stringValue, let data = encoded.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) {
+            return decoded.stringDictionaryValue ?? [:]
+        }
+        return value?.stringDictionaryValue ?? [:]
+    }
+
+    public var click: String? { extra["click"]?.stringValue }
+
+    /// FongMi ParseJob.resolveHeaders: an explicit parser header set replaces
+    /// the source result's headers, including its account cookies.
+    public func requestHeaders(fallback: HTTPHeaders) -> HTTPHeaders {
+        headers.isEmpty ? fallback : HTTPHeaders(headers)
     }
 
     public init(from decoder: Decoder) throws {
         var object = try decodeJSONObject(from: decoder)
         name = object.removeString("name") ?? ""
-        type = object.removeInt("type") ?? 0
+        type = try object.removeInt("type") ?? 0
         url = object.removeString("url") ?? ""
         ext = object.removeValue("ext")
         extra = object
@@ -332,7 +345,7 @@ public struct LiveConfiguration: Codable, Equatable, Identifiable, Sendable {
         origin = object.removeString("origin")
         referer = object.removeString("referer")
         timeZone = object.removeString("timeZone")
-        timeout = object.removeInt("timeout")
+        timeout = try object.removeInt("timeout")
         header = object.removeStringDictionary("header")
         groups = try object.removeDecoded("groups", default: [])
         boot = object.removeBool("boot") ?? false
@@ -672,8 +685,12 @@ private extension Dictionary where Key == String, Value == JSONValue {
         removeValue(forKey: key)?.stringValue
     }
 
-    mutating func removeInt(_ key: String) -> Int? {
-        removeValue(forKey: key)?.intValue
+    mutating func removeInt(_ key: String) throws -> Int? {
+        guard let value = removeValue(forKey: key), value != .null else { return nil }
+        if let integer = value.intValue { return integer }
+        if case .string(let text) = value,
+           let integer = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) { return integer }
+        throw AppError.configuration("字段 \(key) 必须是整数或整数字符串")
     }
 
     mutating func removeBool(_ key: String) -> Bool? {
@@ -689,7 +706,7 @@ private extension Dictionary where Key == String, Value == JSONValue {
     }
 
     mutating func removeDecoded<T: Decodable>(_ key: String, default defaultValue: T) throws -> T {
-        guard let value = removeValue(forKey: key) else { return defaultValue }
+        guard let value = removeValue(forKey: key), value != .null else { return defaultValue }
         let data = try JSONEncoder().encode(value)
         return try JSONDecoder().decode(T.self, from: data)
     }

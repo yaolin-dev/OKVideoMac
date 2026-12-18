@@ -1200,8 +1200,12 @@ struct NodeConfigurationView: View {
           url: presentation.url,
           revision: presentation.revision,
           preferredProviderID: presentation.preferredProviderID,
+          profileKey: presentation.webProfileKey,
+          providerRequest: presentation.providerWebRequest,
+          onCookiesCompleted: { Task { await state.nodeWebCookiesCompleted(presentationID: presentation.id) } },
           pageState: $pageState
         )
+        .id(presentation.id)
         .background(Color(nsColor: .textBackgroundColor))
 
         switch pageState {
@@ -1359,10 +1363,13 @@ enum NodeConfigurationNavigationPolicy {
     }
 }
 
-private struct NodeConfigurationWebView: NSViewRepresentable {
+struct NodeConfigurationWebView: NSViewRepresentable {
     let url: URL
     let revision: Int
     let preferredProviderID: String?
+    let profileKey: String
+    let providerRequest: NodeProviderWebRequest?
+    let onCookiesCompleted: () -> Void
     @Binding var pageState: NodeConfigurationPageState
 
     func makeCoordinator() -> Coordinator {
@@ -1375,14 +1382,23 @@ private struct NodeConfigurationWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        do {
+            let profile = try NodeWebProfile.profile(key: profileKey)
+            configuration.websiteDataStore = profile.dataStore
+            context.coordinator.session = NodeProviderWebSession(profile: profile,
+                request: providerRequest, onCompleted: onCookiesCompleted)
+        } catch {
+            configuration.websiteDataStore = .nonPersistent()
+            DispatchQueue.main.async { context.coordinator.pageState.wrappedValue = .failed(error.localizedDescription) }
+        }
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator.webUI
         context.coordinator.lastRevision = revision
         context.coordinator.origin = url
         context.coordinator.preferredProviderID = preferredProviderID
-        webView.load(URLRequest(url: url))
+        context.coordinator.loadTask = Task { await context.coordinator.session?.load(url, in: webView) }
         return webView
     }
 
@@ -1395,13 +1411,25 @@ private struct NodeConfigurationWebView: NSViewRepresentable {
         }
         guard context.coordinator.lastRevision != revision else { return }
         context.coordinator.lastRevision = revision
+        guard context.coordinator.session != nil else { return }
         DispatchQueue.main.async {
             context.coordinator.pageState.wrappedValue = .loading
         }
-        webView.load(URLRequest(url: url))
+        context.coordinator.loadTask?.cancel()
+        context.coordinator.loadTask = Task { await context.coordinator.session?.load(url, in: webView) }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.dispose()
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var session: NodeProviderWebSession?
+        var loadTask: Task<Void, Never>?
+        lazy var webUI = ProviderWebUIController { [weak self] in self?.session?.active == true }
         var lastRevision = -1
         var origin: URL
         var preferredProviderID: String?
@@ -1433,7 +1461,9 @@ private struct NodeConfigurationWebView: NSViewRepresentable {
         }
 
         func selectPreferredProvider(in webView: WKWebView) {
-            guard let preferredProviderID,
+            guard session?.request == nil,
+                  let page = webView.url, NodeProviderWebRequest.sameOrigin(page, origin),
+                  let preferredProviderID,
                   CatPawCloudProvider(rawValue: preferredProviderID) != nil else {
                 return
             }
@@ -1494,41 +1524,18 @@ private struct NodeConfigurationWebView: NSViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            if NodeConfigurationNavigationPolicy.isOwnedRuntimeURL(
-                url,
-                origin: origin
-            ) {
-                decisionHandler(.allow)
-            } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                NSWorkspace.shared.open(url)
-                decisionHandler(.cancel)
-            } else if url.scheme?.lowercased() == "about" {
+            if session?.active == true && NodeProviderWebSession.allowsNavigation(url) {
                 decisionHandler(.allow)
             } else {
-                NSWorkspace.shared.open(url)
                 decisionHandler(.cancel)
             }
         }
 
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            guard navigationAction.targetFrame == nil,
-                  let url = navigationAction.request.url else {
-                return nil
-            }
-            if NodeConfigurationNavigationPolicy.isOwnedRuntimeURL(
-                url,
-                origin: origin
-            ) {
-                webView.load(URLRequest(url: url))
-            } else {
-                NSWorkspace.shared.open(url)
-            }
-            return nil
+        func dispose() {
+            session?.close()
+            loadTask?.cancel()
+            loadTask = nil
+            webUI.close()
         }
 
         private static func message(for error: Error) -> String {
@@ -1749,8 +1756,8 @@ private struct TransientSiteActionStatusView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundColor(.green)
+            Image(systemName: "info.circle.fill")
+                .foregroundColor(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(status.title)
                     .font(.caption.weight(.semibold))
@@ -1863,6 +1870,9 @@ struct CloudAuthorizationView: View {
                         disabled: isTerminal,
                         maximumHeight: maximumSurfaceHeight,
                         availableWidth: availableSurfaceWidth,
+                        onPaste: { text in
+                            Task { await state.typeCloudAuthorizationSurfaceText(frame: surfaceFrame, pastedText: text) }
+                        },
                         onTap: { x, y in
                             Task {
                                 await state.tapCloudAuthorizationSurface(
@@ -2272,6 +2282,8 @@ private struct AndroidActionSurfaceView: View {
     let disabled: Bool
     let maximumHeight: CGFloat
     let availableWidth: CGFloat
+    let onPaste: (String) -> Void
+    @FocusState private var hasKeyboardFocus: Bool
     let onTap: (Int, Int) -> Void
     let onSwipe: (Int, Int, Int, Int) -> Void
 
@@ -2308,6 +2320,7 @@ private struct AndroidActionSurfaceView: View {
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .local)
                             .onEnded { value in
+                                hasKeyboardFocus = true
                                 submitGesture(
                                     from: value.startLocation,
                                     to: value.location,
@@ -2315,6 +2328,13 @@ private struct AndroidActionSurfaceView: View {
                                 )
                             }
                     )
+                    .focusable()
+                    .focused($hasKeyboardFocus)
+                    .onCommand(#selector(NSText.paste(_:))) {
+                        guard !disabled, hasKeyboardFocus,
+                              let text = NSPasteboard.general.string(forType: .string) else { return }
+                        onPaste(text)
+                    }
                     .allowsHitTesting(!disabled)
                 }
                 .frame(

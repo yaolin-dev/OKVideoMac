@@ -110,6 +110,8 @@ struct NodeWebAuthorizationRequired: Error, LocalizedError, Equatable {
     let preferredProviderID: String?
     let completionMode: NodeAuthorizationCompletionMode
     let challenge: CatPawAuthorizationChallenge?
+    let providerWebRequest: NodeProviderWebRequest?
+    let webProfileKey: String?
 
     var errorDescription: String? { message }
 
@@ -124,7 +126,9 @@ struct NodeWebAuthorizationRequired: Error, LocalizedError, Equatable {
         transport: String,
         preferredProviderID: String? = nil,
         completionMode: NodeAuthorizationCompletionMode = .profileRevision,
-        challenge: CatPawAuthorizationChallenge? = nil
+        challenge: CatPawAuthorizationChallenge? = nil,
+        providerWebRequest: NodeProviderWebRequest? = nil,
+        webProfileKey: String? = nil
     ) {
         self.challengeID = challengeID
         self.requestID = requestID
@@ -137,6 +141,8 @@ struct NodeWebAuthorizationRequired: Error, LocalizedError, Equatable {
         self.preferredProviderID = preferredProviderID
         self.completionMode = completionMode
         self.challenge = challenge
+        self.providerWebRequest = providerWebRequest
+        self.webProfileKey = webProfileKey
     }
 }
 
@@ -653,6 +659,7 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
 
     private struct InvocationResult {
         let value: JSONValue
+        let isEmpty: Bool
         let baseURL: URL
         let invocationID: String
         let hostMessage: HostMessage?
@@ -685,6 +692,21 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
     private let ensureRuntimeReady: (@Sendable () async throws -> URL)?
     private let configurationIdentity: String?
     private let configurationSemanticRevision: String?
+    private let vipFlags: [String]
+    private final class VideoSupportState {
+        private let lock = NSLock()
+        private var endpoint: URL?
+        private var supported: Bool?
+        func value(for endpoint: URL) -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            return self.endpoint == endpoint ? supported : nil
+        }
+        func set(_ value: Bool, for endpoint: URL) {
+            lock.lock(); defer { lock.unlock() }
+            self.endpoint = endpoint; supported = value
+        }
+    }
+    private let videoSupport = VideoSupportState()
     private let capturedPlaybackReferenceLock = NSLock()
     private var capturedPlaybackReferences: [String: PlaybackResourceReference] = [:]
     private let pushedDanmakuLock = NSLock()
@@ -808,18 +830,18 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
 
     static func canHandle(site: SiteConfiguration, baseURL: URL?) -> Bool {
         guard (site.type == 3 || site.type == 4),
-              site.extra["okNodeRuntime"] == .bool(true),
+              (site.extra["okNodeRuntime"] == .bool(true) || site.api.hasPrefix("node:")),
               (site.extra["okNodeModuleKind"]?.stringValue ?? "video") == "video",
               site.extra["okNodeUnsupportedModule"] != .bool(true),
-              site.api.contains("/spider/"),
+              !site.api.isEmpty,
               let baseURL,
               baseURL.scheme?.lowercased() == "http",
-              ["127.0.0.1", "localhost", "::1"].contains(
+              ["127.0.0.1", "localhost", "::1", "[::1]"].contains(
                 baseURL.host?.lowercased() ?? ""
               ) else {
             return false
         }
-        return true
+        return (try? FongMiNodeRoute.url(api: site.api, baseURL: baseURL)) != nil
     }
 
     init(
@@ -832,12 +854,14 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
         ensureRuntimeReady: (@Sendable () async throws -> URL)? = nil,
         quarkPasscodeStore: QuarkPasscodeStoring = QuarkPasscodeDisabledStore(),
         configurationIdentity: String? = nil,
-        configurationSemanticRevision: String? = nil
+        configurationSemanticRevision: String? = nil,
+        vipFlags: [String] = []
     ) throws {
         guard Self.canHandle(site: site, baseURL: baseURL) else {
             throw AppError.spider(L10n.string("provider.node.configuration.invalid", fallback: "The Node provider configuration is invalid."))
         }
         self.site = site
+        self.vipFlags = vipFlags
         self.baseURL = baseURL
         self.httpClient = httpClient
         self.aggregateSearchHTTPClient = aggregateSearchHTTPClient ?? httpClient
@@ -877,11 +901,10 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
             body: ["filter": .bool(true)],
             maximumAttempts: 2
         )
-        let homeVideo = try? await invoke(
-            method: "homeVod",
-            body: [:],
-            maximumAttempts: 2
-        )
+        var homeVideo = try await optionalInvocation(method: "homeVod", body: [:])
+        if homeVideo == nil || homeVideo?.isEmpty == true {
+            homeVideo = try await optionalInvocation(method: "homeVideo", body: [:])
+        }
         var result = try SpiderResponseMapper.home(
             home.value,
             homeVideoValue: homeVideo?.value,
@@ -1208,6 +1231,7 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
             let invocation = try await invoke(
                 method: CatPawRoute.support.rawValue,
                 body: [
+                    "clip": .string(value),
                     "url": .string(value),
                     "id": .string(value)
                 ],
@@ -1218,6 +1242,23 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
             if case .unsupportedRoute = error { return false }
             throw error
         }
+    }
+
+    func videoDecision(_ url: URL) async -> Bool? {
+        do {
+            let endpoint = try await runtimeBaseURL()
+            if videoSupport.value(for: endpoint) == nil {
+                let probe = try await optionalInvocation(method: "support", body: ["clip": .string("")])
+                videoSupport.set(probe != nil && probe?.isEmpty == false, for: endpoint)
+            }
+            guard videoSupport.value(for: endpoint) == true else { return nil }
+            guard let result = try await optionalInvocation(method: "support", body: ["clip": .string(url.absoluteString)]),
+                  !result.isEmpty else {
+                videoSupport.set(false, for: endpoint)
+                return false
+            }
+            return Self.supportBoolean(from: result.value)
+        } catch { return nil }
     }
 
     func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {
@@ -1414,6 +1455,8 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
         return QuarkEpisodeReference.identity(from: locator) != nil
     }
 
+    var nativePlaybackModulePath: String? { Self.runtimeModulePath(from: site.api) }
+
     private func resolvePlayer(
         flag: String,
         episodeURL: String
@@ -1425,8 +1468,8 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
         let body: [String: JSONValue] = [
             "flag": .string(flag),
             "id": .string(episodeURL),
-            "vipFlags": .array([]),
-            "flags": .array([])
+            "vipFlags": .array(vipFlags.map(JSONValue.string)),
+            "flags": .array(vipFlags.map(JSONValue.string))
         ]
         var lifecycleHeaders: HTTPHeaders = [:]
         if let context = NodeTransferPlaybackTaskContext.current {
@@ -1616,16 +1659,18 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
         // consume a one-shot redirect), so the player must issue the only
         // media request for both loopback and remote provider transports.
         result.validationPolicy = .playerAuthoritative
-        result.subtitles = result.subtitles.compactMap { subtitle in
-            let normalizedURL = Self.normalizePlaybackURL(
-                subtitle.absoluteString,
+        result.subtitleTracks = result.subtitleTracks.compactMap { subtitle in
+            guard let url = Self.normalizeSubtitleURL(
+                subtitle.url.absoluteString,
                 baseURL: invocation.baseURL
-            )
-            guard let url = URL(string: normalizedURL),
-                  MediaURLClassifier.isSupportedAbsoluteMediaURL(url) else {
-                return nil
-            }
-            return url
+            ) else { return nil }
+            var subtitle = subtitle
+            subtitle.url = url
+            return subtitle
+        }
+        if let timeshift = result.timeshift {
+            result.timeshift = PlaybackTimeshift(urlTemplate: Self.normalizePlaybackURL(timeshift.urlTemplate, baseURL: invocation.baseURL),
+                startMilliseconds: timeshift.startMilliseconds, windowMilliseconds: timeshift.windowMilliseconds)
         }
         result.danmakuSearchCapabilities = [.providerWebPage(url: invocation.baseURL.appendingPathComponent("website/danmu/fe"), headers: [:])]
         if let payload = result.danmaku {
@@ -1922,11 +1967,16 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
     }
 
     func action(_ action: String) async throws -> JSONValue {
-        let invocation = try await invoke(
+        let optional = try await optionalInvocation(
             method: "action",
             body: ["action": .string(action)],
             hostMessageWaitMilliseconds: 1_000
         )
+        guard let invocation = optional else {
+            let route = try FongMiNodeRoute.url(api: site.api, baseURL: baseURL)
+            guard route.path == "/spider/baseset/3" else { return .null }
+            return try await invoke(method: "detail", body: ["id": .string(action)]).value
+        }
         if let hostMessage = invocation.hostMessage,
            hostMessage.action == "openInternalWebview" {
             throw try await webAuthorizationRequired(
@@ -1936,6 +1986,45 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
             )
         }
         return invocation.value
+    }
+
+    func liveContent(url: String) async throws -> JSONValue {
+        try await liveContentResponse(url: url).value
+    }
+
+    func liveContentResponse(url: String) async throws -> (value: JSONValue, baseURL: URL) {
+        let result = try await invoke(method: "live", body: ["url": .string(url)])
+        return (Self.normalizeLiveDocument(result.value, baseURL: result.baseURL), result.baseURL)
+    }
+
+    static func normalizeLiveDocument(_ value: JSONValue, baseURL: URL) -> JSONValue {
+        switch value {
+        case .string(let text):
+            let start = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if start.hasPrefix("[") || start.hasPrefix("{"),
+               let data = text.data(using: .utf8), let structured = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                return normalizeLiveDocument(structured, baseURL: baseURL)
+            }
+            let endpoint = baseURL.absoluteString.hasSuffix("/") ? String(baseURL.absoluteString.dropLast()) : baseURL.absoluteString
+            return .string(text.replacingOccurrences(of: "js2p://_WEB_", with: endpoint, options: .caseInsensitive))
+        case .array(let values): return .array(values.map { normalizeLiveDocument($0, baseURL: baseURL) })
+        case .object(let values): return .object(values.mapValues { normalizeLiveDocument($0, baseURL: baseURL) })
+        default: return value
+        }
+    }
+
+    private func optionalInvocation(method: String, body: [String: JSONValue],
+                                    hostMessageWaitMilliseconds: Int = 0) async throws -> InvocationResult? {
+        do {
+            try Task.checkCancellation()
+            return try await invoke(method: method, body: body,
+                hostMessageWaitMilliseconds: hostMessageWaitMilliseconds)
+        } catch let error as CatPawRouteError {
+            if case .unsupportedRoute = error { return nil }
+            throw error
+        } catch HTTPClientError.statusCode(404) {
+            return nil
+        }
     }
 
     private func invoke(
@@ -1962,12 +2051,14 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
         var lastEndpoint = baseURL
         for attempt in 0..<attempts {
             do {
-                let prepared = try await routeClient.prepare(
-                    route: route,
-                    payload: body,
-                    additionalHeaders: additionalHeaders,
-                    initializationHTTPClient: requestHTTPClient
-                )
+                let prepared: CatPawPreparedInvocation
+                do {
+                    prepared = try await routeClient.prepare(route: route, payload: body,
+                        additionalHeaders: additionalHeaders, initializationHTTPClient: requestHTTPClient)
+                } catch let initialization as CatPawInitializationWebRequired {
+                    throw try await webAuthorizationRequired(hostMessage: initialization.message,
+                        invocationID: initialization.invocationID, baseURL: initialization.baseURL)
+                }
                 let readyBaseURL = prepared.baseURL
                 let invocationID = prepared.invocationID
                 let routeRequest = prepared.request
@@ -2013,6 +2104,26 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
                 } else {
                     response = try await requestHTTPClient.send(routeRequest)
                 }
+                let effectiveHostInvocation = response.headers["X-OKVideo-Invocation-ID"] ?? invocationID
+                var responseHostMessage = hostMessageBridge.decodeHeader(response.headers["X-OKVideo-Host-Message"])
+                if responseHostMessage == nil, response.headers["X-OKVideo-Host-Message-Pending"] == "1" {
+                    responseHostMessage = try await awaitHostMessage(invocationID: effectiveHostInvocation,
+                        baseURL: readyBaseURL, waitMilliseconds: 0)
+                }
+                // A provider can request its browser from any route, including
+                // an empty/invalid-JSON action response. Do not lose the owned
+                // interaction while attempting to decode that response body.
+                if let message = responseHostMessage, message.action == "openInternalWebview" {
+                    throw try await webAuthorizationRequired(hostMessage: message,
+                        invocationID: effectiveHostInvocation, baseURL: readyBaseURL)
+                }
+                // Optional FongMi routes use HTTP 404 even with an HTML/empty
+                // body. Classify status before attempting JSON decoding.
+                if response.statusCode == 404,
+                   [.homeVod, .homeVideo, .support, .action, .live].contains(route) {
+                    await routeClient.recordUnsupported(route)
+                    throw CatPawRouteError.unsupportedRoute(route: route, message: "Node optional route unavailable")
+                }
                 if route == .detail {
                     DetailPerformanceContext.current?.markNodeResult(
                         statusCode: response.statusCode
@@ -2028,21 +2139,23 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
                             from: response.body
                         )
                     } catch {
-                        throw AppError.spider(
-                            L10n.string(
-                                "provider.node.response.not-json",
-                                fallback: "The %1$@ response from Node site %2$@ is not valid JSON.",
-                                method,
-                                site.name
+                        if route == .live {
+                            value = .string(try response.text())
+                        } else {
+                            throw AppError.spider(
+                                L10n.string(
+                                    "provider.node.response.not-json",
+                                    fallback: "The %1$@ response from Node site %2$@ is not valid JSON.",
+                                    method,
+                                    site.name
+                                )
                             )
-                        )
+                        }
                     }
                 }
                 guard !(200...299).contains(response.statusCode) else {
                     await routeClient.recordSupported(route)
-                    let immediateHostMessage = hostMessageBridge.decodeHeader(
-                        response.headers["X-OKVideo-Host-Message"]
-                    )
+                    let immediateHostMessage = responseHostMessage
                     let effectiveInvocationID = response.headers[
                         "X-OKVideo-Invocation-ID"
                     ] ?? invocationID
@@ -2061,6 +2174,7 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
                     }
                     return InvocationResult(
                         value: value,
+                        isEmpty: response.body.isEmpty,
                         baseURL: readyBaseURL,
                         invocationID: effectiveInvocationID,
                         hostMessage: hostMessage
@@ -2979,6 +3093,23 @@ final class NodeHTTPSpiderSiteProvider: SiteProvider, AggregateSearchProviding {
                 baseURL: baseURL
             )
         ) ?? posterURL
+    }
+
+    /// Subtitle locators may be ordinary relative files within this runtime.
+    /// Keep this separate from opaque media IDs and the media route allowlist.
+    static func normalizeSubtitleURL(_ raw: String, baseURL: URL) -> URL? {
+        let normalized = normalizePlaybackURL(raw, baseURL: baseURL)
+        guard !normalized.isEmpty, let components = URLComponents(string: normalized) else { return nil }
+        let url: URL?
+        if components.scheme == nil {
+            guard components.host == nil,
+                  (try? FongMiNodeRoute.url(api: "/", baseURL: baseURL)) != nil else { return nil }
+            url = URL(string: normalized, relativeTo: baseURL)?.absoluteURL
+        } else {
+            url = components.url
+        }
+        guard let url, MediaURLClassifier.isSupportedAbsoluteMediaURL(url) else { return nil }
+        return url
     }
 
     private static func normalizingRuntimePosterURLs(

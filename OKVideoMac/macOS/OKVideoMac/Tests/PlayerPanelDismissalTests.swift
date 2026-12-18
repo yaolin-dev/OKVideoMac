@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 import OKVideoPersistence
+import OKVideoCore
 @testable import OKVideoMac
 
 @MainActor final class PlayerPanelDismissalTests: XCTestCase {
@@ -145,7 +146,7 @@ import OKVideoPersistence
         // Resolve the current rendered row after each navigation. ScrollView
         // geometry and localization must not turn old pixel offsets into a
         // click on a different destination. Still deliver real mouse events.
-        for (destination, width) in [("audio", 340.0), ("danmaku", 390.0), ("information", 420.0)] {
+        for (destination, width) in [("playbackOptions", 370.0), ("audio", 340.0), ("subtitles", 360.0), ("danmaku", 390.0), ("skip", 370.0), ("information", 420.0)] {
             try await click("settings.\(destination)", in: window)
             XCTAssertEqual(panels(window).count, 1, "Inside click navigates without dismissing")
             let panel = try XCTUnwrap(panels(window).first)
@@ -158,6 +159,147 @@ import OKVideoPersistence
         try await click("settings.close", in: window)
         XCTAssertTrue(panels(window).isEmpty)
         await state.closePlayer()
+    }
+
+    private func probe(_ name: String, in window: NSWindow) -> PlayerPresentationProbeView? {
+        guard let content = window.contentView else { return nil }
+        return BrowserKeyboardView.descendants(of: content)
+            .compactMap { $0 as? PlayerPresentationProbeView }.first { $0.title == name }
+    }
+
+    private func rowRect(_ name: String, in window: NSWindow) throws -> NSRect {
+        let row = try XCTUnwrap(boundaries(window).first { $0.role == .presenter("settings." + name) })
+        return row.convert(row.bounds, to: nil)
+    }
+
+    func testSettingsPrioritizeCommonControlsAndHideOnDemandControlsForLive() async throws {
+        let (state, window) = try await fixture()
+        defer { cleanup(window) }
+        state.seedPlaybackQualitiesForTesting([.init(name: "HD", url: "https://example.invalid/hd"),
+            .init(name: "SD", url: "https://example.invalid/sd")])
+        try await click("settings", in: window)
+        let quality = try XCTUnwrap(probe("settings-quality", in: window))
+        let speed = try XCTUnwrap(probe("settings-speed", in: window))
+        XCTAssertGreaterThan(quality.convert(quality.bounds, to: nil).midY, speed.convert(speed.bounds, to: nil).midY)
+        var previous = speed.convert(speed.bounds, to: nil).midY
+        for name in ["playbackOptions", "audio", "subtitles", "danmaku", "skip", "information"] {
+            let current = try rowRect(name, in: window).midY
+            XCTAssertLessThan(current, previous, "Common settings keep their visual priority")
+            previous = current
+        }
+        let autoplay = try XCTUnwrap(probe("settings-autoplay", in: window))
+        let autoplayY = autoplay.convert(autoplay.bounds, to: nil).midY
+        XCTAssertLessThan(autoplayY, try rowRect("danmaku", in: window).midY)
+        XCTAssertGreaterThan(autoplayY, try rowRect("skip", in: window).midY)
+        try capture(window, name: "settings-quality-order")
+        try await click("settings.close", in: window)
+        state.seedPlaybackQualitiesForTesting([.init(name: "HD", url: "https://example.invalid/hd")])
+        state.seedPlaybackStatusForTesting(live: true, snapshot: .init(status: .playing))
+        try await click("settings", in: window)
+        for name in ["settings-quality", "settings-speed", "settings-autoplay"] {
+            XCTAssertNil(probe(name, in: window), "Inapplicable controls are absent for live playback")
+        }
+        XCTAssertFalse(boundaries(window).contains { $0.role == .presenter("settings.skip") })
+        XCTAssertNotNil(try rowRect("audio", in: window))
+        try capture(window, name: "settings-live")
+        await state.closePlayer()
+    }
+
+    func testHeaderStaysVisibleWhileScrollingAndSubtitleReturnPathIsExplicit() async throws {
+        let (state, window) = try await fixture(size: .init(width: 900, height: 440))
+        defer { cleanup(window) }
+        try await click("settings", in: window)
+        let header = try XCTUnwrap(probe("settings-header", in: window))
+        let before = header.convert(header.bounds, to: nil)
+        let speed = try XCTUnwrap(probe("settings-speed", in: window))
+        let scroll = try XCTUnwrap(speed.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height)
+        let oldOrigin = speed.convert(NSPoint.zero, to: nil)
+        scroll.contentView.scroll(to: .init(x: 0, y: document.bounds.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle()
+        XCTAssertEqual(header.convert(header.bounds, to: nil), before, "Title and close remain fixed above scroll content")
+        XCTAssertNotEqual(speed.convert(NSPoint.zero, to: nil), oldOrigin, "Content really scrolled")
+        try capture(window, name: "settings-small-window-scrolled")
+        try await click("settings.close", in: window)
+        window.setContentSize(.init(width: 1200, height: 675))
+        try await settle()
+        try await click("subtitles", in: window)
+        XCTAssertFalse(boundaries(window).contains { $0.role == .presenter("settings.back") }, "Direct subtitle entry has no unrelated return target")
+        try await click("settings", in: window)
+        try await click("settings.subtitles", in: window)
+        XCTAssertTrue(boundaries(window).contains { $0.role == .presenter("settings.back") })
+        try await click("settings.back", in: window)
+        XCTAssertNotNil(probe("settings-speed", in: window), "Return restores settings at the top")
+        try await click("settings.skip", in: window)
+        try capture(window, name: "settings-skip-subpage")
+        try await click("settings.back", in: window)
+        try await click("settings.close", in: window)
+        XCTAssertTrue(panels(window).isEmpty)
+        await state.closePlayer()
+    }
+
+    private func clickDisclosure(_ target: String, in window: NSWindow) async throws {
+        let label = try XCTUnwrap(probe("disclosure-label", in: window))
+        let labelRect = label.convert(label.bounds, to: nil)
+        let group = try XCTUnwrap(probe("disclosure-group", in: window))
+        let groupRect = group.convert(group.bounds, to: nil)
+        let x = target == "chevron" ? groupRect.minX + 4 : target == "title" ? labelRect.minX + 60 : labelRect.maxX - 12
+        try await click(at: .init(x: x, y: labelRect.midY), in: window)
+    }
+
+    func testAdvancedAspectWholeRowTogglesOnceAfterScrollAndResize() async throws {
+        let (state, window) = try await fixture()
+        defer { cleanup(window) }
+        try await click("settings", in: window)
+        try await click("settings.playbackOptions", in: window)
+        XCTAssertNil(probe("aspect-correction-options", in: window))
+        for target in ["title", "space", "chevron"] {
+            try await clickDisclosure(target, in: window)
+            XCTAssertNotNil(probe("aspect-correction-options", in: window), "Each target expands exactly once: \(target)")
+            try await clickDisclosure(target, in: window)
+            XCTAssertNil(probe("aspect-correction-options", in: window), "Each target collapses exactly once: \(target)")
+        }
+        window.setContentSize(.init(width: 900, height: 440))
+        try await settle()
+        try await clickDisclosure("space", in: window)
+        let label = try XCTUnwrap(probe("disclosure-label", in: window))
+        let scroll = try XCTUnwrap(label.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(document.bounds.height, scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: .init(x: 0, y: 40))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle()
+        XCTAssertNotNil(probe("aspect-correction-options", in: window), "Scroll preserves expansion")
+        try capture(window, name: "settings-aspect-expanded-scrolled")
+        try await clickDisclosure("title", in: window)
+        XCTAssertNil(probe("aspect-correction-options", in: window), "Title uses current scrolled geometry")
+        try await clickDisclosure("space", in: window)
+        XCTAssertNotNil(probe("aspect-correction-options", in: window))
+        try await clickDisclosure("chevron", in: window)
+        XCTAssertNil(probe("aspect-correction-options", in: window))
+        try await click("settings.back", in: window)
+        try await click("settings.close", in: window)
+        await state.closePlayer()
+    }
+
+    func testDisabledPlayerDisclosureIgnoresEveryHitRegion() async throws {
+        let host = NSHostingView(rootView: PlayerDisclosureGroup("Synthetic disabled disclosure") {
+            Text("Options").playerPresentationProbe("aspect-correction-options")
+        }.disabled(true).padding(20).frame(width: 370, height: 120, alignment: .topLeading))
+        if #available(macOS 13.0, *) { host.sizingOptions = [] }
+        let window = NSWindow(contentRect: .init(x: 100, y: 200, width: 370, height: 120),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        defer { cleanup(window) }
+        NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+        try await settle()
+        XCTAssertTrue(window.isKeyWindow)
+        for target in ["chevron", "title", "space"] {
+            try await clickDisclosure(target, in: window)
+            XCTAssertNil(probe("aspect-correction-options", in: window))
+        }
     }
 
     func testOutsideToolbarControlReceivesTheSameClick() async throws {

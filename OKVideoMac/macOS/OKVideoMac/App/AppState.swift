@@ -591,6 +591,9 @@ struct ConfigurationImportSummary: Equatable {
     let synchronizableLiveCount: Int
     let unsupportedLiveCount: Int
     let androidBridgeUnavailable: Bool
+    var diagnostics: [ConfigurationDiagnostic] = []
+    var resourceConfiguration: FongMiConfiguration? = nil
+    var resourceBaseURL: URL? = nil
 }
 
 struct EmbeddedLiveSourceSyncResult: Equatable {
@@ -605,7 +608,8 @@ enum ConfigurationImportCapabilityAnalyzer {
         configurationName: String,
         configuration: FongMiConfiguration,
         baseURL: URL?,
-        androidBridgeUnavailable: Bool
+        androidBridgeUnavailable: Bool,
+        diagnostics: [ConfigurationDiagnostic] = []
     ) -> ConfigurationImportSummary {
         var javaDexSiteCount = 0
         var javaScriptSiteCount = 0
@@ -643,7 +647,10 @@ enum ConfigurationImportCapabilityAnalyzer {
             synchronizableLiveCount: synchronizableLiveCount,
             unsupportedLiveCount: configuration.lives.count
                 - synchronizableLiveCount,
-            androidBridgeUnavailable: androidBridgeUnavailable
+            androidBridgeUnavailable: androidBridgeUnavailable,
+            diagnostics: diagnostics,
+            resourceConfiguration: configuration,
+            resourceBaseURL: baseURL
         )
     }
 }
@@ -653,14 +660,16 @@ enum EmbeddedLiveSourcePolicy {
         _ live: LiveConfiguration,
         baseURL: URL?
     ) -> Bool {
-        !live.groups.isEmpty || remoteURL(for: live, baseURL: baseURL) != nil
+        !live.groups.isEmpty || ProviderLiveSourcePolicy.canResolve(live, baseURL: baseURL)
+            || remoteURL(for: live, baseURL: baseURL) != nil
     }
 
     static func remoteURL(
         for live: LiveConfiguration,
         baseURL: URL?
     ) -> URL? {
-        for reference in [live.url, live.api].compactMap({ $0 }) {
+        guard !ProviderLiveSourcePolicy.hasProvider(live) else { return nil }
+        for reference in [live.url].compactMap({ $0 }) {
             let trimmed = reference.trimmingCharacters(
                 in: .whitespacesAndNewlines
             )
@@ -679,30 +688,11 @@ enum EmbeddedLiveSourcePolicy {
     }
 
     static func inlineData(for live: LiveConfiguration) throws -> Data {
-        var groups = live.groups
-        var defaults = live.header
-        if let userAgent = live.userAgent {
-            defaults["User-Agent"] = userAgent
-        }
-        if let referer = live.referer {
-            defaults["Referer"] = referer
-        }
-        if let origin = live.origin {
-            defaults["Origin"] = origin
-        }
-        if !defaults.isEmpty {
-            for groupIndex in groups.indices {
-                for channelIndex in groups[groupIndex].channels.indices {
-                    var merged = defaults
-                    merged.merge(
-                        groups[groupIndex].channels[channelIndex].header
-                    ) { _, channelValue in channelValue }
-                    groups[groupIndex].channels[channelIndex].header = merged
-                }
-            }
-        }
+        // The parser applies FongMi's channel defaults. Pre-merging headers
+        // here would incorrectly retain live-level keys when a channel has
+        // its own nonempty header map.
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        return try LiveSourceDocument.attaching(LiveSourceDefaults(live), to: encoder.encode(groups))
+        return try LiveSourceDocument.attaching(LiveSourceDefaults(live), to: encoder.encode(live.groups))
     }
 
     static func defaultHeaders(for live: LiveConfiguration) -> [String: String] {
@@ -902,7 +892,7 @@ enum NodeUserFacingErrorMapper {
             case .spider:
                 return .init(
                     title: L10n.string("provider.error.request.title", fallback: "Provider Request Failed"),
-                    message: L10n.string("provider.error.invalid-response.message", fallback: "The current provider returned a result that could not be processed. Try again later or choose another provider.")
+                    message: ProviderFailureDiagnostic(error).message(english: AppLocalizer.shared.language == .english)
                 )
             default:
                 break
@@ -918,6 +908,10 @@ enum CommonUserFacingErrorMapper {
         localizer: AppLocalizer = .shared
     ) -> String? {
         if let playbackError = error as? ProviderPlaybackError {
+            if playbackError.kind == .emptyAddress {
+                return localizer.string(L10nKey(rawValue: "player.source.empty-address"),
+                    fallback: "This stream returned no playback URL. Try again or choose another stream.")
+            }
             // Provider-authored text is content, not application chrome. Keep
             // it intact while removing AppError's legacy Chinese prefix.
             return LogRedactor.text(playbackError.message)
@@ -1887,6 +1881,9 @@ struct NodeWebPresentation: Identifiable, Equatable {
     let preferredProviderID: String?
     let transport: String
     let completionMode: NodeAuthorizationCompletionMode
+    let providerWebRequest: NodeProviderWebRequest?
+    let webProfileKey: String
+    let webSourceRevision: String?
     let challenge: CatPawAuthorizationChallenge?
     let presentationTarget: CloudAuthorizationPresentationTarget
     var lifecycleState: NodeAuthorizationLifecycleState
@@ -3742,6 +3739,7 @@ enum SiteProviderRoutingPolicy {
         _ site: SiteConfiguration
     ) -> Bool {
         site.extra["okNodeRuntime"] == .bool(true)
+            || site.api.hasPrefix("node:")
     }
 
     /// Android is a compatibility provider only for an actual Java/Dex
@@ -3887,6 +3885,13 @@ struct PlayerSubtitleTrackPreference: Equatable {
     }
 }
 
+struct SourceTimeshiftPlayerActions {
+    let load: (ResolvedMedia, TimeInterval?, UUID) async throws -> Void
+    let pause: () async throws -> Void
+    let mediaURL: (URL, MediaTransportProfile) throws -> URL
+    let resumeDanmaku: (DanmakuPlaybackContext?, UUID) -> Void
+}
+
 struct PlaybackEndingSkipPrompt: Equatable {
     var secondsUntilBoundary: Int
     var willAdvanceAutomatically: Bool
@@ -3902,6 +3907,8 @@ private struct PlaybackSkipSessionState {
     var openingSkipSuppressed = false
     var endingSkipSuppressed = false
     var observedPlaybackBeforeEndingPrompt = false
+    var activeSourceSkip: PlaybackSkipSegment?
+    var sourceSkipToken: UUID?
 }
 
 private enum EpisodeAdvanceReason: Equatable {
@@ -4109,6 +4116,10 @@ struct NodePlaybackRecoveryCheckpoint: Equatable, Sendable {
     let paused: Bool
 
     let qualityName: String?
+    var audioTrack: MediaTrack? = nil
+    var subtitleTrack: MediaTrack? = nil
+    var subtitleDisabled: Bool? = nil
+    var speed: Double? = nil
 
     init(position: TimeInterval, paused: Bool, qualityName: String? = nil) {
         self.position = position.isFinite ? max(0, position) : 0
@@ -4136,7 +4147,7 @@ enum DASHPlaybackPolicy {
     static func restored(snapshot: PlayerSnapshot, target: TimeInterval, paused: Bool) -> Bool {
         guard snapshot.position.isFinite, snapshot.seekTarget == nil,
               !snapshot.isPausedForCache else { return false }
-        if paused { return snapshot.status == .paused && abs(snapshot.position-target) <= 1.5 }
+        if paused { return snapshot.status == .paused && abs(snapshot.position-target) <= 0.35 }
         return snapshot.status == .playing && snapshot.position >= target + 0.2
     }
 
@@ -4421,6 +4432,7 @@ private struct PlayerEpisodePresentationCache {
 }
 
 private enum PendingNodeOperation {
+    case home(identity: HomeContentIdentity)
     case category(
         identity: HomeContentIdentity,
         siteKey: String,
@@ -4442,7 +4454,7 @@ private enum PendingNodeOperation {
 
     var sourceIdentity: HomeContentIdentity {
         switch self {
-        case .category(let identity, _, _, _, _),
+        case .home(let identity), .category(let identity, _, _, _, _),
              .detail(let identity, _),
              .siteAction(let identity, _, _),
              .homeAction(let identity, _),
@@ -4453,7 +4465,7 @@ private enum PendingNodeOperation {
 
     var requiresSelectedHomeSource: Bool {
         switch self {
-        case .category, .siteAction, .homeAction:
+        case .home, .category, .siteAction, .homeAction:
             return true
         case .detail, .playback:
             return false
@@ -4471,7 +4483,7 @@ private enum PendingNodeOperation {
             return .detail
         case .playback(_, let playback):
             return .player(requestID: playback.requestID)
-        case .category, .siteAction, .homeAction:
+        case .home, .category, .siteAction, .homeAction:
             return .mainWindow
         }
     }
@@ -4877,6 +4889,7 @@ private final class LivePlaybackNavigationContext {
     let sourceID: LiveSourceID
     var channels: [LiveChannel]
     let importedCatalog: AcceptedImportedCatalog?
+    let sourceRequestContext: Result<ConfigurationRequestContext?, Error>
     var attemptedTransports = Set<ImportedRouteTransport>()
     let catchupProgramme: EPGProgramme?
     let catchupOffset: TimeInterval
@@ -4884,10 +4897,12 @@ private final class LivePlaybackNavigationContext {
     let catchupNow = Date()
 
     init(sourceID: LiveSourceID, channels: [LiveChannel], importedCatalog: AcceptedImportedCatalog? = nil,
-         catchupProgramme: EPGProgramme? = nil, catchupOffset: TimeInterval = 0) {
+         catchupProgramme: EPGProgramme? = nil, catchupOffset: TimeInterval = 0,
+         sourceRequestContext: Result<ConfigurationRequestContext?, Error> = .success(nil)) {
         self.sourceID = sourceID
         self.channels = channels
         self.importedCatalog = importedCatalog
+        self.sourceRequestContext = sourceRequestContext
         self.catchupProgramme = catchupProgramme
         self.catchupOffset = catchupOffset
     }
@@ -5252,6 +5267,13 @@ final class WatchHistoryState: ObservableObject {
     }
 }
 
+/// The native queue rejected the request before changing its timeline owner.
+struct PlayerSeekPreflightError: LocalizedError {
+    let underlying: Error
+    let retained: PlayerSeekTransaction?
+    var errorDescription: String? { underlying.localizedDescription }
+}
+
 /// Publishes the high-frequency mpv timeline independently from `AppState`.
 /// Browser views observe `AppState`, so keeping the snapshot there as an
 /// `@Published` value caused every progress tick to rebuild unrelated grids.
@@ -5264,6 +5286,7 @@ final class PlayerSnapshotState: ObservableObject {
         objectWillChange.send()
     }
     private(set) var requestedSeek: PlayerSeekTransaction?
+    private var requiresUntaggedProgress = false
 
     var pendingSeekTarget: TimeInterval? {
         guard requestedSeek?.phase == .pending else { return nil }
@@ -5283,21 +5306,42 @@ final class PlayerSnapshotState: ObservableObject {
         invalidatePresentation(); recoveryDisplay = nil
     }
 
-    func beginSeek(id: UUID, target: TimeInterval) {
+    @discardableResult
+    func beginSeek(id: UUID, target: TimeInterval, automatic: Bool = false) -> PlayerSnapshot? {
+        guard !automatic || pendingSeekTarget == nil else { return nil }
         invalidatePresentation()
+        requiresUntaggedProgress = false
         requestedSeek = .init(id: id, target: target)
+        var pending = snapshot
+        pending.isSeeking = true
+        pending.seekTarget = target
+        pending.seekTransaction = requestedSeek
+        return pending
     }
 
-    func failSeek(id: UUID) {
-        guard requestedSeek?.id == id else { return }
+    func failSeek(id: UUID, preflight: PlayerSeekPreflightError? = nil) {
+        guard let request = requestedSeek, request.id == id, request.phase == .pending else { return }
         var failed = snapshot
-        failed.seekTransaction = .init(id: id, target: requestedSeek!.target, phase: .failed)
-        failed.isSeeking = false; failed.seekTarget = nil
+        if let preflight {
+            // A rejected ID will never receive another native tick. Only the
+            // queue knows which earlier command survived rapid submissions.
+            invalidatePresentation()
+            requestedSeek = preflight.retained
+            requiresUntaggedProgress = preflight.retained == nil
+            failed.seekTransaction = preflight.retained
+            failed.isSeeking = pendingSeekTarget != nil
+            failed.seekTarget = pendingSeekTarget
+        } else {
+            failed.seekTransaction = .init(id: id, target: request.target, phase: .failed)
+            failed.isSeeking = false
+            failed.seekTarget = nil
+        }
         update(failed)
     }
 
     func resetSeek() {
-        guard requestedSeek != nil || recoveryDisplay != nil else { return }
+        guard requestedSeek != nil || recoveryDisplay != nil || requiresUntaggedProgress else { return }
+        requiresUntaggedProgress = false
         invalidatePresentation(); requestedSeek = nil; recoveryDisplay = nil
     }
 
@@ -5306,7 +5350,7 @@ final class PlayerSnapshotState: ObservableObject {
     }
 
     func accepts(_ snapshot: PlayerSnapshot) -> Bool {
-        guard let request = requestedSeek else { return true }
+        guard let request = requestedSeek else { return !requiresUntaggedProgress || snapshot.seekTransaction == nil }
         guard let transaction = snapshot.seekTransaction else { return request.phase == .pending }
         guard transaction.id == request.id else { return false }
         return request.phase == .pending || transaction.phase != .pending
@@ -5390,6 +5434,158 @@ final class AppState: ObservableObject {
     @Published private(set) var configurationSwitchFeedback:
         ConfigurationSwitchFeedback = .idle
     @Published private(set) var selectedSiteKey: String?
+    @Published private(set) var webHomeReloadRevision: UInt64 = 0
+    @Published private(set) var webHomeBackRevision: UInt64 = 0
+    private var webHomePlaybackTask: Task<Void, Never>?
+
+    var webHomeDescriptor: WebHomeDescriptor? {
+        guard let record = activeConfigurationRecord, let site = currentSite else { return nil }
+        return WebHomeDescriptor(configurationID: record.id, site: site, baseURL: record.baseURL,
+            revision: String(describing: record.updatedAt))
+    }
+
+    func makeWebHomeSession(_ descriptor: WebHomeDescriptor) throws -> WebHomeSession {
+        guard let environment else { throw AppError.network("应用尚未就绪") }
+        let client = sourceHTTPClient(base: URLSessionHTTPClient.isolatedEphemeral(), environment: environment)
+        return try WebHomeSession(descriptor: descriptor, httpClient: client) { [weak self] method, payload in
+            guard let self, self.webHomeDescriptor?.identity == descriptor.identity else { throw CancellationError() }
+            return try await self.performWebHomeAction(method, payload: payload, descriptor: descriptor)
+        }
+    }
+
+    private func performWebHomeAction(_ method: String, payload: [String: Any], descriptor: WebHomeDescriptor) async throws -> Any {
+        switch method {
+        case "app.history":
+            // Same configuration scope as upstream History.get(). Use the
+            // existing navigation recipe rather than a cached media URL.
+            var seen = Set<String>()
+            return history.filter { $0.configurationID == descriptor.configurationID }
+                .sorted { $0.watchedAt > $1.watchedAt }.compactMap { record -> [String: Any]? in
+                    let key = record.siteKey + "@@@" + record.navigationDetailID
+                    guard activeConfiguration?.sites.contains(where: { $0.key == record.siteKey }) == true,
+                          seen.count < 200, seen.insert(key).inserted else { return nil }
+                    return ["key": key, "vodName": record.title,
+                        "vodPic": record.posterURL?.absoluteString ?? "", "wallPic": "",
+                        "vodFlag": record.sourceName ?? "", "vodRemarks": record.episodeName ?? "",
+                        "position": Self.webHomeMilliseconds(record.position),
+                        "duration": Self.webHomeMilliseconds(record.duration),
+                        "createTime": Self.webHomeMilliseconds(record.watchedAt.timeIntervalSince1970)]
+                }
+        case "player.status":
+            var body: [String: Any] = [:]
+            if let playback = activePlayback, playback.configurationID == descriptor.configurationID {
+                let status: Int
+                switch playerSnapshot.status {
+                case .playing: status = 3
+                case .loading, .buffering: status = 6
+                case .paused: status = 2
+                default: status = 1
+                }
+                body = ["state": status, "speed": playerSnapshot.speed,
+                    "duration": Self.webHomeMilliseconds(playerSnapshot.duration),
+                    "position": Self.webHomeMilliseconds(playerSnapshot.position),
+                    "url": playback.media.url.absoluteString, "title": playback.detail.summary.title,
+                    "artist": playback.episode.name, "artwork": playback.detail.summary.posterURL?.absoluteString ?? ""]
+            }
+            // The upstream SDK returns WebCall's HTTP envelope for /media.
+            return ["ok": true, "status": 200, "headers": [:], "cookies": [], "body": body] as [String: Any]
+        case "player.control":
+            guard let action = payload["action"] as? String,
+                  ["play", "pause", "stop", "prev", "next", "replay"].contains(action) else {
+                throw AppError.spider("当前播放器不支持此控制操作")
+            }
+            guard activePlayback?.configurationID == descriptor.configurationID, environment != nil else {
+                throw AppError.spider("当前配置没有正在播放的内容")
+            }
+            switch action {
+            case "play":
+                if playerSnapshot.status == .paused || playerSnapshot.status == .ended { await togglePlayPause() }
+            case "pause":
+                if playerSnapshot.status == .playing || playerSnapshot.status == .buffering { await togglePlayPause() }
+            case "stop": await closePlayer()
+            case "replay":
+                if let playback = activePlayback {
+                    await startPlayback(detail: playback.detail, source: playback.source, episode: playback.episode,
+                        configurationID: playback.configurationID, windowActivation: .preserveFocus,
+                        recoveryCheckpoint: NodePlaybackRecoveryCheckpoint(position: 0, paused: false,
+                            qualityName: selectedPlaybackQualityName))
+                }
+            default:
+                let offset = action == "prev" ? -1 : 1
+                switch playerEpisodeNavigation(offset: offset) {
+                case .available, .choice, .confirmation: await playAdjacentEpisode(offset: offset)
+                default: throw AppError.spider("当前没有可切换的相邻分集")
+                }
+            }
+        case "app.search":
+            guard let query = payload["keyword"] as? String, !query.isEmpty, query.count <= 1024 else { throw AppError.spider("网页搜索参数无效") }
+            searchFromHome(query)
+        case "app.openVod": selectSection(.home)
+        case "app.openLive": selectSection(.live)
+        case "app.openKeep": selectSection(.favorites)
+        case "app.openSetting": selectSection(.settings)
+        case "player.playVod", "pan.play":
+            let isPush = method == "pan.play"
+            let key = isPush ? "push_agent" : (payload["siteKey"] as? String ?? "")
+            var id = (payload[isPush ? "url" : "vodId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if isPush, id.lowercased().hasPrefix("push://") { id = String(id.dropFirst(7)) }
+            guard !id.isEmpty, id.utf8.count <= 8192,
+                  !id.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+                throw AppError.spider("网页请求的影片或分享链接无效")
+            }
+            // push_agent is the public push receiver contract. Its declared
+            // provider owns share parsing, authentication and episode loading.
+            // Never route shares by private source/domain or a Spider class.
+            guard let site = activeConfiguration?.sites.first(where: { $0.key == key }), providers[key] != nil else {
+                if isPush, NodeWebProfile.httpURL(id) != nil {
+                    var direct = payload; direct["url"] = id
+                    return try await performWebHomeAction("player.playUrl", payload: direct, descriptor: descriptor)
+                }
+                throw AppError.spider(isPush ? "当前配置没有可用的推送解析站点" : "网页请求的站点无效")
+            }
+            let summary = VideoSummary(siteKey: key, siteName: site.name, videoID: id,
+                title: payload["title"] as? String ?? id, posterURL: (payload["pic"] as? String).flatMap(NodeWebProfile.httpURL))
+            // A native route outlives the web document which requested it.
+            // Match the upstream activity handoff: accept now, then let the
+            // existing detail/player state own loading, errors and dismissal.
+            webHomePlaybackTask?.cancel()
+            webHomePlaybackTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.loadDetail(summary)
+                guard !Task.isCancelled, self.webHomeDescriptor?.identity == descriptor.identity,
+                      let detail = self.selectedDetail, detail.summary.siteKey == key,
+                      self.detailRequestSummary?.siteKey == key, self.detailRequestSummary?.videoID == id,
+                      let source = detail.playSources.first(where: { !$0.episodes.isEmpty }),
+                      let episode = source.episodes.first else { return }
+                await self.startPlayback(detail: detail, source: source, episode: episode, configurationID: descriptor.configurationID)
+            }
+        case "player.playUrl":
+            guard let raw = payload["url"] as? String, let url = NodeWebProfile.httpURL(raw),
+                  providers[descriptor.site.key] != nil else { throw AppError.spider("网页播放地址无效") }
+            var headers = try WebHomeSession.headers(payload["headers"])
+            if payload["credentials"] as? String == "include", headers["Cookie"] == nil {
+                let profile = try NodeWebProfile.profile(key: descriptor.profileKey)
+                headers["Cookie"] = await profile.cookieHeader(for: url)
+            }
+            try Task.checkCancellation()
+            guard webHomeDescriptor?.identity == descriptor.identity else { throw CancellationError() }
+            let title = payload["title"] as? String ?? "网页视频"
+            let summary = VideoSummary(siteKey: descriptor.site.key, siteName: descriptor.site.name, videoID: raw, title: title)
+            let episode = PlayEpisode(name: title, url: raw), source = PlaySource(name: "网页播放", episodes: [PlayEpisode(name: title, url: raw)])
+            let detail = VideoDetail(summary: summary, playSources: [source])
+            await startPlayback(detail: detail, source: source, episode: episode,
+                authoritativePlaybackResult: SitePlaybackResult(url: raw, needsParsing: false, flag: "web-home", headers: headers, validationPolicy: .providerPreflight),
+                configurationID: descriptor.configurationID)
+        default: throw AppError.spider("当前版本尚未支持此网页首页接口：" + String(method.prefix(80)))
+        }
+        return [String: String]()
+    }
+
+    private static func webHomeMilliseconds(_ seconds: TimeInterval) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int64(min(seconds * 1000, 9_007_199_254_740_991).rounded(.down))
+    }
+
     @Published private(set) var siteHome: SiteHome?
     @Published private(set) var isHomeLoading = false
     @Published private(set) var isRecoveringHome = false
@@ -5397,10 +5593,12 @@ final class AppState: ObservableObject {
     private(set) var homeLoadErrorMessage: String? {
         get { homeCategoryPublication.homeLoadErrorMessage }
         set {
+            if newValue == nil { homeFailureDetails = nil }
             guard homeCategoryPublication.homeLoadErrorMessage != newValue else { return }
             homeCategoryPublication.homeLoadErrorMessage = newValue
         }
     }
+    @Published private(set) var homeFailureDetails: String?
     @Published private(set) var homeLoadErrorIsLocalPluginCache = false
     @Published private(set) var hasCompletedStartup = false
     private(set) var selectedCategoryID: String? {
@@ -5503,6 +5701,7 @@ final class AppState: ObservableObject {
     private var liveSourceRefreshTasks: [UUID: Task<Void, Never>] = [:]
     private var liveSourceRefreshOperations: [UUID: UUID] = [:]
     private let settingsLiveSourceLoader: LiveSourceLoader?
+    private let providerLiveSourceLoader: (@MainActor (StoredConfiguration, LiveConfiguration) async throws -> LoadedLiveSource)?
 
     @Published private(set) var acceptedImportedCatalogs: [UUID: AcceptedImportedCatalog] = [:]
     // Compatibility projection for existing EPG/identity readers; publication
@@ -5553,7 +5752,10 @@ final class AppState: ObservableObject {
     }
     @Published private(set) var pendingDetailSummary: VideoSummary?
     @Published private(set) var detailRouteSummary: VideoSummary?
-    @Published private(set) var detailLoadState: DetailPageLoadState = .loading
+    @Published private(set) var detailLoadState: DetailPageLoadState = .loading {
+        didSet { detailFailureDetails = nil }
+    }
+    @Published private(set) var detailFailureDetails: String?
     @Published private(set) var detailSuggestedSearch: String?
 
     var isDetailPagePresented: Bool {
@@ -5583,6 +5785,8 @@ final class AppState: ObservableObject {
         return coordinator
     }()
     let danmaku = DanmakuSessionCoordinator()
+    private var liveDanmakuProviderScopes: [UInt64: LiveDanmakuProviderScope] = [:]
+    private var continuingDanmakuSelection: DanmakuContinuationSelection?
     private(set) var playerSnapshot: PlayerSnapshot {
         get { playerSnapshotState.snapshot }
         set {
@@ -5631,6 +5835,8 @@ final class AppState: ObservableObject {
     @Published private(set) var playerSubtitleBorderSize: Double = 3
     @Published private(set) var playerAudioDelay: TimeInterval = 0
     @Published private(set) var playerAspectRatio: String?
+    @Published private(set) var playerContentMode: PlayerContentMode = .fit
+    private var playerViewportRevision: UInt64 = 0
     @Published private(set) var playerHardwareDecoding = true
     @Published private(set) var autoPlayNextEpisode = true
     @Published private(set) var playbackSkipOpeningEnd: TimeInterval?
@@ -5643,6 +5849,8 @@ final class AppState: ObservableObject {
     @Published private(set) var playbackResolutionState: PlaybackResolutionState = .idle
     @Published private(set) var currentPlaybackAttempt: PlaybackAttempt?
     @Published private(set) var playbackPreparationIssue: PlaybackPreparationIssue?
+    private var emptyAddressRequestID: UUID?
+    private var claimedEmptyAddressID: UUID?
     @Published private(set) var playbackOriginalPageURL: URL?
     @Published private(set) var playbackFailureSummary: String? {
         didSet {
@@ -5663,7 +5871,7 @@ final class AppState: ObservableObject {
                 pictureInPicture.clearError()
                 playerPresentedError = nil
                 playbackDisplaySleep.finishSession(activePlayerRequestID)
-                danmaku.endSession()
+                danmaku.endSession(); liveDanmakuProviderScopes.removeAll(); continuingDanmakuSelection = nil
                 liveHLSPreparationTask?.task.cancel()
                 liveHLSPreparationTask = nil
             }
@@ -5797,6 +6005,7 @@ final class AppState: ObservableObject {
     }
     private var audioErrorRevision: UInt64?
     private let environment: AppEnvironment?
+    private let sourceNetworkPreferences: SourceNetworkPreferences
     private let liveReferenceStore: SQLiteStore?
     private let liveCredentialStore: (any XtreamCredentialStoring)?
     private let playerRenderSurfaceGate = PlayerRenderSurfaceReadinessGate()
@@ -6130,7 +6339,7 @@ final class AppState: ObservableObject {
     let homeRuntimeActivity = HomeRuntimeActivity()
     var selectedHomeUsesAndroidRuntime: Bool {
         guard let key = selectedSiteKey else { return false }
-        return providers[key] is AndroidDexSpiderSiteProvider
+        return providers[key]?.usesAndroidBridge == true
     }
     private var androidHomeLoadTask: Task<SiteHome, Error>?
     private var androidHomeLoadTaskID: UUID?
@@ -6194,6 +6403,7 @@ final class AppState: ObservableObject {
     /// Retains only a CatPaw-owned Node proxy generation. TVBox, ordinary
     /// direct media and cloud bridge sessions never create this lease.
     private var activeNodePlaybackLease: NodeRuntimePlaybackLease?
+    private var nodePlaybackHostBinding: NodePlaybackHostOwner?
     private var livePlaybackNavigationContext: LivePlaybackNavigationContext?
     private var livePlaybackAttemptedIdentifiers = Set<String>()
     private var livePlaybackRecoveryTask: Task<Void, Never>?
@@ -6242,6 +6452,12 @@ final class AppState: ObservableObject {
     private var pendingNodePlaybackConfigurationFallback:
         PendingNodePlaybackConfigurationFallback?
     private var nodePlaybackRecoveryGate = NodePlaybackRecoveryGate()
+    private var longPlaybackRecoveryBudget = LongPlaybackRecoveryBudget()
+    private var longPlaybackRecoveryTask: Task<Void, Never>?
+    private var longPlaybackRecoveryID: UUID?
+    private var longPlaybackRecoveryContext: (ActivePlaybackContext, NodePlaybackRecoveryCheckpoint, UUID)?
+    private var preparedPlaybackNetworkMedia: (UUID, ResolvedMedia)?
+    private var resolvingPlaybackProvider: (UUID, SiteProvider)?
     private var dashPlaybackRecoveryBudget = DASHPlaybackRecoveryBudget()
     private var dashPlaybackRecoveryTask: Task<Void, Never>?
     private var dashPlaybackRecoveryID: UUID?
@@ -6263,14 +6479,40 @@ final class AppState: ObservableObject {
         let episodeID: String
         let index: PlayerEpisodeNavigationIndex
     }
+    private var sourceTimeshift: SourceTimeshiftPlaybackSession?
+    private var sourceTimeshiftHTTPClient: HTTPClient?
+    private var sourceTimeshiftTask: Task<SourceTimeshiftMedia, Error>?
+    private var sourceTimeshiftTicker: Task<Void, Never>?
+    private var sourceTimeshiftIsRestoring = false
+    #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+    private var sourceTimeshiftTestActions: SourceTimeshiftPlayerActions?
+    #endif
     @Published private(set) var playbackPresentationID = UUID()
     @Published private(set) var hasCurrentPlaybackStarted = false
+    @Published private(set) var rangeSeekTarget: TimeInterval?
+    private var rangeSeekOwner: UUID?
+    private var rangeSeekTask: Task<Void, Never>?
+    private var rangeSeekDeclined: UUID?
+
+    private func cancelRangeSeek() {
+        rangeSeekTask?.cancel()
+        rangeSeekTask = nil
+        rangeSeekOwner = nil
+        rangeSeekTarget = nil
+    }
+
     private var activePlayerRequestID: UUID {
         get { playbackSessions.requestID }
         set {
             let changed = playbackSessions.replaceRequest(with: newValue)
             playbackDisplaySleep.beginSession(newValue)
             if changed {
+                emptyAddressRequestID = nil
+                if rangeSeekOwner != newValue { cancelRangeSeek() }
+                rangeSeekDeclined = nil
+                cancelLongPlaybackRecovery()
+                preparedPlaybackNetworkMedia = nil
+                if sourceTimeshift?.requestID != newValue { clearSourceTimeshift() }
                 playerTrackSelections.reset(owner: newValue)
                 playerSubtitleState.update(enabled: false, trackID: nil)
                 playerSnapshotState.resetSeek()
@@ -6280,6 +6522,7 @@ final class AppState: ObservableObject {
                 hasCurrentPlaybackStarted = false
                 playerPresentedError = nil
                 playbackFailureSummary = nil
+                if let selection = danmaku.continuationSelection() { continuingDanmakuSelection = selection }
                 danmaku.endSession()
             }
         }
@@ -6331,11 +6574,33 @@ final class AppState: ObservableObject {
     private var shutdownTask: Task<Void, Never>?
     private var isShutdownRequested = false { didSet { if isShutdownRequested { livePreviews.interrupt() } } }
     private var hasCompletedShutdown = false
+    private var longRecoveryAfterWake: (ActivePlaybackContext, NodePlaybackRecoveryCheckpoint, UUID)?
     private var shouldResumeAfterWake = false
     private var isClosingPlayer: Bool { playbackSessions.isClosing }
     #if DEBUG || OKVIDEO_PERFORMANCE_TEST
     var playbackDiagnosticRecordsForTesting: [PlaybackDiagnostics.Record] { playbackDiagnostics.snapshot() }
     func startPlaybackEventsForTesting() { startPlayerEventLoop() }
+    var longRecoveryObserveForTesting: (() async -> LongPlaybackFailure)?
+    var longRecoveryLoadForTesting: ((LongPlaybackRecoveryAction, NodePlaybackRecoveryCheckpoint) async throws -> Void)?
+    func seedLongRecoveryForTesting(provider: SiteProvider, record: StoredConfiguration, position: Double, paused: Bool = false) {
+        let source = PlaySource(name: "Fixture", episodes: [.init(name: "Episode", url: "opaque-resource")])
+        let detail = VideoDetail(summary: VideoSummary(siteKey: provider.site.key, siteName: "Fixture",
+            videoID: "fixture", title: "Fixture"), playSources: [source])
+        let request = UUID(); playbackSessionID = request; activePlayerRequestID = request
+        activeConfigurationRecord = record; providers[provider.site.key] = provider
+        var media = ResolvedMedia(url: URL(string: "https://media.invalid/movie.mkv")!, headers: [:],
+            siteKey: provider.site.key, sourceName: source.name, episodeName: "Episode")
+        media.sourceRequestContext = .init(configurationID: record.id.uuidString.lowercased(), hosts: [], networkPolicy: .system)
+        activePlayback = ActivePlaybackContext(configurationID: record.id, detail: detail, source: source,
+            episode: source.episodes[0], media: media, requestID: request, provider: provider)
+        isPlayerPresented = true; hasCurrentPlaybackStarted = true
+        playerSnapshot = PlayerSnapshot(status: paused ? .paused : .playing, position: position, duration: 600)
+        nodePlaybackLastCheckpoint = (request, NodePlaybackRecoveryCheckpoint(position: position, paused: paused))
+    }
+    func failLongRecoveryForTesting() { handlePlayerEventFailure("fixture interruption", requestID: activePlayerRequestID, premature: true) }
+    func clearActivePlaybackDuringRecoveryForTesting() { activePlayback = nil }
+    var longRecoveryPendingForTesting: Bool { longPlaybackRecoveryTask != nil }
+    var preparedMediaForRecoveryForTesting: ResolvedMedia? { preparedPlaybackNetworkMedia?.1 }
     var dashRecoveryLoadForTesting: ((NodePlaybackRecoveryCheckpoint) async -> Void)?
     func seedBiliRecoveryForTesting(provider: SiteProvider, url: URL, position: Double, paused: Bool = false) {
         let source = PlaySource(name: "B站", episodes: [.init(name: "episode", url: "BV1et411i7iy@38210110")])
@@ -6526,6 +6791,7 @@ final class AppState: ObservableObject {
         initialProviders: [String: SiteProvider] = [:],
         liveReferenceStore: SQLiteStore? = nil,
         liveSourceLoader: LiveSourceLoader? = nil,
+        providerLiveSourceLoader: (@MainActor (StoredConfiguration, LiveConfiguration) async throws -> LoadedLiveSource)? = nil,
         configurationLoader: ConfigurationLoader? = nil,
         xtreamHTTPClient: (any HTTPClient)? = nil,
         runtimeStatusLoader: (@Sendable () async -> (AndroidRuntimeModeSnapshot, AndroidRuntimeStatus))? = nil,
@@ -6535,9 +6801,11 @@ final class AppState: ObservableObject {
         detailRequestTimeout: TimeInterval = 90,
         configurationRefreshTimeout: TimeInterval = 30,
         configurationActionTimeout: TimeInterval = 90,
-        searchPerformance: SearchPerformanceStore? = nil
+        searchPerformance: SearchPerformanceStore? = nil,
+        sourceNetworkPreferences: SourceNetworkPreferences = .init(defaults: .standard)
     ) {
         self.environment = environment
+        self.sourceNetworkPreferences = sourceNetworkPreferences
         self.searchPerformance = searchPerformance ?? SearchPerformanceStore(file: environment?.directories.applicationSupport
             .appendingPathComponent("Search/source-performance-v1.json"))
         self.tmdbRuntime = tmdbRuntime ?? .shared
@@ -6546,7 +6814,10 @@ final class AppState: ObservableObject {
         self.settingsConfigurationLoader = configurationLoader
         self.settingsLiveSourceLoader = liveSourceLoader ?? environment?.liveSourceLoader
         self.playerHardwareDecoding = environment?.player.rememberedHardwareDecoding ?? true
+        self.playerContentMode = environment?.player.rememberedViewport.contentMode ?? .fit
+        self.playerAspectRatio = environment?.player.rememberedViewport.aspectRatio
         self.configurationRefreshTimeout = configurationRefreshTimeout.isFinite ? min(120, max(0.001, configurationRefreshTimeout)) : 30
+        self.providerLiveSourceLoader = providerLiveSourceLoader
         self.configurationActionTimeout = configurationActionTimeout.isFinite ? min(600, max(0.001, configurationActionTimeout)) : 90
         self.detailRequestTimeout = detailRequestTimeout.isFinite ? min(600, max(0.001, detailRequestTimeout)) : 90
         self.playbackDisplaySleep = playbackDisplaySleep ?? PlaybackDisplaySleepController()
@@ -6921,9 +7192,15 @@ final class AppState: ObservableObject {
         )
     }
 
+    func configurationDepotTrail(for id: UUID) async throws -> [ConfigurationDepotSelection] {
+        guard let environment else { return [] }
+        return try await environment.database.configurationDepotTrail(id: id)
+    }
+
     func importConfigurationForSheet(
         source: ConfigurationSource,
         name: String?,
+        selectingDepot: ConfigurationLoader.DepotSelector? = nil,
         progress: (ConfigurationImportPhase) -> Void = { _ in },
         onCommitStarted: () -> Void
     ) async -> ImportOperationResult {
@@ -6966,11 +7243,13 @@ final class AppState: ObservableObject {
             let importedConfigurationID = UUID()
             let payload = try await loadConfigurationForImport(
                 source,
-                configurationID: importedConfigurationID
+                configurationID: importedConfigurationID,
+                selectingDepot: selectingDepot
             )
             try ensureConfigurationImportIsActive(operationID)
+            try ConfigurationValidator().validateUsable(payload.loaded.configuration, diagnostics: payload.loaded.diagnostics)
             let sourceDetails: (StoredConfigurationSourceKind, String?)
-            switch source {
+            switch payload.loaded.source {
             case .remote(let url):
                 sourceDetails = (.remote, url.absoluteString)
             case .localFile(let url):
@@ -6980,7 +7259,7 @@ final class AppState: ObservableObject {
             }
             let record = StoredConfiguration(
                 id: importedConfigurationID,
-                name: name?.nonEmpty ?? source.displayName,
+                name: name?.nonEmpty ?? payload.loaded.depotTrail.last?.childName ?? source.displayName,
                 sourceKind: sourceDetails.0,
                 sourceValue: sourceDetails.1,
                 baseURL: payload.loaded.baseURL,
@@ -6998,7 +7277,7 @@ final class AppState: ObservableObject {
             onCommitStarted()
             try ensureConfigurationImportIsActive(operationID)
             let committedConfigurations = try await environment.database
-                .commitImportedConfiguration(record)
+                .commitImportedConfiguration(record, depotTrail: payload.loaded.depotTrail)
 
             // SQLite commit is the operation's cancellation boundary. The
             // Sheet disables cancellation before this point, and the model
@@ -7048,7 +7327,8 @@ final class AppState: ObservableObject {
                 baseURL: payload.loaded.baseURL,
                 androidBridgeUnavailable: androidRuntimeStatus.phase
                     == .unavailable
-                    || androidRuntimeStatus.phase == .failed
+                    || androidRuntimeStatus.phase == .failed,
+                diagnostics: payload.loaded.diagnostics
             )
             return .success(summary)
         } catch is CancellationError {
@@ -7210,6 +7490,7 @@ final class AppState: ObservableObject {
             guard let database = self.environment?.database ?? self.liveReferenceStore else { return false }
             do {
                 let loaded = try await self.loadConfiguration(.remote(url))
+                try ConfigurationValidator().validateUsable(loaded.configuration, diagnostics: loaded.diagnostics)
                 guard self.isCurrentConfigurationRefresh(refreshSessionID, recordID: record.id) else { return false }
                 let change = ConfigurationPublicationChangePolicy.classify(
                     previous: record,
@@ -7217,18 +7498,23 @@ final class AppState: ObservableObject {
                     incomingBaseURL: loaded.baseURL,
                     usesNodeRuntime: NodeBundleRuntimeService.supports(url)
                 )
+                let refreshedSourceValue: String
+                if case .remote(let selectedURL) = loaded.source { refreshedSourceValue = selectedURL.absoluteString }
+                else { refreshedSourceValue = sourceValue }
                 let updated = StoredConfiguration(
                     id: record.id,
                     name: record.name,
                     sourceKind: record.sourceKind,
-                    sourceValue: sourceValue,
+                    sourceValue: refreshedSourceValue,
                     baseURL: loaded.baseURL,
                     rawData: loaded.rawData,
                     updatedAt: loaded.loadedAt,
                     isActive: true
                 )
                 self.isCommittingConfigurationRefresh = true
-                guard try await database.refreshActiveConfiguration(updated, expectedUpdatedAt: record.updatedAt),
+                let depotSource = loaded.diagnostics.contains(where: { $0.kind == .depotSelection })
+                    ? URL(string: refreshedSourceValue) : nil
+                guard try await database.refreshActiveConfiguration(updated, expectedUpdatedAt: record.updatedAt, resolvedDepotSource: depotSource, depotTrail: loaded.depotTrail),
                       self.isCurrentConfigurationRefresh(refreshSessionID, recordID: record.id) else { return false }
                 self.configurations = self.configurations.map { $0.id == record.id ? updated : $0 }
                 self.activeConfigurationRecord = updated
@@ -7494,7 +7780,7 @@ final class AppState: ObservableObject {
             // post-activation work and must never extend the visible switch.
             return PreparedConfigurationActivation(
                 record: record,
-                configuration: try ConfigurationParser().parse(record.rawData),
+                configuration: try ConfigurationParser().parseUsable(record.rawData),
                 nodeRuntimeEndpoint: nil,
                 nodeRuntimeSourceURL: sourceURL,
                 xtreamCredentials: nil
@@ -7631,13 +7917,15 @@ final class AppState: ObservableObject {
             return
         }
 
+        let networkContext = capturedRequestContext()
         var restoredValidatedCache = false
         do {
             let cached = try await environment.nodeBundleRuntime
                 .loadConfiguration(
                     from: sourceURL,
                     configurationID: recordID,
-                    startupStrategy: .cacheOnly
+                    startupStrategy: .cacheOnly,
+                    networkContext: try networkContext.get()
                 )
             try Task.checkCancellation()
             guard isCurrentPostActivationWork(
@@ -7672,7 +7960,8 @@ final class AppState: ObservableObject {
             let refreshed = try await environment.nodeBundleRuntime
                 .refreshConfiguration(
                     from: sourceURL,
-                    configurationID: recordID
+                    configurationID: recordID,
+                    networkContext: try networkContext.get()
                 )
             try Task.checkCancellation()
             guard isCurrentPostActivationWork(
@@ -8619,6 +8908,16 @@ final class AppState: ObservableObject {
         if refreshConfigurationIfNeeded {
             _ = await refreshActiveConfigurationIfNeeded()
         }
+        if webHomeDescriptor != nil, let contentIdentity = currentHomeContentIdentity {
+            cancelAndroidHomeLoad()
+            homeLoadSessionID = UUID()
+            isHomeLoading = false
+            homeLoadErrorMessage = nil
+            publishHomeContent(SiteHome(categories: [], recommendations: []), identity: contentIdentity)
+            homePresentationSelection = .empty
+            if forceHomeRefresh { webHomeReloadRevision &+= 1 }
+            return true
+        }
         guard let key = selectedSiteKey,
               let provider = providers[key],
               provider.capability != .unsupportedSpider,
@@ -8698,14 +8997,7 @@ final class AppState: ObservableObject {
         cancelAndroidHomeLoad()
         homeLoadSessionID = UUID()
         let sessionID = homeLoadSessionID
-        let activityID: UUID?
-        if provider is AndroidDexSpiderSiteProvider, let bridge = environment?.androidDexBridge {
-            activityID = homeRuntimeActivity.begin {
-                await bridge.startupStatusUpdates()
-            }
-        } else {
-            activityID = nil
-        }
+        var activityID: UUID?
         isHomeLoading = true
         homeLoadErrorIsLocalPluginCache = false
         defer {
@@ -8715,8 +9007,13 @@ final class AppState: ObservableObject {
             }
         }
         do {
+            try await provider.prepareScriptRuntime()
+            try Task.checkCancellation()
+            if provider.usesAndroidBridge, let bridge = environment?.androidDexBridge {
+                activityID = homeRuntimeActivity.begin { await bridge.startupStatusUpdates() }
+            }
             var loaded: SiteHome
-            if provider is AndroidDexSpiderSiteProvider {
+            if provider.usesAndroidBridge {
                 let taskID = UUID()
                 let task = Task { try await provider.home() }
                 androidHomeLoadTask = task
@@ -8768,6 +9065,15 @@ final class AppState: ObservableObject {
             guard didApplyPresentation else { return false }
             captureHomeBrowsingSnapshotIfValid()
             return true
+        } catch let authorization as NodeWebAuthorizationRequired {
+            guard HomeLoadResultPolicy.shouldAccept(
+                requestSessionID: sessionID, currentSessionID: homeLoadSessionID,
+                requestedSiteKey: key, currentSiteKey: selectedSiteKey,
+                requestedIdentity: contentIdentity, currentIdentity: currentHomeContentIdentity
+            ) else { return false }
+            homeLoadErrorMessage = authorization.localizedDescription
+            presentNodeConfiguration(authorization, pending: .home(identity: contentIdentity))
+            return false
         } catch is CancellationError {
             guard HomeLoadResultPolicy.shouldAccept(
                 requestSessionID: sessionID, currentSessionID: homeLoadSessionID,
@@ -8790,6 +9096,10 @@ final class AppState: ObservableObject {
             homeLoadErrorMessage = shouldPresent
                 ? localizedRuntimeErrorMessage(error)
                 : nil
+            if shouldPresent {
+                let diagnostic = ProviderFailureDiagnostic(error)
+                homeFailureDetails = "home · \(diagnostic.code.rawValue)\nrequest: \(sessionID.uuidString)\nsite: \(LogRedactor.text(key))\n" + diagnostic.detail
+            } else { homeFailureDetails = nil }
             homeLoadErrorIsLocalPluginCache = shouldPresent
                 && error is AndroidDexJarCacheFailure
             if let activityID, shouldPresent {
@@ -8891,7 +9201,7 @@ final class AppState: ObservableObject {
             detailLoadState = .failed(L10n.string("provider.unavailable.history-preserved", fallback: "Provider %@ is unavailable in the current configuration. The record will be preserved.", summary.siteKey))
             return
         }
-        if summary.action?.nonEmpty != nil || (provider.capability == .javaDexSpider
+        if summary.action?.nonEmpty != nil || (provider.usesAndroidBridge
             && AndroidDexSpiderSiteProvider.isPanConfigurationAPI(provider.site.api)) {
             await performHomeAction(SiteActionItem(summary: summary))
             return
@@ -9093,7 +9403,7 @@ final class AppState: ObservableObject {
                 detailLoadState = .failed(L10n.string("detail.search-returned", fallback: "This provider returned a search suggestion instead of details. Retry or continue searching."))
             case .action(let result):
                 performanceTrace.finishRequest(outcome: "action")
-                if provider.capability == .javaDexSpider {
+                if provider.usesAndroidBridge {
                     detailRouteSummary = nil
                     selectedDetail = nil
                     detailRequestSummary = nil
@@ -9152,10 +9462,12 @@ final class AppState: ObservableObject {
             pendingDetailSummary = nil
             let failure = userFacingError(for: error,
                 title: L10n.string("detail.load.failed", fallback: "Details Failed to Load"))
-            if provider.capability == .javaDexSpider, detailRouteSummary == nil {
+            if provider.usesAndroidBridge, detailRouteSummary == nil {
                 presentedError = failure
             }
             detailLoadState = .failed(failure.message)
+            let diagnostic = ProviderFailureDiagnostic(error)
+            detailFailureDetails = "detail · \(diagnostic.code.rawValue)\nrequest: \(sessionID.uuidString)\nsite: \(LogRedactor.text(summary.siteKey))\n" + diagnostic.detail
         }
     }
 
@@ -9274,7 +9586,9 @@ final class AppState: ObservableObject {
     }
 
     func performHomeAction(_ item: SiteActionItem) async {
-        guard let provider = providers[item.siteKey], provider.capability == .javaDexSpider,
+        do { try await providers[item.siteKey]?.prepareScriptRuntime() }
+        catch { show(error, title: item.title); return }
+        guard let provider = providers[item.siteKey], provider.usesAndroidBridge,
               case .providerSelection = item.resolvedRoute else {
             await performHomeActionRequest(item)
             return
@@ -9310,17 +9624,17 @@ final class AppState: ObservableObject {
             break
         }
         let actionStatusGeneration = beginSiteActionStatusSession()
-        let refreshTarget = provider.capability == .javaDexSpider
+        let refreshTarget = provider.usesAndroidBridge
             ? pendingTVBoxConfigurationAction?.refreshTarget : nil
         let operation = PendingCloudOperation.homeAction(item)
-        if provider.capability == .javaDexSpider {
+        if provider.usesAndroidBridge {
             await supersedeConfigurationInteractionIfNeeded()
             guard !Task.isCancelled, siteActionStatusGeneration == actionStatusGeneration else {
                 return
             }
         }
         let interactionID: UUID?
-        if provider.capability == .javaDexSpider {
+        if provider.usesAndroidBridge {
             guard let begunInteractionID = beginConfigurationInteraction(
                 title: item.title,
                 siteKey: item.siteKey,
@@ -9347,7 +9661,7 @@ final class AppState: ObservableObject {
         do {
             let selection: SiteSelectionResult
             if let interactionID,
-               let provider = provider as? AndroidDexSpiderSiteProvider {
+               let provider = provider.androidBridgeProvider {
                 selection = try await provider.select(
                     action: item,
                     interactionID: interactionID
@@ -9768,7 +10082,9 @@ final class AppState: ObservableObject {
         _ action: String, title: String, provider: SiteProvider, tag: String? = nil,
         configurationSelectionText: String? = nil
     ) async {
-        guard provider.capability == .javaDexSpider else {
+        do { try await provider.prepareScriptRuntime() }
+        catch { show(error, title: title); return }
+        guard provider.usesAndroidBridge else {
             await performSiteActionRequest(action, title: title, provider: provider, tag: tag,
                 configurationSelectionText: configurationSelectionText)
             return
@@ -9789,7 +10105,7 @@ final class AppState: ObservableObject {
     ) async {
         detailResponseCache.invalidate()
         let actionStatusGeneration = beginSiteActionStatusSession()
-        let refreshTarget = provider.capability == .javaDexSpider
+        let refreshTarget = provider.usesAndroidBridge
             ? pendingTVBoxConfigurationAction?.refreshTarget : nil
         let effectiveTag: String? = tag?.nonEmpty ?? {
             guard MyDriveGuardActionContract.supportsAccountAuthorization(
@@ -9804,14 +10120,14 @@ final class AppState: ObservableObject {
             title: title,
             tag: effectiveTag
         )
-        if provider.capability == .javaDexSpider {
+        if provider.usesAndroidBridge {
             await supersedeConfigurationInteractionIfNeeded()
             guard !Task.isCancelled, siteActionStatusGeneration == actionStatusGeneration else {
                 return
             }
         }
         let interactionID: UUID?
-        if provider.capability == .javaDexSpider {
+        if provider.usesAndroidBridge {
             guard let begunInteractionID = beginConfigurationInteraction(
                 title: title,
                 siteKey: provider.site.key,
@@ -9839,7 +10155,7 @@ final class AppState: ObservableObject {
         do {
             let result: JSONValue
             if let interactionID,
-               let provider = provider as? AndroidDexSpiderSiteProvider {
+               let provider = provider.androidBridgeProvider {
                 result = try await provider.action(
                     action,
                     interactionID: interactionID,
@@ -10462,6 +10778,12 @@ final class AppState: ObservableObject {
             preferredProviderID: authorization.preferredProviderID,
             transport: authorization.transport,
             completionMode: authorization.completionMode,
+            providerWebRequest: authorization.providerWebRequest,
+            webProfileKey: authorization.webProfileKey
+                ?? providers[pending.sourceIdentity.siteKey]?.site.extra["okNodeProfileIdentity"]?.stringValue
+                ?? NodeWebProfile.storageKey([pending.sourceIdentity.configurationID.uuidString,
+                    pending.sourceIdentity.siteKey, authorization.websiteURL.absoluteString]),
+            webSourceRevision: activeConfigurationRecord.flatMap(NodeConfigurationSemanticRevision.make),
             challenge: authorization.challenge,
             presentationTarget: ConfigurationPresentationTargetPolicy
                 .resolvedTarget(
@@ -10525,6 +10847,21 @@ final class AppState: ObservableObject {
         nodeWebPresentation = presentation
     }
 
+    func nodeWebCookiesCompleted(presentationID: UUID) async {
+        guard var presentation = nodeWebPresentation, presentation.id == presentationID,
+              presentation.completionMode == .providerCookies,
+              presentation.sourceIdentity.configurationID == activeConfigurationRecord?.id,
+              presentation.webSourceRevision == activeConfigurationRecord.flatMap(NodeConfigurationSemanticRevision.make),
+              presentation.webProfileKey == providers[presentation.sourceIdentity.siteKey]?.site.extra["okNodeProfileIdentity"]?.stringValue,
+              pendingNodeOperation?.sourceIdentity == presentation.sourceIdentity else { return }
+        presentation.lifecycleState = .saved
+        presentation.status = "网页登录状态已更新。"
+        nodeWebPresentation = presentation
+        if presentation.allowsAutomaticRetry {
+            await completeNodeConfigurationAndRetry(automatically: true)
+        }
+    }
+
     func cancelNodeConfiguration() {
         let challengeID = nodeWebPresentation?.challengeID
         nodeAuthorizationCompletionTask?.cancel()
@@ -10568,7 +10905,8 @@ final class AppState: ObservableObject {
             ? L10n.string("cloud.authorization.resuming", fallback: "Authorization complete. Resuming playback…")
             : L10n.string("cloud.authorization.refreshing", fallback: "Refreshing authorization and resolving the current content again…")
         nodeWebPresentation = presentation
-        if activeConfigurationUsesNodeRuntime && !configurationAlreadyRefreshed {
+        if activeConfigurationUsesNodeRuntime && !configurationAlreadyRefreshed
+            && presentation.providerWebRequest == nil {
             // Configuration/login pages can add dynamic AList mounts or alter
             // the enabled site list. Re-read the local CatPawOpen catalogue
             // before deciding whether the original operation still exists.
@@ -10612,6 +10950,8 @@ final class AppState: ObservableObject {
         pendingNodeOperation = nil
         nodeWebPresentation = nil
         switch pending {
+        case .home:
+            await loadSelectedSiteHome(refreshConfigurationIfNeeded: false, forceHomeRefresh: true)
         case .category(_, let siteKey, let id, let page, let filters):
             guard siteKey == identity.siteKey else { return }
             await loadCategory(id: id, page: page, filters: filters)
@@ -10782,7 +11122,7 @@ final class AppState: ObservableObject {
         for provider: SiteProvider,
         sourceIdentity: HomeContentIdentity?
     ) -> String? {
-        if let android = provider as? AndroidDexSpiderSiteProvider,
+        if let android = provider.androidBridgeProvider,
            let owner = android.cloudAccountScopeID {
             return owner
         }
@@ -11260,7 +11600,7 @@ final class AppState: ObservableObject {
                 ? L10n.string("cloud.android.complete-and-refresh", fallback: "Complete the action in the native Android interface, then select Finish and Refresh.")
                 : L10n.string("cloud.android.complete", fallback: "Complete the action in the native Android interface")
         } else {
-            status = L10n.string("cloud.android.waiting", fallback: "Waiting for the provider to create the Android action interface…")
+            status = state.pendingInterfaceStatus
         }
         let updated = CloudAuthorizationPrompt(
             id: previous?.id ?? UUID(),
@@ -11545,9 +11885,9 @@ final class AppState: ObservableObject {
     }
 
     func typeCloudAuthorizationSurfaceText(
-        frame: AndroidActionSurfaceFrame
+        frame: AndroidActionSurfaceFrame, pastedText: String? = nil
     ) async {
-        let text = cloudAuthorizationInput
+        let text = pastedText ?? cloudAuthorizationInput
         guard let context = cloudAuthorizationContext,
               isCurrentCloudAuthorizationContext(context),
               !text.isEmpty,
@@ -11563,7 +11903,7 @@ final class AppState: ObservableObject {
         do {
             try await bridge.typeActionSurface(frame: frame, text: text)
             guard isCurrentCloudAuthorizationContext(context) else { return }
-            cloudAuthorizationInput = ""
+            if pastedText == nil { cloudAuthorizationInput = "" }
             lastCloudAuthorizationSurfaceCaptureAt = nil
             await refreshCloudAuthorization()
         } catch {
@@ -11571,7 +11911,7 @@ final class AppState: ObservableObject {
                   !AsyncCancellationPolicy.isCancellation(error) else {
                 return
             }
-            await refreshCloudAuthorization()
+            cloudAuthorizationPrompt?.status = localizedRuntimeErrorMessage(error)
         }
     }
 
@@ -11638,6 +11978,11 @@ final class AppState: ObservableObject {
                         await self.updateCloudAuthorizationPrompt(state)
                         continue
                     }
+                    if state.phase == ConfigurationInteraction.Phase.invoking.rawValue,
+                       !context.hasObservedPrompt {
+                        await self.updateCloudAuthorizationPrompt(state)
+                        continue
+                    }
                     await self.updateCloudAuthorizationSurfaceFrame(
                         for: state,
                         context: context
@@ -11647,9 +11992,7 @@ final class AppState: ObservableObject {
                         prompt.lifecyclePhase = state.workerReturned == true
                             ? .presenting
                             : .processing
-                        prompt.status = state.workerReturned == true
-                            ? L10n.string("cloud.android.method-returned", fallback: "The provider method returned. After confirming the Android action is complete, select Finish and Refresh.")
-                            : L10n.string("cloud.android.interface-waiting", fallback: "The Android action interface is temporarily hidden while the provider processes the request…")
+                        prompt.status = state.pendingInterfaceStatus
                         prompt.allowsCompletionConfirmation =
                             context.operation.pendingPlayback == nil
                                 && context.hasObservedPrompt
@@ -11704,8 +12047,7 @@ final class AppState: ObservableObject {
         if case .playback(let pending) = context.operation,
            let providerResult,
            providerResult != .null {
-            guard let provider = providers[context.sourceIdentity.siteKey]
-                as? AndroidDexSpiderSiteProvider else {
+            guard let provider = providers[context.sourceIdentity.siteKey]?.androidBridgeProvider else {
                 failConfigurationInteraction(
                     context.operationID,
                     message: L10n.string("player.provider-changed", fallback: "The provider associated with the playback result changed. Try again.")
@@ -11816,7 +12158,7 @@ final class AppState: ObservableObject {
         case .detail(let summary):
             guard summary.siteKey == context.sourceIdentity.siteKey else { return }
             if context.providerHandle != nil,
-               let provider = providers[summary.siteKey] as? AndroidDexSpiderSiteProvider {
+               let provider = providers[summary.siteKey]?.androidBridgeProvider {
                 // The original worker is authoritative for scoped TVBox UI.
                 // Configuration completion never replays its side effects.
                 switch provider.selectionAfterInteraction(providerResult ?? .null, summary: summary) {
@@ -11864,13 +12206,16 @@ final class AppState: ObservableObject {
     static func shouldWaitForCloudAuthorization(
         capability: SiteCapability
     ) -> Bool {
-        capability == .javaDexSpider
+        capability == .javaDexSpider || capability == .pythonSpider
     }
 
     /// Mirrors FongMi's `Result.getMsg()`/`Notify.show` boundary: an explicit
     /// message may become transient feedback, while null, an empty string, or
     /// an object without a message is a normal silent action completion.
     static func siteActionMessage(_ value: JSONValue) -> String? {
+        if value.objectValue?["__okvideoUnconfirmedAction"] == .bool(true) {
+            return L10n.string("configuration.action.unconfirmed", fallback: "No settings window or result was received. Check the current setting before retrying.")
+        }
         switch value {
         case .object(let object):
             for key in ["msg", "message", "error", "errMsg"] {
@@ -12032,6 +12377,8 @@ final class AppState: ObservableObject {
         let isRecoveringSameRequest = isSameRequest
             && historyPlaybackLoadingID == item.id
             && isCurrentHistoryPreparation(historyPlaybackPreparationID)
+            && playbackResolutionState != .failed
+            && playbackResolutionState != .exhausted
         let isShowingSameRequest = isSameRequest
             && isPlayerPresented
             && playbackResolutionState != .failed
@@ -12157,8 +12504,14 @@ final class AppState: ObservableObject {
         playbackResolutionState = .restoringHistory
         historyPlaybackTask?.cancel()
         historyPlaybackTask = Task { @MainActor [weak self] in
-            guard let self,
-                  self.isCurrentHistoryPreparation(preparationID) else { return }
+            guard let self else { return }
+            defer {
+                if self.historyPlaybackPreparationID == preparationID {
+                    self.historyPlaybackLoadingID = nil
+                    self.historyPlaybackTask = nil
+                }
+            }
+            guard self.isCurrentHistoryPreparation(preparationID) else { return }
             await self.startPlayback(
                 detail: choice.detail,
                 source: choice.source,
@@ -12373,7 +12726,9 @@ final class AppState: ObservableObject {
                         episode: selection.episode,
                         origin: .history(item),
                         continuingRequestID: preparationID,
-                        windowActivation: .preserveFocus
+                        windowActivation: .preserveFocus,
+                        selectionRequest: provider.usesAndroidBridge && item.playbackReference?.originalResource?.validated != nil
+                            ? .restoredEpisode : .standard
                     )
                     return
                 }
@@ -12425,7 +12780,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        let persistedEpisodeReference = provider.capability == .javaDexSpider
+        let persistedEpisodeReference = provider.usesAndroidBridge
             || provider is NodeHTTPSpiderSiteProvider
             ? nil
             : item.episodeReference?.nonEmpty.flatMap {
@@ -12638,6 +12993,10 @@ final class AppState: ObservableObject {
         guard isCurrentHistoryPreparation(owningPreparationID) else {
             return false
         }
+        guard activeConfigurationRecord?.id == owningConfigurationID,
+              let captured = try? capturedRequestContext().get() else { return false }
+        var media = replay.media
+        media.sourceRequestContext = captured
         let sessionID = prepareHistoryPlaybackShell(
             item,
             siteName: replay.detail.summary.siteName,
@@ -12659,7 +13018,7 @@ final class AppState: ObservableObject {
             // Admission to this cache requires an explicit immutable-resource
             // contract (or a local file). Mutable cloud sessions refresh below.
             try await loadResolvedPlayback(
-                replay.media,
+                media,
                 detail: replay.detail,
                 source: replay.source,
                 episode: replay.episode,
@@ -12695,9 +13054,12 @@ final class AppState: ObservableObject {
               ) else {
             return false
         }
-        let probe = DefaultMediaProbe(
-            httpClient: configuredHTTPClient(environment: environment)
-        )
+        guard activeConfigurationRecord?.id == owningConfigurationID,
+              let captured = try? capturedRequestContext().get() else { return false }
+        var media = replay.media
+        media.sourceRequestContext = captured
+        let probe = DefaultMediaProbe(httpClient: sourceHTTPClient(base: environment.httpClient,
+            environment: environment, context: .success(captured)))
         guard (try? await probe.validate(
             url: replay.media.url,
             headers: replay.media.headers
@@ -12729,7 +13091,7 @@ final class AppState: ObservableObject {
             guard isCurrentHistoryPreparation(owningPreparationID),
                   playbackSessionID == sessionID else { return false }
             try await loadResolvedPlayback(
-                replay.media,
+                media,
                 detail: replay.detail,
                 source: replay.source,
                 episode: replay.episode,
@@ -12816,6 +13178,7 @@ final class AppState: ObservableObject {
     }
 
     func dismissDetail(restoringSearch: Bool = true) {
+        webHomePlaybackTask?.cancel(); webHomePlaybackTask = nil
         tmdbDetailModel.cancel()
         favoriteOpenGeneration = UUID(); favoriteOpenTask?.cancel(); favoriteLoadingID = nil
         detailFavoriteExpectation = nil
@@ -13339,6 +13702,8 @@ final class AppState: ObservableObject {
             navigateBackHomeSearch()
         } else if selectedSection != .home {
             selectSection(.home)
+        } else if webHomeDescriptor != nil {
+            webHomeBackRevision &+= 1
         }
     }
 
@@ -13729,8 +14094,12 @@ final class AppState: ObservableObject {
         recoveryCheckpoint: NodePlaybackRecoveryCheckpoint? = nil,
         isAutomaticRecovery: Bool = false,
         recoveryRequestID: UUID? = nil,
-        diagnosticRetryFrom: UUID? = nil
+        diagnosticRetryFrom: UUID? = nil,
+        selectionRequest: PlaybackSelectionRequest = .standard
     ) async {
+        let recoveryReference = isAutomaticRecovery ? activePlayback?.providerResourceReference : nil
+        let playbackNetworkContext: Result<ConfigurationRequestContext?, Error> = isAutomaticRecovery
+            ? .success(activePlayback?.media.sourceRequestContext) : capturedRequestContext()
         if let automaticAdvanceRequestID {
             guard automaticEpisodeAdvanceController.owns(
                 requestID: automaticAdvanceRequestID
@@ -13743,7 +14112,7 @@ final class AppState: ObservableObject {
         guard !isShutdownRequested,
               let environment,
               let activeConfigurationID = activeConfigurationRecord?.id,
-              let provider = providers[detail.summary.siteKey] else { return }
+              let provider = (isAutomaticRecovery ? activePlayback?.provider : nil) ?? providers[detail.summary.siteKey] else { return }
         guard let playbackConfigurationID = PlaybackConfigurationOwnershipPolicy
             .capturedConfigurationID(
                 requested: requestedConfigurationID,
@@ -13762,6 +14131,7 @@ final class AppState: ObservableObject {
             return
         }
         if continuingRequestID == nil {
+            cancelLongPlaybackRecovery()
             dashPlaybackRecoveryTask?.cancel()
             dashPlaybackRecoveryTask = nil
             dashPlaybackRecoveryID = nil
@@ -13836,6 +14206,7 @@ final class AppState: ObservableObject {
         // requests and result clustering compete with the player's cold-start
         // proxy traffic. Keep the accumulated results for a fast return.
         let sessionID = continuingRequestID ?? UUID()
+        resolvingPlaybackProvider = (sessionID, provider)
         historyRelinkResumeIssue = nil
         let nodeTransferContext = transferPlaybackContext(for: sessionID)
         playbackRequestsResolving.insert(sessionID)
@@ -13952,9 +14323,9 @@ final class AppState: ObservableObject {
             guard detail.playSources.contains(where: { $0.id == source.id }) else {
                 throw AppError.playback(L10n.string("player.stream.not-in-details", fallback: "The current stream is not present in the detail data"))
             }
-            let httpClient = configuredHTTPClient(environment: environment)
+            let httpClient = sourceHTTPClient(base: environment.httpClient, environment: environment, context: playbackNetworkContext)
             let resolver = PlaybackResolver(
-                parseExecutor: AppParseExecutor(httpClient: httpClient),
+                parseExecutor: configuredParseExecutor(httpClient: httpClient, site: provider.site, environment: environment, requestContext: playbackNetworkContext),
                 mediaProbe: DefaultMediaProbe(httpClient: httpClient)
             )
             var failures: [String] = []
@@ -13964,7 +14335,7 @@ final class AppState: ObservableObject {
             // Fresh detail (including an explicit recovery choice) owns the
             // current resource; an old history locator must not overwrite it.
             var currentProviderReference = Self.acceptedProviderResourceReference(
-                episode.providerResourceReference,
+                recoveryReference ?? episode.providerResourceReference,
                 provider: provider
             ) ?? (origin.isRelink ? nil : Self.acceptedHistoryProviderReference(
                 from: origin.historyRecord,
@@ -13981,12 +14352,20 @@ final class AppState: ObservableObject {
             let refreshFirst = origin.isHistory
                 && authoritativePlaybackResult == nil
                 && (currentProviderReference != nil
-                    || provider is AndroidDexSpiderSiteProvider
+                    || provider.usesAndroidBridge
                     || provider is NodeHTTPSpiderSiteProvider)
             let isQuarkPlayback = provider is NodeHTTPSpiderSiteProvider
                 && CatPawCloudProvider.resolve(flag: source.name) == .quark
-            let refreshAttempts = isAutomaticRecovery ? [true]
-                : refreshFirst ? [true] : [false, true]
+            let refreshSelectedFile = selectionRequest == .refreshSelection && provider.usesAndroidBridge && !origin.isHistory
+            let refreshAttempts: [Bool]
+            if selectionRequest == .selectedEpisode || selectionRequest == .restoredEpisode {
+                // Request playerContent once for the live selection or the exact file
+                // just matched in a freshly fetched history detail.
+                // A later user retry can refresh detail if this locator has expired.
+                refreshAttempts = [false]
+            } else {
+                refreshAttempts = isAutomaticRecovery || refreshSelectedFile || refreshFirst ? [true] : [false, true]
+            }
 
             for (targetIndex, isRefreshAttempt) in refreshAttempts.enumerated() {
                 try Task.checkCancellation()
@@ -14007,7 +14386,7 @@ final class AppState: ObservableObject {
                     refreshedPlaybackResult = targetIndex == 0
                         ? authoritativePlaybackResult
                         : nil
-                } else if !origin.isHistory && !isQuarkPlayback {
+                } else if !refreshSelectedFile && !origin.isHistory && !isQuarkPlayback && !(isAutomaticRecovery && currentProviderReference != nil) {
                     // Ordinary playback already owns an exact detail, flag and
                     // episode URL selected by the user. Retry playerContent
                     // once with that same tuple so a transient cloud dlink can
@@ -14025,32 +14404,42 @@ final class AppState: ObservableObject {
                     // rebuilt. Repeating player() with the old episode value
                     // is not a refresh.
                     do {
-                        let refreshRequest = Self.historyPlaybackRefreshRequest(detail: detail,
-                            source: source, episode: episode, providerReference: currentProviderReference, origin: origin)
-                        let refreshed: RefreshedSitePlayback
-                        if let androidProvider = provider
-                            as? AndroidDexSpiderSiteProvider {
-                            refreshed = try await androidProvider
-                                .refreshPlayback(refreshRequest)
-                        } else if let nodeProvider = provider
-                            as? NodeHTTPSpiderSiteProvider {
-                            refreshed = try await nodeProvider.refreshPlayback(
-                                refreshRequest,
-                                transferContext: nodeTransferContext
-                            )
+                        if refreshSelectedFile {
+                            let latest = try await provider.detail(id: detail.detailRequestID ?? detail.summary.videoID)
+                            guard let selected = Self.sameFileForUserRetry(in: latest, original: detail, source: source, episode: episode) else {
+                                throw AppError.playback(L10n.string("player.retry.file-changed", fallback: "This file could not be identified on the original stream. Select it again in the episode list."))
+                            }
+                            candidateDetail = latest
+                            candidateSource = selected.0
+                            candidateEpisode = selected.1
+                            refreshedPlaybackResult = nil
                         } else {
-                            refreshed = try await provider.refreshPlayback(
-                                refreshRequest
-                            )
+                            let refreshRequest = Self.historyPlaybackRefreshRequest(detail: detail,
+                                source: source, episode: episode, providerReference: currentProviderReference, origin: origin)
+                            let refreshed: RefreshedSitePlayback
+                            if let androidProvider = provider.androidBridgeProvider {
+                                refreshed = try await androidProvider
+                                    .refreshPlayback(refreshRequest)
+                            } else if let nodeProvider = provider
+                                as? NodeHTTPSpiderSiteProvider {
+                                refreshed = try await nodeProvider.refreshPlayback(
+                                    refreshRequest,
+                                    transferContext: nodeTransferContext
+                                )
+                            } else {
+                                refreshed = try await provider.refreshPlayback(
+                                    refreshRequest
+                                )
+                            }
+                            if let historyRecord = origin.historyRecord,
+                               !Self.historyContentMatches(refreshed.detail, record: historyRecord) {
+                                throw AppError.playback("刷新后的影片与历史记录不一致，请重新选择播放内容")
+                            }
+                            candidateDetail = refreshed.detail
+                            candidateSource = refreshed.source
+                            candidateEpisode = refreshed.episode
+                            refreshedPlaybackResult = refreshed.playbackResult
                         }
-                        if let historyRecord = origin.historyRecord,
-                           !Self.historyContentMatches(refreshed.detail, record: historyRecord) {
-                            throw AppError.playback("刷新后的影片与历史记录不一致，请重新选择播放内容")
-                        }
-                        candidateDetail = refreshed.detail
-                        candidateSource = refreshed.source
-                        candidateEpisode = refreshed.episode
-                        refreshedPlaybackResult = refreshed.playbackResult
                     } catch let authorization as NodeWebAuthorizationRequired {
                         guard let identity = activeSourceIdentity(
                             for: detail.summary.siteKey
@@ -14110,14 +14499,26 @@ final class AppState: ObservableObject {
                         )
                         return
                     } catch {
+                        guard playbackSessionID == sessionID, !AsyncCancellationPolicy.isCancellation(error) else { throw CancellationError() }
                         playbackDiagnostics.record(requestID: sessionID, stage: .failed, failure: .classify(error))
-            let message = localizedRuntimeErrorMessage(error)
+                        let message = localizedRuntimeErrorMessage(error)
                         failures.append(L10n.string("player.details.refresh.failed", fallback: "Failed to refresh playback details: %@", message))
                         playbackFailureSummary = message
                         continue
                     }
                 }
 
+                try Task.checkCancellation()
+                guard playbackSessionID == sessionID else { return }
+                // A detail refresh can rotate the episode locator. Keep precisely
+                // the selection used below if a subsequent manual retry is needed.
+                if provider.usesAndroidBridge, var pending = pendingPlayback, pending.requestID == sessionID {
+                    pending.detail = candidateDetail
+                    pending.source = candidateSource
+                    pending.episode = candidateEpisode
+                    pending.canReplaySelectedFile = selectionRequest != .selectedEpisode
+                    pendingPlayback = pending
+                }
                 currentPlaybackAttempt = PlaybackAttempt(
                     siteName: candidateDetail.summary.siteName,
                     sourceName: candidateSource.name,
@@ -14140,7 +14541,7 @@ final class AppState: ObservableObject {
                             flag: candidateSource.name,
                             episodeURL: candidateEpisode.url,
                             sessionID: sessionID,
-                            refreshPlayback: isRefreshAttempt || isAutomaticRecovery || recoveryCheckpoint != nil,
+                            refreshPlayback: selectionRequest != .standard || isRefreshAttempt || isAutomaticRecovery || recoveryCheckpoint != nil,
                             transferContext: nodeTransferContext
                         )
                     }
@@ -14330,7 +14731,7 @@ final class AppState: ObservableObject {
                     )
                 )
                 let providerReferenceForAttempt = currentProviderReference
-                let remainingAttempts = isQuarkPlayback ? 1 : max(1, 8 - completedAttempts)
+                let remainingAttempts = isQuarkPlayback || isAutomaticRecovery ? 1 : max(1, 8 - completedAttempts)
                 var attemptsInCandidate = 0
                 var candidateFailure: String?
                 var candidatePreparationIssue: PlaybackPreparationIssue?
@@ -14351,11 +14752,13 @@ final class AppState: ObservableObject {
                         // but overlaps player preparation and URL resolution.
                         // Preserve the hard boundary before loadfile so poster
                         // work cannot compete with first-frame decode.
-                        if provider.capability != .javaDexSpider {
+                        if !provider.usesAndroidBridge {
                             await imageQuiesceTask.value
                         }
+                        var scopedMedia = media
+                        scopedMedia.sourceRequestContext = try playbackNetworkContext.get()
                         try await self.loadResolvedPlayback(
-                            media,
+                            scopedMedia,
                             detail: attemptContext.detail,
                             source: attemptContext.source,
                             episode: attemptContext.episode,
@@ -14373,6 +14776,10 @@ final class AppState: ObservableObject {
                     }
                     switch event {
                     case .preparationIssue(let issue):
+                        if issue == .emptyAddress {
+                            await finishProviderPlaybackFailure(.emptyAddress, requestID: sessionID, provider: provider)
+                            return
+                        }
                         candidatePreparationIssue = issue
                         playbackPreparationIssue = issue
                         playbackOriginalPageURL = issue == .missingParser
@@ -14560,11 +14967,12 @@ final class AppState: ObservableObject {
         refreshPlayback: Bool,
         transferContext: NodeTransferPlaybackContext
     ) async throws -> SitePlaybackResult {
+        try await provider.prepareScriptRuntime()
         try Task.checkCancellation()
         guard playbackSessionID == sessionID else {
             throw CancellationError()
         }
-        if let androidProvider = provider as? AndroidDexSpiderSiteProvider {
+        if let androidProvider = provider.androidBridgeProvider {
             return try await androidProvider.player(
                 flag: flag,
                 episodeURL: episodeURL,
@@ -14572,6 +14980,13 @@ final class AppState: ObservableObject {
             )
         }
         if let nodeProvider = provider as? NodeHTTPSpiderSiteProvider {
+            // Update on the main actor before crossing to the runtime actor.
+            // Reordered registrations all dispatch through this same current
+            // binding; a suspended older request cannot restore an old owner.
+            nodePlaybackHostBinding = nodePlaybackHostOwner(provider: nodeProvider, context: transferContext)
+            await environment?.nodeBundleRuntime.setNativePlaybackHandler(nodePlaybackHostHandler())
+            try Task.checkCancellation()
+            guard playbackSessionID == sessionID else { throw CancellationError() }
             return try await nodeProvider.player(
                 flag: flag,
                 episodeURL: episodeURL,
@@ -14582,6 +14997,77 @@ final class AppState: ObservableObject {
             flag: flag,
             episodeURL: episodeURL
         )
+    }
+
+    private func nodePlaybackHostHandler() -> NodePlaybackHost.Handler {
+        { [weak self] action, options, profile in
+            await self?.dispatchNodePlaybackHost(action: action, options: options, profileKey: profile)
+                ?? NodePlaybackHost.failure
+        }
+    }
+
+    private func dispatchNodePlaybackHost(action: String, options: JSONValue, profileKey: String) -> JSONValue {
+        guard let owner = nodePlaybackHostBinding else { return NodePlaybackHost.failure }
+        return nodePlaybackHostResponse(action: action, options: options, profileKey: profileKey, owner: owner)
+    }
+
+    private func nodePlaybackHostOwner(provider: NodeHTTPSpiderSiteProvider,
+                                       context: NodeTransferPlaybackContext) -> NodePlaybackHostOwner? {
+        guard let record = activeConfigurationRecord,
+              let revision = NodeConfigurationSemanticRevision.make(record: record),
+              let profile = provider.site.extra["okNodeProfileIdentity"]?.stringValue,
+              let module = provider.nativePlaybackModulePath else { return nil }
+        return NodePlaybackHostOwner(request: context, configurationID: record.id,
+            semanticRevision: revision, profileKey: profile, siteKey: provider.site.key,
+            siteIdentity: provider.site.extra["okNodeSiteIdentity"]?.stringValue, modulePath: module)
+    }
+
+    func nodePlaybackHostResponse(action: String, options: JSONValue, profileKey: String,
+                                  owner: NodePlaybackHostOwner) -> JSONValue {
+        guard !isShutdownRequested, !isClosingPlayer,
+              owner.accepts(options: options, profileKey: profileKey),
+              playbackSessionID == owner.request.requestID,
+              transferGenerationsByRequestID[owner.request.requestID] == owner.request.requestGeneration,
+              let record = activeConfigurationRecord, record.id == owner.configurationID,
+              NodeConfigurationSemanticRevision.make(record: record) == owner.semanticRevision,
+              let provider = providers[owner.siteKey] as? NodeHTTPSpiderSiteProvider,
+              provider.site.extra["okNodeProfileIdentity"]?.stringValue == owner.profileKey,
+              provider.nativePlaybackModulePath == owner.modulePath else { return NodePlaybackHost.failure }
+        let playing = activePlayback.flatMap { $0.requestID == activePlayerRequestID ? $0 : nil }
+        let pending = pendingPlayback.flatMap { $0.requestID == activePlayerRequestID ? $0 : nil }
+        guard let detail = playing?.detail ?? pending?.detail,
+              detail.summary.siteKey == owner.siteKey,
+              (playing?.configurationID ?? pending?.configurationID) == owner.configurationID,
+              let source = playing?.source ?? pending?.source,
+              let episode = playing?.episode ?? pending?.episode else { return NodePlaybackHost.failure }
+        if action == "getPlayInfo" {
+            return NodePlaybackHost.info(title: detail.summary.title, episode: episode.name, flag: source.name,
+                id: episode.url, url: playing?.media.url.absoluteString ?? "",
+                key: "\(owner.siteKey)@@@\(detail.summary.videoID)@@@\(owner.configurationID.uuidString)",
+                position: playing == nil ? 0 : playerSnapshot.position,
+                duration: playing == nil ? 0 : playerSnapshot.duration)
+        }
+        if action == "danmuPush" {
+            guard let payload = options.objectValue?["payload"],
+                  let rawURL = options.objectValue?["runtimeBaseURL"]?.stringValue,
+                  let baseURL = URL(string: rawURL), baseURL.scheme == "http", baseURL.host == "127.0.0.1",
+                  baseURL.port != nil, baseURL.user == nil, baseURL.password == nil,
+                  danmaku.permitsProviderClear(requestID: owner.request.requestID, siteKey: owner.siteKey) else {
+                return NodePlaybackHost.failure
+            }
+            DanmakuPushEvent.publish(.init(requestID: owner.request.requestID, siteKey: owner.siteKey,
+                baseURL: baseURL, payload: payload))
+            return NodePlaybackHost.success
+        }
+        guard action == "clearDanmu",
+              danmaku.permitsProviderClear(requestID: owner.request.requestID, siteKey: owner.siteKey) else {
+            return NodePlaybackHost.failure
+        }
+        // A pending clear also suppresses a late initial source load. The
+        // coordinator retains the session so a later nonempty push still works.
+        DanmakuPushEvent.publish(.init(requestID: owner.request.requestID, siteKey: owner.siteKey,
+            baseURL: URL(string: "http://127.0.0.1/")!, payload: .null))
+        return NodePlaybackHost.success
     }
 
     private func transferPlaybackContext(
@@ -14650,6 +15136,13 @@ final class AppState: ObservableObject {
     ) async {
         guard playbackSessionID == requestID else { return }
         let message = localizedRuntimeErrorMessage(error)
+        if error.kind == .emptyAddress, pendingPlayback?.requestID == requestID {
+            emptyAddressRequestID = requestID
+            playbackResolutionState = .failed
+            playbackFailureSummary = message
+            playerSnapshot.status = .failed(message)
+            return
+        }
         prepareNodePlaybackFailureRecovery(provider: provider, message: error.message)
         if CloudPlaybackAuthorizationFailurePolicy.isExplicit(error.message),
            let provider,
@@ -14843,8 +15336,9 @@ final class AppState: ObservableObject {
     func synchronizeEmbeddedLiveSources(
         configurationID: UUID
     ) async -> EmbeddedLiveSourceSyncResult {
-        guard let environment,
-              activeConfigurationRecord?.id == configurationID,
+        guard let database = liveReferenceStore, let loader = settingsLiveSourceLoader,
+              let configurationRecord = activeConfigurationRecord,
+              configurationRecord.id == configurationID,
               let configuration = activeConfiguration else {
             return EmbeddedLiveSourceSyncResult(
                 importedCount: 0,
@@ -14855,7 +15349,8 @@ final class AppState: ObservableObject {
 
         isLoading = true
         defer { isLoading = false }
-        let baseURL = activeConfigurationRecord?.baseURL
+        let baseURL = configurationRecord.baseURL
+        let revision = CategoryConfigurationRevision.make(record: configurationRecord)
         var importedCount = 0
         var skippedCount = 0
         var failedCount = 0
@@ -14886,6 +15381,17 @@ final class AppState: ObservableObject {
                         baseURL: baseURL,
                         rawData: data
                     )
+                } else if ProviderLiveSourcePolicy.hasProvider(live) {
+                    let reference = ProviderLiveReference(configurationID: configurationID,
+                        configurationRevision: revision, live: live)
+                    if liveSources.contains(where: { ProviderLiveSourcePolicy.reference($0) == reference }) {
+                        skippedCount += 1
+                        continue
+                    }
+                    let loaded = try await loadProviderLiveSource(reference)
+                    playlist = loaded.playlist
+                    record = StoredLiveSource(name: live.name, sourceKind: .pasted,
+                        baseURL: loaded.baseURL, rawData: loaded.rawData, updatedAt: loaded.loadedAt)
                 } else if let url = EmbeddedLiveSourcePolicy.remoteURL(
                     for: live,
                     baseURL: baseURL
@@ -14897,7 +15403,7 @@ final class AppState: ObservableObject {
                         skippedCount += 1
                         continue
                     }
-                    let loaded = try await environment.liveSourceLoader.load(
+                    let loaded = try await loader.load(
                         .remote(url), defaults: LiveSourceDefaults(live)
                     )
                     playlist = loaded.playlist
@@ -14914,7 +15420,14 @@ final class AppState: ObservableObject {
                     continue
                 }
 
-                try await environment.database.saveLiveSource(record)
+                try Task.checkCancellation()
+                guard activeConfigurationRecord?.id == configurationID,
+                      activeConfigurationRecord.map(CategoryConfigurationRevision.make) == revision else {
+                    throw CancellationError()
+                }
+                try await database.saveLiveSource(record)
+                guard activeConfigurationRecord?.id == configurationID,
+                      activeConfigurationRecord.map(CategoryConfigurationRevision.make) == revision else { break }
                 publishImportedCatalog(playlist, sourceID: record.id)
                 startLiveSourceBackgroundWork(for: record, playlist: playlist)
                 importedCount += 1
@@ -14925,7 +15438,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        if let refreshed = try? await environment.database.liveSources() {
+        if let refreshed = try? await database.liveSources() {
             liveSources = refreshed
         }
         return EmbeddedLiveSourceSyncResult(
@@ -14939,7 +15452,7 @@ final class AppState: ObservableObject {
         var sources = liveSources.map {
             LiveSourceDescriptor(
                 id: .imported($0.id), name: $0.name,
-                canRefresh: $0.sourceKind == .remote,
+                canRefresh: ProviderLiveSourcePolicy.canRefresh($0),
                 canExport: true, supportsEPG: true
             )
         }
@@ -15136,6 +15649,22 @@ final class AppState: ObservableObject {
         playerSnapshot = snapshot
     }
 
+    func seedNodePlaybackHostForTesting(configuration: StoredConfiguration,
+                                       provider: NodeHTTPSpiderSiteProvider, pending: Bool = false) -> NodePlaybackHostOwner? {
+        seedHistoryPlaybackForTesting(configuration: configuration, position: 12.345, duration: 123.456)
+        providers[provider.site.key] = provider
+        let context = transferPlaybackContext(for: playbackSessionID)
+        if pending, let playing = activePlayback {
+            pendingPlayback = PendingCloudPlayback(requestID: context.requestID, configurationID: configuration.id,
+                detail: playing.detail, source: playing.source, episode: playing.episode, origin: .direct)
+            activePlayback = nil
+        }
+        nodePlaybackHostBinding = nodePlaybackHostOwner(provider: provider, context: context)
+        return nodePlaybackHostBinding
+    }
+
+    func nodePlaybackHostHandlerForTesting() -> NodePlaybackHost.Handler { nodePlaybackHostHandler() }
+
     func seedFavoriteConfigurationsForTesting(_ records: [StoredConfiguration]) { configurations = records }
 
     func observeEpisodeVideoForTesting(_ properties: [String: String], requestID: UUID) {
@@ -15192,6 +15721,36 @@ final class AppState: ObservableObject {
     }
     func finishHistoryForTesting() async { await finishScheduledHistoryPersistence() }
 
+    func seedSourceTimeshiftForTesting(configuration: PlaybackTimeshift, client: HTTPClient,
+                                      actions: SourceTimeshiftPlayerActions, snapshot: PlayerSnapshot,
+                                      mediaURL: URL? = nil, subtitleTracks: [PlaybackSubtitle]? = nil) {
+        let record = StoredConfiguration(name: "Timeshift fixture", sourceKind: .pasted, rawData: Data("{}".utf8))
+        seedHistoryPlaybackForTesting(configuration: record, position: snapshot.position, duration: snapshot.duration)
+        activePlayback?.media.timeshift = configuration
+        if let mediaURL { activePlayback?.media.url = mediaURL }
+        activePlayback?.media.subtitleTracks = subtitleTracks ?? [.init(url: URL(string: "https://example.invalid/sub.srt")!, name: "Fixture", language: "zh", flags: 3)]
+        configureSourceTimeshift(media: activePlayback!.media, requestID: activePlayerRequestID, configurationID: record.id)
+        sourceTimeshiftHTTPClient = client
+        sourceTimeshiftTestActions = actions
+        isPlayerPresented = true
+        if let now = SourceTimeshiftTimeline.milliseconds(Date()),
+           let presentation = sourceTimeshift?.observe(snapshot, requestID: activePlayerRequestID, nowMilliseconds: now) {
+            playerSnapshot = presentation
+        }
+    }
+
+    var sourceTimeshiftStateForTesting: SourceTimeshiftPlaybackSession? { sourceTimeshift }
+    var sourceTimeshiftHistoryForTesting: HistoryRecord? {
+        playbackHistoryWrite(position: playerSnapshot.position, duration: playerSnapshot.duration)?.record
+    }
+    var sourceTimeshiftMediaForTesting: ResolvedMedia? { activePlayback?.media }
+    func observeSourceTimeshiftForTesting(_ snapshot: PlayerSnapshot, requestID: UUID?) {
+        if let now = SourceTimeshiftTimeline.milliseconds(Date()),
+           let presentation = sourceTimeshift?.observe(snapshot, requestID: requestID, nowMilliseconds: now) {
+            playerSnapshot = presentation
+        }
+    }
+
     func seedCategoryHomeForTesting(record: StoredConfiguration, provider: SiteProvider, home: SiteHome,
         additionalProviders: [String: SiteProvider] = [:], searchScope: SearchSiteScope = .all) {
         cancelAllCategoryRequestTasks()
@@ -15214,8 +15773,38 @@ final class AppState: ObservableObject {
     }
     #endif
 
+    private func isCurrentProviderLiveReference(_ reference: ProviderLiveReference) -> Bool {
+        guard !isShutdownRequested, let record = activeConfigurationRecord,
+              record.id == reference.configurationID else { return false }
+        return (try? ProviderLiveSourcePolicy.validate(reference, record: record)) != nil
+    }
+
+    private func loadProviderLiveSource(_ reference: ProviderLiveReference) async throws -> LoadedLiveSource {
+        try Task.checkCancellation()
+        guard let record = activeConfigurationRecord, record.id == reference.configurationID else {
+            throw AppError.live("请先切换到此直播源所属的点播配置，再刷新频道列表")
+        }
+        try ProviderLiveSourcePolicy.validate(reference, record: record)
+        let loaded: LoadedLiveSource
+        if let providerLiveSourceLoader {
+            loaded = try await providerLiveSourceLoader(record, reference.live)
+        } else if let environment {
+            loaded = try await ProviderLiveSourceLoader.load(record: record, live: reference.live, environment: environment,
+                networkPolicy: capturedNetworkPolicy(record: record, configuration: try Self.configurationContent(for: record)))
+        } else { throw AppError.live("动态直播运行环境不可用") }
+        try Task.checkCancellation()
+        guard isCurrentProviderLiveReference(reference) else {
+            throw AppError.live("动态直播所属配置已切换或改变，已保留原列表")
+        }
+        let original = try LiveSourceDocument.originalData(in: loaded.rawData)
+        let data = try LiveSourceDocument.attaching(LiveSourceDefaults(reference.live), to: original, provider: reference,
+            mediaURLs: LiveSourceDocument.mediaURLs(in: loaded.rawData))
+        return LoadedLiveSource(source: loaded.source, baseURL: loaded.baseURL, rawData: data,
+            playlist: loaded.playlist, loadedAt: loaded.loadedAt)
+    }
+
     func loadLiveSource(_ source: StoredLiveSource) async {
-        guard environment != nil else { return }
+        guard liveReferenceStore != nil else { return }
         cancelLiveSourceValidation(source.id)
         if importedIdentityEnabled {
             guard !deletingImportedSourceIDs.contains(source.id), liveSources.contains(where: { $0.id == source.id }) else { return }
@@ -15293,9 +15882,9 @@ final class AppState: ObservableObject {
               let existing = liveSources.first(where: { $0.id == id }) else {
             return
         }
-        guard existing.sourceKind == .remote,
-              let value = existing.sourceValue,
-              let url = URL(string: value) else {
+        let providerReference = ProviderLiveSourcePolicy.reference(existing)
+        let url = existing.sourceValue.flatMap(URL.init(string:))
+        guard providerReference != nil || (existing.sourceKind == .remote && url != nil) else {
             show(
                 AppError.live(L10n.string("live.refresh.remote-only", fallback: "Only URL Live TV sources can be refreshed directly")),
                 title: L10n.string("common.refresh.failed", fallback: "Unable to Refresh")
@@ -15323,21 +15912,23 @@ final class AppState: ObservableObject {
         }
         do {
             let defaults = try LiveSourceDocument.defaults(in: existing.rawData)
-            let loaded: LoadedLiveSource
-            if identityGeneration != nil {
-                let download = Task { try await loader.load(.remote(url), defaults: defaults) }
-                importedRefreshDownloads[id] = download
-                loaded = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
-            } else {
-                loaded = try await loader.load(.remote(url), defaults: defaults)
+            let download = Task { @MainActor [self] in
+                if let providerReference { return try await loadProviderLiveSource(providerReference) }
+                guard let url else { throw AppError.live("直播源地址无效") }
+                return try await loader.load(.remote(url), defaults: defaults)
+            }
+            if identityGeneration != nil { importedRefreshDownloads[id] = download }
+            let loaded = try await withTaskCancellationHandler(operation: { try await download.value }, onCancel: { download.cancel() })
+            if let providerReference, !isCurrentProviderLiveReference(providerReference) {
+                throw AppError.live("动态直播所属配置已切换或改变，已保留原列表")
             }
             guard isCurrentLiveSourceRefresh(id, operation: operation) else { return }
             if let identityGeneration, !identityGeneration.isCurrent { return }
             let updated = StoredLiveSource(
                 id: existing.id,
                 name: existing.name,
-                sourceKind: .remote,
-                sourceValue: value,
+                sourceKind: existing.sourceKind,
+                sourceValue: existing.sourceValue,
                 baseURL: loaded.baseURL,
                 rawData: loaded.rawData,
                 updatedAt: loaded.loadedAt
@@ -15351,8 +15942,10 @@ final class AppState: ObservableObject {
             }
             guard isCurrentLiveSourceRefresh(id, operation: operation) else { return }
             if let identityGeneration, !identityGeneration.isCurrent { return }
+            if let providerReference, !isCurrentProviderLiveReference(providerReference) { return }
             await environment?.productionEPGRepository.invalidate(EPGSourceKey(.imported(id)), removePersistentCache: false)
             guard isCurrentLiveSourceRefresh(id, operation: operation) else { return }
+            if let providerReference, !isCurrentProviderLiveReference(providerReference) { return }
             liveSources = liveSources.map { $0.id == id ? updated : $0 }
                 .sorted { $0.updatedAt > $1.updatedAt }
             publishImportedCatalog(loaded.playlist, sourceID: id)
@@ -15740,7 +16333,7 @@ final class AppState: ObservableObject {
             guard let key = catalog.routeContext?.key(for: stream),
                   let selection = catalog.selection(for: channel, key: key) else { return }
             next = LivePlaybackNavigationContext(sourceID: context.sourceID, channels: context.channels,
-                importedCatalog: catalog, catchupProgramme: programme, catchupOffset: position)
+                importedCatalog: catalog, catchupProgramme: programme, catchupOffset: position, sourceRequestContext: context.sourceRequestContext)
             let paused = preservesPause && playerSnapshot.status == .paused
             await beginLivePlayback(channel: selection.channel, stream: selection.stream, context: next, windowActivation: .preserveFocus)
             if paused, ownsLiveFlow(next) { try? await environment?.player.pause() }
@@ -15784,9 +16377,25 @@ final class AppState: ObservableObject {
               Set(navigationChannels.map(\.id)).count == navigationChannels.count else { return }
         let context = LivePlaybackNavigationContext(
             sourceID: .imported(selection.catalog.sourceID), channels: navigationChannels,
-            importedCatalog: selection.catalog, catchupProgramme: catchupProgramme, catchupOffset: catchupOffset
+            importedCatalog: selection.catalog, catchupProgramme: catchupProgramme, catchupOffset: catchupOffset,
+            sourceRequestContext: importedLiveRequestContext(selection.catalog.sourceID)
         )
         await beginLivePlayback(channel: selection.channel, stream: selection.stream, context: context, windowActivation: windowActivation)
+    }
+
+    private func importedLiveRequestContext(_ sourceID: UUID) -> Result<ConfigurationRequestContext?, Error> {
+        Result {
+            guard let source = liveSources.first(where: { $0.id == sourceID }),
+                  let reference = try LiveSourceDocument.provider(in: source.rawData) else { return nil }
+            guard let record = configurations.first(where: { $0.id == reference.configurationID })
+                    ?? activeConfigurationRecord.flatMap({ $0.id == reference.configurationID ? $0 : nil }) else {
+                throw AppError.live("找不到此直播源所属的配置，请重新同步频道列表")
+            }
+            try ProviderLiveSourcePolicy.validate(reference, record: record)
+            let config = try Self.configurationContent(for: record)
+            return ConfigurationRequestContext(configurationID: record.id.uuidString.lowercased(), hosts: config.hosts,
+                networkPolicy: try capturedNetworkPolicy(record: record, configuration: config).get())
+        }
     }
 
     private func ownsLiveFlow(_ context: LivePlaybackNavigationContext) -> Bool {
@@ -16051,6 +16660,7 @@ final class AppState: ObservableObject {
                     media.playbackDurationLimit = request.remainingDuration
                 }
                 media.mediaProxyPreference = MediaProxyPreference.enabled
+                media.sourceRequestContext = try context.sourceRequestContext.get()
                 // Prepare the first Native attempt too: a provider's .ts route
                 // can redirect to a multi-variant HLS master. The bounded loader
                 // stops non-HLS responses immediately, without reading a stream.
@@ -17173,6 +17783,9 @@ final class AppState: ObservableObject {
 
     func suppressEndingSkipForCurrentPlayback() {
         playbackSkipSession?.endingSkipSuppressed = true
+        if playbackSkipSession?.activeSourceSkip?.kind == .ending {
+            playbackSkipSession?.sourceSkipToken = nil
+        }
         clearPlaybackEndingSkipPrompt()
     }
 
@@ -17188,6 +17801,7 @@ final class AppState: ObservableObject {
 
     var canEditPlaybackSkip: Bool {
         !isLivePlayback
+            && sourceTimeshift == nil
             && activePlayback != nil
             && playerSnapshot.duration.isFinite
             && playerSnapshot.duration > 0
@@ -17505,8 +18119,10 @@ final class AppState: ObservableObject {
 #endif
         let finalHistoryWrite = playbackHistoryWrite(position: playerSnapshot.position, duration: playerSnapshot.duration)
         isShutdownRequested = true
+        webHomePlaybackTask?.cancel(); webHomePlaybackTask = nil
         environment?.player.endVolumeAdjustment()
         playerTrackSelections.reset(owner: UUID())
+        cancelLongPlaybackRecovery()
         dashPlaybackRecoveryTask?.cancel()
         dashPlaybackRecoveryTask = nil
         dashPlaybackRecoveryID = nil
@@ -17650,9 +18266,18 @@ final class AppState: ObservableObject {
     }
 
     func handleSystemSleep() async {
+        let recoveryTask = longPlaybackRecoveryTask
+        if recoveryTask != nil, let recovery = longPlaybackRecoveryContext,
+           recovery.2 == activePlayerRequestID {
+            // Refresh temporarily clears activePlayback while resolving. The
+            // captured owner remains authoritative throughout that interval.
+            longRecoveryAfterWake = recovery
+        }
+        cancelLongPlaybackRecovery(resetBudget: false)
         playbackDisplaySleep.setSuspended(true)
         for id in Array(liveValidationPermits.keys) { cancelLiveSourceValidation(id) }
         epgSleeping = true
+        await recoveryTask?.value
         epgLifecycleTask?.cancel()
         epgLifecycleTask = nil
         epgRefreshGeneration = UUID()
@@ -17699,6 +18324,17 @@ final class AppState: ObservableObject {
         } else {
             scheduleEPGRefresh()
         }
+        if let recovery = longRecoveryAfterWake {
+            longRecoveryAfterWake = nil
+            shouldResumeAfterWake = false
+            if recovery.2 == activePlayerRequestID, recovery.0.configurationID == activeConfigurationRecord?.id,
+               isPlayerPresented, !isClosingPlayer, !isShutdownRequested {
+                activePlayback = recovery.0
+                nodePlaybackLastCheckpoint = (recovery.2, recovery.1)
+                hasCurrentPlaybackStarted = true
+                if recoverLongPlayback(requestID: recovery.2, message: "唤醒后未能恢复播放", premature: true) { return }
+            }
+        }
         if shouldResumeAfterWake {
             shouldResumeAfterWake = false
             do {
@@ -17710,7 +18346,9 @@ final class AppState: ObservableObject {
     }
 
     func closePlayer() async {
+        cancelRangeSeek()
         guard !isShutdownRequested else { return }
+        cancelLongPlaybackRecovery()
         dashPlaybackRecoveryTask?.cancel()
         dashPlaybackRecoveryTask = nil
         dashPlaybackRecoveryID = nil
@@ -17926,14 +18564,254 @@ final class AppState: ObservableObject {
         } catch { return nil }
     }
 
-    func seek(by offset: TimeInterval) async {
-        guard canSeekPlayback else { return }
-        let target = min(
-            max(0, playerSnapshot.position + offset),
+    private func clearSourceTimeshift() {
+        sourceTimeshiftTask?.cancel()
+        sourceTimeshiftTask = nil
+        sourceTimeshiftTicker?.cancel()
+        sourceTimeshiftTicker = nil
+        sourceTimeshift = nil
+        sourceTimeshiftHTTPClient = nil
+        sourceTimeshiftIsRestoring = false
+    }
+
+    private func configureSourceTimeshift(media: ResolvedMedia, requestID: UUID, configurationID: UUID?) {
+        clearSourceTimeshift()
+        guard let now = SourceTimeshiftTimeline.milliseconds(Date()),
+              let session = SourceTimeshiftPlaybackSession(configuration: media.timeshift, requestID: requestID, nowMilliseconds: now) else { return }
+        sourceTimeshift = session
+        // Capture the playing configuration's policy. Switching the browser
+        // configuration must not change headers on an already playing window.
+        let record = configurations.first { $0.id == configurationID }
+            ?? activeConfigurationRecord.flatMap { $0.id == configurationID ? $0 : nil }
+        let configuration = activeConfigurationRecord?.id == configurationID
+            ? activeConfiguration : record.flatMap { try? ConfigurationParser().parse($0.rawData) }
+        if let environment, let context = media.sourceRequestContext {
+            sourceTimeshiftHTTPClient = sourceHTTPClient(base: URLSessionHTTPClient.isolatedEphemeral(), environment: environment, context: .success(context))
+        } else {
+            sourceTimeshiftHTTPClient = ConfigurationPolicyHTTPClient(
+                base: URLSessionHTTPClient.isolatedEphemeral(), rules: configuration?.headers ?? [])
+        }
+        startSourceTimeshiftTicker()
+    }
+
+    private func startSourceTimeshiftTicker() {
+        sourceTimeshiftTicker?.cancel()
+        sourceTimeshiftTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let self, self.sourceTimeshift?.requestID == self.activePlayerRequestID,
+                      !self.isClosingPlayer, !self.isShutdownRequested else { return }
+                self.updateSourceTimeshiftPresentation()
+            }
+        }
+    }
+
+    private func updateSourceTimeshiftPresentation() {
+        guard sourceTimeshift?.requestID == activePlayerRequestID,
+              let now = SourceTimeshiftTimeline.milliseconds(Date()),
+              let snapshot = sourceTimeshift?.presentation(nowMilliseconds: now) else { return }
+        playerSnapshot = snapshot
+    }
+
+    private func sourceTimeshiftPlayerActions() -> SourceTimeshiftPlayerActions? {
+        #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+        if let sourceTimeshiftTestActions { return sourceTimeshiftTestActions }
+        #endif
+        guard let environment else { return nil }
+        return SourceTimeshiftPlayerActions(load: { [weak self] media, position, request in
+            guard let self else { throw CancellationError() }
+            try await self.loadPlayerAfterRenderSurfaceReady(media, startPosition: position, requestID: request)
+        }, pause: { try await environment.player.pause() }, mediaURL: { url, profile in
+            guard profile == .tvBox else { return url }
+            guard let mapped = URL(string: try environment.androidDexBridge.hostReachableMediaURL(url.absoluteString)) else {
+                throw AppError.playback("时移视频地址无效")
+            }
+            return mapped
+        }, resumeDanmaku: { [weak self] context, session in
+            self?.beginDanmaku(context: context, playbackSessionID: session, database: environment.database)
+        })
+    }
+
+    private func seekSourceTimeshift(to position: TimeInterval) async {
+        guard canSeekPlayback, let actions = sourceTimeshiftPlayerActions(), let playback = activePlayback,
+              playback.requestID == activePlayerRequestID, let client = sourceTimeshiftHTTPClient,
+              let now = SourceTimeshiftTimeline.milliseconds(Date()),
+              let bounds = sourceTimeshift?.timeline.configuration.bounds(nowMilliseconds: now) else { return }
+        // The displayed right edge can be slightly older than the wall clock
+        // while a new programme's window is still growing. Preserve the user's
+        // explicit live-edge intent instead of requesting a near-live replay.
+        let requestedPosition = position.isFinite && playerSnapshot.duration > 0 && position >= playerSnapshot.duration
+            ? Double(bounds.upperBound - bounds.lowerBound) / 1_000 : position
+        guard let operation = sourceTimeshift?.beginSeek(position: requestedPosition, nowMilliseconds: now) else { return }
+        let episodeOwner = playbackSessionID
+        let originalRequest = activePlayerRequestID
+        sourceTimeshiftTask?.cancel()
+        let task = Task { try await SourceTimeshiftResolver(httpClient: client).resolve(endpoint: operation.endpoint) }
+        sourceTimeshiftTask = task
+        updateSourceTimeshiftPresentation()
+        var replaced = false
+        var previousSession: SourceTimeshiftPlaybackSession?
+        var replacementID = originalRequest
+        func stillOwnsOperation() -> Bool {
+            playbackSessionID == episodeOwner && sourceTimeshift?.operation == operation
+                && !isClosingPlayer && !isShutdownRequested && !isSwitchingPlaybackQuality
+        }
+        do {
+            let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+            try Task.checkCancellation()
+            guard stillOwnsOperation(), activePlayerRequestID == originalRequest else { return }
+            sourceTimeshiftTask = nil
+            previousSession = sourceTimeshift
+            let wasPaused = sourceTimeshift?.nativeSnapshot.status == .paused
+            var media = playback.media
+            media.url = try actions.mediaURL(result.url, media.transportProfile)
+            media.headers = result.headers
+            media.format = result.format
+            media.transferReceipt = nil
+            media.hlsStartupSelection = nil
+            media.playbackStartOffset = nil
+            media.playbackDurationLimit = nil
+            replacementID = UUID()
+            guard sourceTimeshift?.beginApplying(operation, requestID: replacementID) == true else { return }
+            // Move the window owner before assigning the native request so the
+            // shared replacement hook cancels other episodes, not this seek.
+            activePlayerRequestID = replacementID
+            activePlayback?.requestID = replacementID
+            historyProgressCheckpoint.reset(owner: replacementID)
+            replaced = true
+            updateSourceTimeshiftPresentation()
+            // Once committed, complete the owned native transition even if a
+            // slider task is cancelled. A new episode still invalidates it.
+            try await Task { try await actions.load(media, nil, replacementID) }.value
+            guard stillOwnsOperation(), activePlayerRequestID == replacementID else { return }
+            if wasPaused {
+                try await actions.pause()
+                guard stillOwnsOperation(), activePlayerRequestID == replacementID else { return }
+            }
+            activePlayback?.media = media
+            playbackResolutionState = .playing
+            playbackFailureSummary = nil
+            _ = sourceTimeshift?.finish(operation)
+            updateSourceTimeshiftPresentation()
+            actions.resumeDanmaku(media.danmakuContext, episodeOwner)
+        } catch {
+            guard stillOwnsOperation(), activePlayerRequestID == replacementID else { return }
+            sourceTimeshiftTask = nil
+            var restoreFailure: Error?
+            if replaced, let previousSession {
+                let restoreID = UUID()
+                sourceTimeshift = previousSession.restored(requestID: restoreID)
+                sourceTimeshiftIsRestoring = true
+                activePlayerRequestID = restoreID
+                activePlayback?.requestID = restoreID
+                historyProgressCheckpoint.reset(owner: restoreID)
+                do {
+                    try await Task { try await actions.load(playback.media,
+                        previousSession.nativeSnapshot.position, restoreID) }.value
+                    guard playbackSessionID == episodeOwner, activePlayerRequestID == restoreID,
+                          !isClosingPlayer, !isShutdownRequested else { return }
+                    if previousSession.nativeSnapshot.status == .paused { try await actions.pause() }
+                    guard playbackSessionID == episodeOwner, activePlayerRequestID == restoreID else { return }
+                    actions.resumeDanmaku(playback.media.danmakuContext, episodeOwner)
+                } catch { restoreFailure = error }
+                guard playbackSessionID == episodeOwner, activePlayerRequestID == restoreID,
+                      !isClosingPlayer, !isShutdownRequested else { return }
+                sourceTimeshiftIsRestoring = false
+            } else {
+                _ = sourceTimeshift?.finish(operation)
+            }
+            updateSourceTimeshiftPresentation()
+            if let restoreFailure {
+                show(AppError.playback("时移切换失败，恢复原视频也失败：\(localizedRuntimeErrorMessage(restoreFailure))"),
+                    title: "无法切换回看位置", target: .player)
+            } else if !Task.isCancelled, !(error is CancellationError), (error as? HTTPClientError) != .cancelled {
+                show(error, title: "无法切换回看位置", target: .player)
+            }
+        }
+    }
+
+    private func verifyAndSeek(to target: TimeInterval) async {
+        rangeSeekTarget = target
+        if let rangeSeekTask { await rangeSeekTask.value; return }
+        guard let playback = activePlayback, let environment else { rangeSeekTarget = nil; return }
+        let owner = playbackSessionID
+        let request = activePlayerRequestID
+        rangeSeekOwner = request
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var expected = request
+            @MainActor func owns() -> Bool {
+                !Task.isCancelled && self.playbackSessionID == owner && self.activePlayerRequestID == expected
+                    && self.isPlayerPresented && !self.isClosingPlayer && !self.isShutdownRequested
+            }
+            defer {
+                if self.rangeSeekOwner == expected {
+                    self.rangeSeekOwner = nil
+                    self.rangeSeekTask = nil
+                    self.rangeSeekTarget = nil
+                }
+            }
+            do {
+                let media = self.preparedPlaybackNetworkMedia.flatMap { $0.0 == request ? $0.1 : nil } ?? playback.media
+                let verified = try await MPVByteSource.verifySeekRange(media)
+                guard owns() else { return }
+                guard verified, let destination = self.rangeSeekTarget else {
+                    self.rangeSeekDeclined = request
+                    throw AppError.playback(L10n.string("player.seek.proof-unavailable",
+                        fallback: "The source could not verify seeking. You can continue playing from the current position."))
+                }
+                var checkpoint = NodePlaybackRecoveryCheckpoint(position: destination,
+                    paused: self.playerSnapshot.status == .paused, qualityName: self.selectedPlaybackQualityName)
+                checkpoint.audioTrack = self.playerSnapshot.tracks.first { $0.type == .audio && $0.isSelected }
+                checkpoint.subtitleTrack = self.playerSnapshot.tracks.first { $0.type == .subtitle && $0.isSelected }
+                checkpoint.subtitleDisabled = checkpoint.subtitleTrack == nil
+                checkpoint.speed = self.playerSnapshot.speed
+                // Reopen only the already resolved media. The provider's play/login operation is not replayed.
+                expected = UUID()
+                self.rangeSeekOwner = expected
+                self.activePlayerRequestID = expected
+                self.activePlayback?.requestID = expected
+                self.historyProgressCheckpoint.transferOwnership(to: expected)
+                self.noteUserSeekForPlaybackSkip(to: destination)
+                try await self.loadPlayerAfterRenderSurfaceReady(playback.media, startPosition: destination,
+                    requestID: expected, startPaused: checkpoint.paused, verifiedNetworkMedia: media)
+                guard owns() else { return }
+                try await self.restoreRecoveryTracks(checkpoint, requestID: expected)
+                guard owns() else { return }
+                self.beginDanmaku(context: playback.media.danmakuContext, playbackSessionID: owner, database: environment.database)
+                if let latest = self.rangeSeekTarget, latest != destination {
+                    self.rangeSeekOwner = nil
+                    self.rangeSeekTarget = nil
+                    self.rangeSeekTask = nil
+                    await self.seek(to: latest)
+                }
+            } catch {
+                guard owns() else { return }
+                if expected == request {
+                    self.show(error, title: L10n.string("player.seek.failed", fallback: "Unable to Seek"), target: .player)
+                } else {
+                    self.presentPlaybackErrorOnce(self.localizedRuntimeErrorMessage(error), requestID: expected)
+                }
+            }
+        }
+        rangeSeekTask = task
+        await task.value
+    }
+
+    func relativeSeekTarget(by offset: TimeInterval) -> TimeInterval {
+        // Consecutive keys extend the current user intent until the native
+        // seek completes. Confirmed playback time remains the history source.
+        min(
+            max(0, (rangeSeekTarget ?? playerSnapshotState.pendingSeekTarget ?? playerSnapshot.position) + offset),
             playerSnapshot.duration > 0
                 ? playerSnapshot.duration
                 : .greatestFiniteMagnitude
         )
+    }
+
+    func seek(by offset: TimeInterval) async {
+        guard canSeekPlayback else { return }
+        let target = relativeSeekTarget(by: offset)
         NSLog("[MPV-SEEK] phase=host_relative request=%@ %@",
               activePlayerRequestID.uuidString,
               PlayerSeekDiagnostics.fields(
@@ -17947,6 +18825,10 @@ final class AppState: ObservableObject {
 
     func seek(to position: TimeInterval) async {
         guard canSeekPlayback else { return }
+        if sourceTimeshift != nil {
+            await seekSourceTimeshift(to: position)
+            return
+        }
         if liveCatchupProgramme != nil, livePlaybackStream?.catchupSeekPolicy == .request {
             await seekCatchup(to: position)
             return
@@ -17963,6 +18845,10 @@ final class AppState: ObservableObject {
             )
             return
         }
+        if rangeSeekTask != nil || (playerSnapshot.isSeekable != true && playerSnapshot.canVerifySeekRange) {
+            await verifyAndSeek(to: target)
+            return
+        }
         noteUserSeekForPlaybackSkip(to: target)
         let previousPosition = playerSnapshot.position
         NSLog("[MPV-SEEK] phase=host_absolute request=%@ %@",
@@ -17973,13 +18859,13 @@ final class AppState: ObservableObject {
                 target: target,
                 requested: position
               ))
-        let transactionID = UUID()
+        await performSeek(to: target, transactionID: UUID(), player: player, automatic: false)
+    }
+
+    private func performSeek(to target: TimeInterval, transactionID: UUID,
+                             player: PlayerLifecycleController, automatic: Bool) async {
         let playbackID = activePlayerRequestID
-        playerSnapshotState.beginSeek(id: transactionID, target: target)
-        var pending = playerSnapshot
-        pending.isSeeking = true
-        pending.seekTarget = target
-        pending.seekTransaction = .init(id: transactionID, target: target)
+        guard let pending = playerSnapshotState.beginSeek(id: transactionID, target: target, automatic: automatic) else { return }
         playerSnapshot = pending
         do {
             try await player.seek(to: target, transactionID: transactionID, playbackRequestID: playbackID)
@@ -17988,9 +18874,11 @@ final class AppState: ObservableObject {
         } catch {
             guard activePlayerRequestID == playbackID,
                   playerSnapshotState.requestedSeek?.id == transactionID else { return }
-            playerSnapshotState.failSeek(id: transactionID)
-            if !(error is CancellationError) {
-                show(error, title: L10n.string("player.seek.failed", fallback: "Unable to Seek"), target: .player)
+            let preflight = error as? PlayerSeekPreflightError
+            playerSnapshotState.failSeek(id: transactionID, preflight: preflight)
+            let cause = preflight?.underlying ?? error
+            if !automatic, !(cause is CancellationError) {
+                show(cause, title: L10n.string("player.seek.failed", fallback: "Unable to Seek"), target: .player)
             }
         }
     }
@@ -18092,10 +18980,12 @@ final class AppState: ObservableObject {
               var playbackResult = playback.playbackResult,
               playbackResult.qualities.contains(quality),
               quality.id != selectedPlaybackQualityID,
+              sourceTimeshift?.isApplying != true, !sourceTimeshiftIsRestoring,
               !isSwitchingPlaybackQuality else {
             return
         }
 
+        cancelLongPlaybackRecovery()
         dashPlaybackRecoveryTask?.cancel()
         dashPlaybackRecoveryTask = nil
         dashPlaybackRecoveryID = nil
@@ -18103,8 +18993,13 @@ final class AppState: ObservableObject {
         playbackQualitySwitchSessionID = switchSessionID
         let owningPlaybackSessionID = playbackSessionID
         let previousMedia = playback.media
-        var previousPosition = playerSnapshot.position
-        var previousDuration = playerSnapshot.duration
+        sourceTimeshiftTask?.cancel()
+        sourceTimeshiftTask = nil
+        if let operation = sourceTimeshift?.operation { _ = sourceTimeshift?.finish(operation) }
+        let previousTimeshift = sourceTimeshift
+        let previousTimeshiftClient = sourceTimeshiftHTTPClient
+        var previousPosition = sourceTimeshift?.nativeSnapshot.position ?? playerSnapshot.position
+        var previousDuration = sourceTimeshift?.nativeSnapshot.duration ?? playerSnapshot.duration
         var wasPaused: Bool
         if case .paused = playerSnapshot.status {
             wasPaused = true
@@ -18123,7 +19018,8 @@ final class AppState: ObservableObject {
 
         var replacementStarted = false
         do {
-            let httpClient = configuredHTTPClient(environment: environment)
+            let httpClient = sourceHTTPClient(base: environment.httpClient, environment: environment,
+                context: .success(previousMedia.sourceRequestContext))
             let resolver = PlaybackResolver(
                 parseExecutor: AppParseExecutor(httpClient: httpClient),
                 mediaProbe: DefaultMediaProbe(httpClient: httpClient)
@@ -18165,7 +19061,7 @@ final class AppState: ObservableObject {
                     throw CancellationError()
                 }
             }
-            guard let resolvedMedia else {
+            guard var resolvedMedia else {
                 throw AppError.playback(
                     failureMessage ?? L10n.string("player.quality.no-playable-url", fallback: "This quality did not return a playable URL.")
                 )
@@ -18175,6 +19071,8 @@ final class AppState: ObservableObject {
                 throw CancellationError()
             }
 
+            resolvedMedia.sourceRequestContext = previousMedia.sourceRequestContext
+            resolvedMedia.mediaProxyPreference = previousMedia.mediaProxyPreference
             if PlayerHistoryProgressCheckpoint.isReliable(playerSnapshot) {
                 previousPosition = playerSnapshot.position
                 previousDuration = playerSnapshot.duration
@@ -18182,6 +19080,7 @@ final class AppState: ObservableObject {
             }
             captureHistoryBeforePlaybackTransition()
             replacementStarted = true
+            configureSourceTimeshift(media: resolvedMedia, requestID: switchSessionID, configurationID: playback.configurationID)
             activePlayerRequestID = switchSessionID
             playbackDiagnostics.begin(sessionID: owningPlaybackSessionID, requestID: switchSessionID,
                 kind: .onDemand, retry: .quality)
@@ -18189,7 +19088,7 @@ final class AppState: ObservableObject {
             activePlayback?.requestID = switchSessionID
             try await loadPlayerAfterRenderSurfaceReady(
                 resolvedMedia,
-                startPosition: previousPosition,
+                startPosition: sourceTimeshift == nil ? previousPosition : nil,
                 requestID: switchSessionID
             )
             guard playbackQualitySwitchSessionID == switchSessionID,
@@ -18215,6 +19114,8 @@ final class AppState: ObservableObject {
                 replacedHistoryRecord: playback.replacedHistoryRecord,
                 requestID: switchSessionID
             )
+            beginDanmaku(context: resolvedMedia.danmakuContext,
+                playbackSessionID: owningPlaybackSessionID, database: environment.database)
             playbackQualities = playbackResult.qualities
             selectedPlaybackQualityID = quality.id
             playbackResolutionState = .playing
@@ -18237,6 +19138,9 @@ final class AppState: ObservableObject {
                playbackQualitySwitchSessionID == switchSessionID,
                playbackSessionID == owningPlaybackSessionID {
                 do {
+                    sourceTimeshift = previousTimeshift?.restored(requestID: switchSessionID)
+                    sourceTimeshiftHTTPClient = previousTimeshiftClient
+                    if sourceTimeshift != nil { startSourceTimeshiftTicker() }
                     try await loadPlayerAfterRenderSurfaceReady(
                         previousMedia,
                         startPosition: previousPosition,
@@ -18275,6 +19179,11 @@ final class AppState: ObservableObject {
                     target: .player
                 )
             } else {
+                if replacementStarted, playbackQualitySwitchSessionID == switchSessionID,
+                   playbackSessionID == owningPlaybackSessionID {
+                    beginDanmaku(context: previousMedia.danmakuContext,
+                        playbackSessionID: owningPlaybackSessionID, database: environment.database)
+                }
                 playbackResolutionState = .playing
                 playbackFailureSummary = nil
                 show(error, title: L10n.string("player.quality.switch.failed", fallback: "Unable to Switch Quality"), target: .player)
@@ -18438,12 +19347,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    func setPlayerContentMode(_ mode: PlayerContentMode) async {
+        // The normal display controls restore the source ratio; corrections
+        // remain an explicit advanced action.
+        await setPlayerViewport(PlayerViewport(contentMode: mode))
+    }
+
     func setPlayerAspectRatio(_ ratio: String?) async {
-        do {
-            try await environment?.player.setAspectRatio(ratio)
-            playerAspectRatio = ratio
-        } catch {
-            show(error, title: L10n.string("player.aspect-ratio.failed", fallback: "Unable to Change Aspect Ratio"), target: .player)
+        await setPlayerViewport(PlayerViewport(contentMode: playerContentMode, aspectRatio: ratio))
+    }
+
+    private func setPlayerViewport(_ viewport: PlayerViewport) async {
+        guard let player = environment?.player else { return }
+        playerViewportRevision &+= 1
+        let revision = playerViewportRevision
+        playerContentMode = viewport.contentMode
+        playerAspectRatio = viewport.aspectRatio
+        do { try await player.setViewport(viewport) }
+        catch {
+            guard playerViewportRevision == revision else { return }
+            show(error, title: L10n.string("player.display-mode.failed", fallback: "Unable to Change Video Display"), target: .player)
         }
     }
 
@@ -18660,8 +19583,11 @@ final class AppState: ObservableObject {
     }
 
     var supportedSites: [SiteConfiguration] {
-        visibleSites.filter {
-            providers[$0.key]?.capability != .unsupportedSpider
+        visibleSites.filter { site in
+            if let record = activeConfigurationRecord,
+               WebHomeDescriptor(configurationID: record.id, site: site, baseURL: record.baseURL,
+                                 revision: String(describing: record.updatedAt)) != nil { return true }
+            return providers[site.key]?.capability != .unsupportedSpider
         }
     }
 
@@ -19090,6 +20016,10 @@ final class AppState: ObservableObject {
     }
 
     var canSeekPlayback: Bool {
+        if let sourceTimeshift, sourceTimeshift.requestID == activePlayerRequestID {
+            return !sourceTimeshift.isApplying && !sourceTimeshiftIsRestoring && !isSwitchingPlaybackQuality
+                && pendingPlayback == nil && !isClosingPlayer && !isShutdownRequested
+        }
         if liveCatchupProgramme != nil {
             guard !isRecoveringLivePlayback, !hasExhaustedLivePlayback,
                   let policy = livePlaybackStream?.catchupSeekPolicy else { return false }
@@ -19098,8 +20028,14 @@ final class AppState: ObservableObject {
         guard !isLivePlayback, activePlayback != nil else {
             return false
         }
-        return activePlayback?.playbackResult?.mediaSession?.rangePolicy
-            != .unsupported
+        if rangeSeekTask != nil { return true }
+        if playerSnapshot.canVerifySeekRange && playerSnapshot.isSeekable == false
+                && rangeSeekDeclined != activePlayerRequestID && playerSnapshot.duration > 0
+                && activePlayback?.playbackResult?.mediaSession?.rangePolicy != .unsupported {
+            return true
+        }
+        return PlayerSeekPolicy.allows(nativeSeekable: playerSnapshot.isSeekable,
+            explicitlyUnsupported: activePlayback?.playbackResult?.mediaSession?.rangePolicy == .unsupported)
     }
 
     var playerLiveChannels: [LiveChannel] {
@@ -19218,6 +20154,7 @@ final class AppState: ObservableObject {
     }
 
     var playbackStageDescription: String {
+        if rangeSeekTarget != nil { return L10n.string("player.seek.proof-pending", fallback: "Checking source for seeking…") }
         if case .failed = playerSnapshot.status {
             return L10n.string("player.stage.failed", fallback: "Playback Failed")
         }
@@ -19248,7 +20185,7 @@ final class AppState: ObservableObject {
         case .validating: return L10n.string("player.stage.validating", fallback: "Validating Media Source")
         case .loading: return L10n.string("player.stage.connecting", fallback: "Connecting to Media")
         case .playing: return playerStatusDescription
-        case .retrying: return L10n.string("player.stage.retrying", fallback: "Source Failed; Trying Another")
+        case .retrying: return L10n.string("player.stage.retrying", fallback: "Retrying playback")
         case .exhausted: return L10n.string("player.stage.exhausted", fallback: "All Available Sources Were Tried")
         case .failed: return L10n.string("player.stage.prepare-failed", fallback: "Playback Preparation Failed")
         }
@@ -20260,7 +21197,7 @@ final class AppState: ObservableObject {
         // Android/Dex locators are tied to a live Spider instance. History is
         // navigation-first for this capability even if a legacy record marked
         // the locator as provider-stable.
-        guard provider.capability != .javaDexSpider else { return nil }
+        guard !provider.usesAndroidBridge else { return nil }
         return acceptedProviderResourceReference(
             record?.playbackReference?.providerResourceReference,
             provider: provider
@@ -20440,10 +21377,11 @@ final class AppState: ObservableObject {
     static func persistentHistoryEpisodeReference(
         _ rawValue: String,
         providerCapability: SiteCapability? = nil,
-        isNodeProvider: Bool = false
+        isNodeProvider: Bool = false,
+        usesAndroidBridge: Bool = false
     ) -> String? {
-        guard providerCapability != .javaDexSpider,
-              !isNodeProvider else { return nil }
+        guard providerCapability != .javaDexSpider, providerCapability != .pythonSpider,
+              !isNodeProvider, !usesAndroidBridge else { return nil }
         let trimmed = rawValue.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
@@ -20564,7 +21502,7 @@ final class AppState: ObservableObject {
         for record: StoredConfiguration
     ) throws -> FongMiConfiguration {
         guard record.sourceKind == .xtream else {
-            return try ConfigurationParser().parse(record.rawData)
+            return try ConfigurationParser().parseUsable(record.rawData)
         }
         let descriptor = try XtreamProviderConfiguration(data: record.rawData)
         guard descriptor.providerID == record.id else {
@@ -20618,14 +21556,16 @@ final class AppState: ObservableObject {
         if case .remote(let url) = source, NodeBundleRuntimeService.supports(url) {
             // Only the owning refresh may publish runtime metadata after loading.
             return try await environment.nodeBundleRuntime.loadConfiguration(
-                from: url, configurationID: activeConfigurationRecord?.id)
+                from: url, configurationID: activeConfigurationRecord?.id,
+                networkContext: try capturedRequestContext().get())
         }
         return try await environment.configurationLoader.load(source)
     }
 
     private func loadConfigurationForImport(
         _ source: ConfigurationSource,
-        configurationID: UUID
+        configurationID: UUID,
+        selectingDepot: ConfigurationLoader.DepotSelector? = nil
     ) async throws -> ImportedConfigurationPayload {
         guard let environment else {
             throw AppError.configuration(
@@ -20645,7 +21585,17 @@ final class AppState: ObservableObject {
                 nodeRuntimeEndpoint: loaded.baseURL
             )
         }
-        let loaded = try await environment.configurationLoader.load(source)
+        let selector: ConfigurationLoader.DepotSelector? = selectingDepot.map { choose in
+            { depot in
+                let index = try await choose(depot)
+                if let url = depot.entries.first(where: { $0.id == index })?.url,
+                   NodeBundleRuntimeService.supports(url) {
+                    throw AppError.configuration("此仓库入口是 CatPaw Node 包。请复制该入口地址，返回后作为独立链接添加，以使用对应的运行环境。")
+                }
+                return index
+            }
+        }
+        let loaded = try await environment.configurationLoader.load(source, selectingDepot: selector)
         try Task.checkCancellation()
         return ImportedConfigurationPayload(
             loaded: loaded,
@@ -21079,7 +22029,7 @@ final class AppState: ObservableObject {
               currentHomeContentIdentity == contentIdentity else {
             return
         }
-        let restored = (providers[siteKey] as? AndroidDexSpiderSiteProvider)?
+        let restored = (providers[siteKey]?.androidBridgeProvider)?
             .restoringHomeContract(in: cached) ?? cached
         publishHomeContent(restored, identity: contentIdentity)
         _ = await applyHomePresentation(
@@ -21496,6 +22446,25 @@ final class AppState: ObservableObject {
         )
     }
 
+    func sourceNetworkSelection(for id: UUID) throws -> ConfigurationNetworkSelection {
+        try sourceNetworkPreferences.load(id)
+    }
+
+    func saveSourceNetworkSelection(_ selection: ConfigurationNetworkSelection,
+                                    record: StoredConfiguration) throws {
+        guard let current = activeConfigurationRecord, current.id == record.id,
+              current.rawData == record.rawData, current.baseURL == record.baseURL else {
+            throw AppError.configuration("所属配置已改变，请重新打开网络设置")
+        }
+        try sourceNetworkPreferences.save(selection, record: current)
+        rebuildProviders(preservingDetailRoute: true)
+    }
+
+    private func capturedNetworkPolicy(record: StoredConfiguration?, configuration: FongMiConfiguration?) -> Result<ConfigurationNetworkPolicy, Error> {
+        guard let record, let configuration else { return .success(.system) }
+        return sourceNetworkPreferences.capture(record: record, configuration: configuration)
+    }
+
     private func rebuildProviders(preservingDetailRoute: Bool = false) {
         preservesDetailRouteOnProviderReplacement = preservingDetailRoute
         defer { preservesDetailRouteOnProviderReplacement = false }
@@ -21523,7 +22492,9 @@ final class AppState: ObservableObject {
             environment: environment
         )
         let nodeBundleRuntime = environment.nodeBundleRuntime
+        let nodeNetworkContext = capturedRequestContext()
         let activeConfigurationID = activeConfigurationRecord?.id
+        let networkPolicy = capturedNetworkPolicy(record: activeConfigurationRecord, configuration: activeConfiguration)
         let activeXtreamConfiguration: XtreamProviderConfiguration? = {
             guard let record = activeConfigurationRecord,
                   record.sourceKind == .xtream else { return nil }
@@ -21533,6 +22504,7 @@ final class AppState: ObservableObject {
             .flatMap(NodeConfigurationSemanticRevision.make)
         providers = Dictionary(
             uniqueKeysWithValues: providerCatalogSites.map { site in
+                let site = ConfigurationResourceResolver.site(site, baseURL: baseURL)
                 let provider: SiteProvider
                 let nodeOwned = SiteProviderRoutingPolicy
                     .hasExclusiveNodeRuntimeOwnership(site)
@@ -21593,13 +22565,15 @@ final class AppState: ObservableObject {
                             ensureRuntimeReady: {
                                 try await nodeBundleRuntime.ensureReady(
                                     from: nodeSourceURL,
-                                    configurationID: activeConfigurationID
+                                    configurationID: activeConfigurationID,
+                                    networkContext: try nodeNetworkContext.get()
                                 )
                             },
                             configurationIdentity: activeConfigurationID?
                                 .uuidString,
                             configurationSemanticRevision:
-                                activeConfigurationSemanticRevision
+                                activeConfigurationSemanticRevision,
+                            vipFlags: activeConfiguration?.flags ?? []
                         )) ?? UnsupportedSiteProvider(site: site)
                     } else if let baseURL,
                               NodeHTTPSpiderSiteProvider.canHandle(
@@ -21619,7 +22593,8 @@ final class AppState: ObservableObject {
                             configurationIdentity: activeConfigurationID?
                                 .uuidString,
                             configurationSemanticRevision:
-                                activeConfigurationSemanticRevision
+                                activeConfigurationSemanticRevision,
+                            vipFlags: activeConfiguration?.flags ?? []
                         )) ?? UnsupportedSiteProvider(site: site)
                     } else {
                         // `okNodeRuntime` is exclusive ownership metadata. A
@@ -21632,6 +22607,12 @@ final class AppState: ObservableObject {
                         httpClient: httpClient,
                         configurationBaseURL: baseURL
                     )) ?? UnsupportedSiteProvider(site: site)
+                } else if PythonSpiderSiteProvider.sourceURL(site: site, baseURL: baseURL) != nil,
+                          let activeConfigurationID {
+                    provider = (try? PythonSpiderSiteProvider(site: site, configurationID: activeConfigurationID,
+                        hosts: activeConfiguration?.hosts ?? [], baseURL: baseURL, httpClient: httpClient,
+                        bridge: environment.androidDexBridge, vipFlags: activeConfiguration?.flags ?? [], networkPolicy: networkPolicy))
+                        ?? UnsupportedSiteProvider(site: site)
                 } else if site.type == 3, let localScriptURL {
                     if let factory = environment.spiderRuntimeFactory {
                         provider = (try? JavaScriptSpiderSiteProvider(
@@ -21639,7 +22620,18 @@ final class AppState: ObservableObject {
                             scriptURL: localScriptURL,
                             baseURL: baseURL,
                             httpClient: httpClient,
-                            runtimeFactory: factory
+                            runtimeFactory: factory,
+                            vipFlags: activeConfiguration?.flags ?? [],
+                            runtimeIdentity: "\(activeConfigurationID?.uuidString ?? "local"):\(site.key)",
+                            android: activeConfigurationID.map { configurationID in
+                                var functions = site
+                                functions.api = "csp_JSFunction"
+                                return JavaScriptSpiderSiteProvider.AndroidContext(configurationID: configurationID,
+                                    hosts: activeConfiguration?.hosts ?? [],
+                                    functionJar: SiteProviderRoutingPolicy.javaDexJarReference(site: functions,
+                                        configurationSpider: activeConfiguration?.spider, baseURL: baseURL),
+                                    bridge: environment.androidDexBridge, networkPolicy: networkPolicy)
+                            }
                         )) ?? UnsupportedSiteProvider(site: site)
                     } else {
                         // Local JavaScript ownership remains local even when
@@ -21663,7 +22655,8 @@ final class AppState: ObservableObject {
                         authorizationSites: supportedSites.filter {
                             $0.type == 3 && ["csp_PanConfig", "csp_PanConfigGuard"].contains($0.api)
                                 && javaDexJarReference(for: $0, baseURL: baseURL) == jarReference
-                        }
+                        }.map { ConfigurationResourceResolver.site($0, baseURL: baseURL) },
+                        vipFlags: activeConfiguration?.flags ?? [], networkPolicy: networkPolicy
                     )) ?? UnsupportedSiteProvider(site: site)
                 } else {
                     provider = UnsupportedSiteProvider(site: site)
@@ -21673,11 +22666,65 @@ final class AppState: ObservableObject {
         )
     }
 
+    private func capturedRequestContext() -> Result<ConfigurationRequestContext?, Error> {
+        guard let record = activeConfigurationRecord, let configuration = activeConfiguration else { return .success(nil) }
+        return capturedNetworkPolicy(record: record, configuration: configuration).map {
+            ConfigurationRequestContext(configurationID: record.id.uuidString.lowercased(), hosts: configuration.hosts, networkPolicy: $0)
+        }
+    }
+
+    private func sourceHTTPClient(base: HTTPClient, environment: AppEnvironment,
+                                  context: Result<ConfigurationRequestContext?, Error>? = nil) -> HTTPClient {
+        let bridge = environment.androidDexBridge
+        return SourceNetworkHTTPClient(base: base, context: context ?? capturedRequestContext(), prepare: {
+            try await bridge.sourceNetworkEndpoint(for: $0)
+        })
+    }
+
     private func configuredHTTPClient(environment: AppEnvironment) -> HTTPClient {
-        ConfigurationPolicyHTTPClient(
-            base: environment.httpClient,
-            rules: activeConfiguration?.headers ?? []
-        )
+        sourceHTTPClient(base: environment.httpClient, environment: environment)
+    }
+
+    private func configuredParseExecutor(httpClient: HTTPClient, site: SiteConfiguration,
+                                         environment: AppEnvironment,
+                                         requestContext: Result<ConfigurationRequestContext?, Error>? = nil) -> AppParseExecutor {
+        let baseURL = activeConfigurationRecord?.baseURL
+        let configuration = activeConfiguration
+        let configurationID = activeConfigurationRecord?.id.uuidString.lowercased()
+        let snapshot = requestContext ?? capturedRequestContext()
+        let networkPolicy = snapshot.map { $0?.networkPolicy ?? .system }
+        let bridge = environment.androidDexBridge
+        let normalized = ConfigurationResourceResolver.site(site, baseURL: baseURL)
+        // Parser classes belong to the selected site's package (or the global
+        // package). Capture this immutable scope before any asynchronous work.
+        var marker = normalized
+        marker.type = 3; marker.api = "csp_Parser"
+        let jar = SiteProviderRoutingPolicy.javaDexJarReference(site: marker,
+            configurationSpider: configuration?.spider, baseURL: baseURL)
+        let resolver: AppParseExecutor.JarResolver?
+        if let jar, let configurationID, !SiteProviderRoutingPolicy.hasExclusiveNodeRuntimeOwnership(site) {
+            resolver = { parser, input, flag, parsers in
+                let selected = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(parser))
+                let list = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(parsers))
+                return try await bridge.invoke(site: normalized, configurationID: configurationID,
+                    configurationHosts: try snapshot.get()?.hosts ?? configuration?.hosts ?? [], jarReference: jar, baseURL: baseURL,
+                    method: "parse", arguments: [selected, .string(input), .string(flag), list], networkPolicy: networkPolicy.get())
+            }
+        } else { resolver = nil }
+        let validator: ((URL) async -> Bool?)?
+        if let javaScript = providers[site.key] as? JavaScriptSpiderSiteProvider {
+            validator = { await javaScript.videoDecision($0) }
+        } else if let python = providers[site.key] as? PythonSpiderSiteProvider {
+            validator = { await python.videoDecision($0) }
+        } else if let node = providers[site.key] as? NodeHTTPSpiderSiteProvider {
+            validator = { await node.videoDecision($0) }
+        } else if let javaDex = providers[site.key]?.androidBridgeProvider {
+            validator = { await javaDex.videoDecision($0) }
+        } else { validator = nil }
+        return AppParseExecutor(httpClient: httpClient, baseURL: baseURL, jarResolver: resolver,
+            mapMediaURL: { try bridge.hostReachableMediaURL($0) },
+            sniffingPolicy: .init(rules: configuration?.rules ?? [], ads: configuration?.ads ?? []),
+            candidateValidator: validator, siteClick: normalized.click)
     }
 
     static var xtreamUserAgent: String {
@@ -21695,10 +22742,7 @@ final class AppState: ObservableObject {
     private func configuredAggregateSearchHTTPClient(
         environment: AppEnvironment
     ) -> HTTPClient {
-        ConfigurationPolicyHTTPClient(
-            base: environment.aggregateSearchHTTPClient,
-            rules: activeConfiguration?.headers ?? []
-        )
+        sourceHTTPClient(base: environment.aggregateSearchHTTPClient, environment: environment)
     }
 
     private func javaScriptURL(
@@ -22599,6 +23643,15 @@ final class AppState: ObservableObject {
     private func noteUserSeekForPlaybackSkip(to target: TimeInterval) {
         guard var session = playbackSkipSession,
               session.episodeSessionID == playbackSessionID else { return }
+        session.sourceSkipToken = nil
+        session.activeSourceSkip = nil
+        let sourceSegments = activePlayback?.media.skipSegments ?? []
+        if sourceSegments.contains(where: { $0.kind == .opening && target < ($0.end ?? 0) }) {
+            session.openingSkipSuppressed = true
+        }
+        if sourceSegments.contains(where: { $0.kind == .ending && $0.contains(target) }) {
+            session.endingSkipSuppressed = true
+        }
         if let opening = session.effectiveRule.openingEnd,
            target < opening {
             session.openingSkipSuppressed = true
@@ -22633,6 +23686,8 @@ final class AppState: ObservableObject {
         _ snapshot: PlayerSnapshot,
         requestID: UUID?
     ) {
+        guard playerSnapshotState.pendingSeekTarget == nil, rangeSeekTask == nil else { return }
+        if handleSourcePlaybackSkipSnapshot(snapshot, requestID: requestID) { return }
         guard requestID == activePlayerRequestID,
               var session = playbackSkipSession,
               session.episodeSessionID == playbackSessionID,
@@ -22705,6 +23760,60 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Automatic source skips share the current playback owner and never
+    /// become user seeks (which intentionally suppress automatic skipping).
+    private func handleSourcePlaybackSkipSnapshot(_ snapshot: PlayerSnapshot, requestID: UUID?) -> Bool {
+        guard requestID == activePlayerRequestID,
+              pendingPlayback == nil, !isSwitchingPlaybackQuality,
+              !isClosingPlayer, !isShutdownRequested,
+              var session = playbackSkipSession,
+              session.episodeSessionID == playbackSessionID,
+              let playback = activePlayback, sourceTimeshift == nil,
+              snapshot.status == .playing, snapshot.historyProgressIsReliable,
+              !snapshot.isSeeking, !snapshot.isPausedForCache,
+              snapshot.isSeekable == true, canSeekPlayback else { return false }
+        if let ending = PlaybackSkipPolicy.validated(session.effectiveRule, duration: snapshot.duration).endingDuration,
+           let boundary = PlaybackSkipPolicy.endingBoundary(duration: snapshot.duration, endingDuration: ending),
+           snapshot.position >= boundary, automaticNextEpisode != nil { return false }
+        guard let segment = SourcePlaybackSkipPolicy.activeSegment(at: snapshot.position,
+            segments: playback.media.skipSegments, line: session.lineRule, episode: session.episodeRule,
+            openingSuppressed: session.openingSkipSuppressed, endingSuppressed: session.endingSkipSuppressed) else {
+            session.activeSourceSkip = nil
+            session.sourceSkipToken = nil
+            playbackSkipSession = session
+            return false
+        }
+        if session.activeSourceSkip == segment { return true }
+        if segment.end == nil, automaticNextEpisode != nil {
+            guard autoPlayNextEpisode else {
+                playbackEndingSkipPrompt = .init(secondsUntilBoundary: 0, willAdvanceAutomatically: false)
+                return true
+            }
+            session.activeSourceSkip = segment
+            playbackSkipSession = session
+            playbackEndingSkipPrompt = nil
+            requestAdvanceToNextEpisode(reason: .endingSkip, sessionID: session.episodeSessionID)
+            return true
+        }
+        let target = segment.end.map { snapshot.duration > 0 ? min($0, snapshot.duration) : $0 } ?? snapshot.duration
+        guard target.isFinite, target > snapshot.position else { return false }
+        let token = UUID()
+        session.activeSourceSkip = segment
+        session.sourceSkipToken = token
+        playbackSkipSession = session
+        playbackEndingSkipPrompt = nil
+        Task { [weak self] in
+            guard let self, self.activePlayerRequestID == requestID,
+                  self.playbackSkipSession?.sourceSkipToken == token,
+                  self.pendingPlayback == nil, !self.isSwitchingPlaybackQuality,
+                  self.rangeSeekTask == nil, !self.isClosingPlayer, !self.isShutdownRequested,
+                  let player = self.environment?.player else { return }
+            // Marked before dispatch to avoid repeated seeks from queued snapshots.
+            await self.performSeek(to: target, transactionID: token, player: player, automatic: true)
+        }
+        return true
+    }
+
     func setPlaybackInformationVisible(_ visible: Bool) {
         environment?.player.setMediaInfoVisible(visible)
     }
@@ -22743,14 +23852,27 @@ final class AppState: ObservableObject {
                         snapshot.seekTarget = snapshot.seekTarget.map { XtreamArchivePolicy.programmePosition(mediaPosition: $0,
                             offset: context.catchupOffset, leadIn: context.catchupLeadIn, duration: duration) }
                     }
+                    if let now = SourceTimeshiftTimeline.milliseconds(Date()),
+                       let presentation = self.sourceTimeshift?.observe(snapshot, requestID: requestID, nowMilliseconds: now) {
+                        snapshot = presentation
+                    }
                     let checkpointIsConfirmed = self.pendingPlayback?.recoveryCheckpoint.map {
                         DASHPlaybackPolicy.restored(snapshot: snapshot, target: $0.position, paused: $0.paused)
                     } ?? true
                     if (snapshot.status == .playing || snapshot.status == .paused), checkpointIsConfirmed,
-                       let requestID {
-                        self.nodePlaybackLastCheckpoint = (requestID,
-                            NodePlaybackRecoveryCheckpoint(position: snapshot.position,
-                                paused: snapshot.status == .paused))
+                       let requestID, self.sourceTimeshift == nil {
+                        var checkpoint = NodePlaybackRecoveryCheckpoint(position: snapshot.position,
+                            paused: snapshot.status == .paused, qualityName: self.selectedPlaybackQualityName)
+                        checkpoint.audioTrack = snapshot.tracks.first { $0.type == .audio && $0.isSelected }
+                        checkpoint.subtitleTrack = snapshot.tracks.first { $0.type == .subtitle && $0.isSelected }
+                        checkpoint.subtitleDisabled = checkpoint.subtitleTrack == nil
+                        checkpoint.speed = snapshot.speed
+                        self.nodePlaybackLastCheckpoint = (requestID, checkpoint)
+                    }
+                    if let seek = snapshot.seekTransaction, seek.phase == .failed,
+                       let reason = seek.failureReason,
+                       self.playerSnapshot.seekTransaction?.id != seek.id || self.playerSnapshot.seekTransaction?.failureReason != reason {
+                        self.show(AppError.playback(reason), title: L10n.string("player.seek.failed", fallback: "Unable to Seek"), target: .player)
                     }
                     let previousHistoryStatus = self.playerSnapshot.status
                     let infoChanged = snapshot.mediaInfo?.withoutStatistics != self.playerSnapshot.mediaInfo?.withoutStatistics
@@ -22819,13 +23941,18 @@ final class AppState: ObservableObject {
                         continue
                     }
                     self.playbackDisplaySleep.playbackEnded(self.activePlayerRequestID)
+                    if self.sourceTimeshift?.isApplying == true || self.sourceTimeshiftIsRestoring { continue }
                     switch origin {
                     case .premature(let message):
                         self.handlePlayerEventFailure(
                             message,
-                            requestID: requestID
+                            requestID: requestID, premature: true
                         )
                     case .natural, .userSeekBoundary:
+                        if self.sourceTimeshift != nil {
+                            self.playerSnapshot.status = .ended
+                            continue
+                        }
                         if self.liveCatchupProgramme != nil {
                             self.playerSnapshot.status = .ended
                             continue
@@ -22856,6 +23983,7 @@ final class AppState: ObservableObject {
                     ) else {
                         continue
                     }
+                    if self.sourceTimeshift?.isApplying == true || self.sourceTimeshiftIsRestoring { continue }
                     self.handlePlayerEventFailure(
                         message,
                         requestID: requestID
@@ -22965,7 +24093,7 @@ final class AppState: ObservableObject {
 
     private func handlePlayerEventFailure(
         _ message: String,
-        requestID: UUID?
+        requestID: UUID?, premature: Bool = false
     ) {
         if let requestID { playbackDiagnostics.record(requestID: requestID, stage: .failed, failure: .player) }
         playbackDisplaySleep.finishSession(activePlayerRequestID)
@@ -22989,8 +24117,10 @@ final class AppState: ObservableObject {
             playbackFailureSummary = message
             return
         }
+        if longPlaybackRecoveryTask != nil { return }
         if let requestID, recoverDASHPlayback(requestID: requestID) { return }
         if let requestID, requestID == activePlayerRequestID,
+           sourceTimeshift == nil,
            let playback = activePlayback,
            let provider = providers[playback.detail.summary.siteKey] as? NodeHTTPSpiderSiteProvider,
            CatPawCloudProvider.resolve(flag: playback.source.name) == .quark {
@@ -23028,6 +24158,7 @@ final class AppState: ObservableObject {
             }
             return
         }
+        if let requestID, recoverLongPlayback(requestID: requestID, message: message, premature: premature) { return }
         if let requestID {
             presentPlaybackErrorOnce(message, requestID: requestID)
         } else {
@@ -23035,8 +24166,153 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func cancelLongPlaybackRecovery(resetBudget: Bool = true) {
+        longPlaybackRecoveryTask?.cancel()
+        longPlaybackRecoveryTask = nil
+        longPlaybackRecoveryID = nil
+        longPlaybackRecoveryContext = nil
+        if resetBudget { longPlaybackRecoveryBudget.reset(); longRecoveryAfterWake = nil }
+    }
+
+    private func recoverLongPlayback(requestID: UUID, message: String, premature: Bool) -> Bool {
+        guard requestID == activePlayerRequestID, isPlayerPresented, !isClosingPlayer, !isShutdownRequested,
+              !epgSleeping, sourceTimeshift == nil, !isSwitchingPlaybackQuality, hasCurrentPlaybackStarted,
+              !playerSnapshot.mediaReadFailureIsFinal,
+              playerSnapshot.seekTransaction?.awaitsNativeCompletion != true,
+              playerSnapshot.seekTarget == nil, !playerSnapshot.isSeeking,
+              premature || playerSnapshot.nativeFailureCode == -13,
+              let playback = activePlayback,
+              playback.configurationID == activeConfigurationRecord?.id,
+              playback.media.transferReceipt == nil,
+              ["http", "https"].contains(playback.media.url.scheme?.lowercased() ?? ""),
+              let saved = nodePlaybackLastCheckpoint, saved.0 == requestID,
+              saved.1.position > 0 else { return false }
+        let owner = playbackSessionID, ticket = UUID()
+        var checkpoint = saved.1
+        // A confirmed checkpoint owns pause/track state; the failed snapshot
+        // may already have cleared those native properties.
+        if checkpoint.qualityName == nil { checkpoint = recoveryCheckpointIncludingTracks(checkpoint) }
+        let captured = checkpoint
+        let reference = playback.providerResourceReference ?? playback.episode.providerResourceReference
+        let canRefresh = reference.map { playback.provider?.acceptsPlaybackResourceReference($0) == true } ?? false
+        let remoteOriginal = !SystemMediaProxyResolver.isLoopback(playback.media.url.host ?? "")
+        longPlaybackRecoveryID = ticket
+        longPlaybackRecoveryContext = (playback, captured, requestID)
+        playerSnapshotState.beginRecovery(captured, duration: playerSnapshotState.displayedDuration)
+        playbackResolutionState = .retrying
+        playbackFailureSummary = nil
+        longPlaybackRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.longPlaybackRecoveryID == ticket {
+                    self.longPlaybackRecoveryTask = nil
+                    self.longPlaybackRecoveryID = nil
+                    self.longPlaybackRecoveryContext = nil
+                }
+            }
+            @MainActor func owns() -> Bool {
+                !Task.isCancelled && self.longPlaybackRecoveryID == ticket
+                    && self.playbackSessionID == owner && self.activePlayerRequestID == requestID
+                    && self.isPlayerPresented && !self.isClosingPlayer && !self.isShutdownRequested
+                    && !self.epgSleeping && self.activeConfigurationRecord?.id == playback.configurationID
+            }
+            var finalMessage = message
+            while owns() {
+                let prepared = self.preparedPlaybackNetworkMedia.flatMap { $0.0 == requestID ? $0.1 : nil }
+                let failure: LongPlaybackFailure
+                #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+                if let observe = self.longRecoveryObserveForTesting { failure = await observe() }
+                else {
+                    guard let environment = self.environment else { break }
+                    failure = await LongPlaybackFailureProbe.observe(media: playback.media, prepared: prepared,
+                        http: self.sourceHTTPClient(base: environment.httpClient, environment: environment,
+                            context: .success(playback.media.sourceRequestContext)))
+                }
+                #else
+                guard let environment = self.environment else { break }
+                failure = await LongPlaybackFailureProbe.observe(media: playback.media, prepared: prepared,
+                    http: self.sourceHTTPClient(base: environment.httpClient, environment: environment,
+                        context: .success(playback.media.sourceRequestContext)))
+                #endif
+                guard owns() else { return }
+                let action = LongPlaybackRecoveryPolicy.action(for: failure, canRefresh: canRefresh, remoteOriginal: remoteOriginal)
+                if failure != .reachable { finalMessage = failure.message }
+                guard let attempt = self.longPlaybackRecoveryBudget.claim(owner, action: action) else { break }
+                self.playbackDiagnostics.record(requestID: requestID, stage: .retry, retry: .recovery)
+                do { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) }
+                catch { return }
+                guard owns() else { return }
+                #if DEBUG || OKVIDEO_PERFORMANCE_TEST
+                if let load = self.longRecoveryLoadForTesting {
+                    do { try await load(action, captured); return }
+                    catch { finalMessage = error.localizedDescription; continue }
+                }
+                #endif
+                if action == .refresh {
+                    // This provider instance explicitly accepted the stable
+                    // reference. A refresh may surface authorization; never
+                    // retry or dismiss that flow automatically.
+                    await self.startPlayback(detail: playback.detail, source: playback.source, episode: playback.episode,
+                        configurationID: playback.configurationID, continuingRequestID: owner,
+                        windowActivation: .preserveFocus, recoveryCheckpoint: captured,
+                        isAutomaticRecovery: true, recoveryRequestID: requestID)
+                    return
+                }
+                do {
+                    self.pendingPlayback = PendingCloudPlayback(requestID: requestID, configurationID: playback.configurationID,
+                        detail: playback.detail, source: playback.source, episode: playback.episode, recoveryCheckpoint: captured)
+                    self.resolvingPlaybackProvider = playback.provider.map { (requestID, $0) }
+                    try await self.loadResolvedPlayback(playback.media, detail: playback.detail, source: playback.source,
+                        episode: playback.episode, playbackResult: playback.playbackResult,
+                        configurationID: playback.configurationID, providerResourceReference: playback.providerResourceReference,
+                        sessionID: requestID)
+                    guard owns() else { return }
+                    self.playbackResolutionState = .playing
+                    self.playbackFailureSummary = nil
+                    return
+                } catch {
+                    if AsyncCancellationPolicy.isCancellation(error) || !owns() { return }
+                    finalMessage = self.localizedRuntimeErrorMessage(error)
+                }
+            }
+            guard owns() else { return }
+            self.playerSnapshotState.endRecovery()
+            self.presentPlaybackErrorOnce(finalMessage, requestID: requestID)
+        }
+        return true
+    }
+
+    private func recoveryCheckpointIncludingTracks(_ checkpoint: NodePlaybackRecoveryCheckpoint) -> NodePlaybackRecoveryCheckpoint {
+        var value = NodePlaybackRecoveryCheckpoint(position: checkpoint.position, paused: checkpoint.paused,
+            qualityName: selectedPlaybackQualityName)
+        value.audioTrack = checkpoint.audioTrack
+        value.subtitleTrack = checkpoint.subtitleTrack
+        value.subtitleDisabled = checkpoint.subtitleDisabled
+        value.speed = checkpoint.speed
+        return value
+    }
+
+    private func restoreRecoveryTracks(_ checkpoint: NodePlaybackRecoveryCheckpoint, requestID: UUID) async throws {
+        guard let player = environment?.player else { return }
+        @MainActor func check() throws {
+            try Task.checkCancellation()
+            guard activePlayerRequestID == requestID, isPlayerPresented, !isClosingPlayer, !isShutdownRequested else { throw CancellationError() }
+        }
+        try check()
+        if let speed = checkpoint.speed, speed.isFinite, speed > 0 { try await player.setSpeed(speed); try check() }
+        for previous in [checkpoint.audioTrack, checkpoint.subtitleTrack].compactMap({ $0 }) {
+            guard let match = LongPlaybackRecoveryPolicy.selectedTrack(previous, in: playerSnapshot.tracks) else {
+                throw AppError.playback("恢复播放后找不到原来选择的音轨或字幕，请重新选择")
+            }
+            try await player.selectTrack(id: match.id, type: match.type)
+            try check()
+        }
+        if checkpoint.subtitleDisabled == true { try await player.selectTrack(id: -1, type: .subtitle); try check() }
+    }
+
     private func recoverDASHPlayback(requestID: UUID) -> Bool {
         guard requestID == activePlayerRequestID, isPlayerPresented, !isClosingPlayer,
+              sourceTimeshift == nil,
               !isShutdownRequested, !isSwitchingPlaybackQuality, hasCurrentPlaybackStarted,
               let playback = activePlayback,
               DASHPlaybackPolicy.supportsRecovery(
@@ -23125,6 +24401,7 @@ final class AppState: ObservableObject {
               isPlayerPresented,
               livePlaybackChannel == nil,
               (!reason.requiresAutoPlay || autoPlayNextEpisode),
+              (reason != .endingSkip || playbackSkipSession?.endingSkipSuppressed != true),
               let playback = activePlayback,
               let nextEpisode = automaticNextEpisode else {
             return
@@ -23291,14 +24568,71 @@ final class AppState: ObservableObject {
         selectedSettingsPane = .configurations
     }
 
+    var hasEmptyPlaybackAddress: Bool {
+        emptyAddressRequestID == activePlayerRequestID && pendingPlayback?.requestID == activePlayerRequestID
+            && isPlayerPresented && !isClosingPlayer && !isShutdownRequested
+    }
+
+    var emptyAddressAlternateSources: [PlaySource] {
+        guard hasEmptyPlaybackAddress, let pending = pendingPlayback,
+              pending.configurationID == activeConfigurationRecord?.id,
+              providers[pending.detail.summary.siteKey]?.site.changeable == 1 else { return [] }
+        return pending.detail.playSources.filter { $0 != pending.source && !$0.episodes.isEmpty }
+    }
+
+    func switchEmptyAddressSource(_ source: PlaySource, episode: PlayEpisode, requestID: UUID) async {
+        guard requestID == activePlayerRequestID, let pending = pendingPlayback,
+              emptyAddressAlternateSources.contains(source), source.episodes.contains(episode) else { return }
+        claimedEmptyAddressID = requestID
+        defer { if claimedEmptyAddressID == requestID { claimedEmptyAddressID = nil } }
+        emptyAddressRequestID = nil
+        await startPlayback(detail: pending.detail, source: source, episode: episode,
+            configurationID: pending.configurationID, windowActivation: .preserveFocus,
+            diagnosticRetryFrom: requestID)
+    }
+
+    /// Plugin episode locators can rotate between clicks. Resolve only the
+    /// user's existing selection against the fresh detail from the same site.
+    static func sameFileForUserRetry(in latest: VideoDetail, original: VideoDetail,
+                                     source: PlaySource, episode: PlayEpisode) -> (PlaySource, PlayEpisode)? {
+        guard latest.summary.siteKey == original.summary.siteKey, latest.summary.videoID == original.summary.videoID,
+              latest.summary.title == original.summary.title else { return nil }
+        let routes = latest.playSources.filter { $0.name == source.name }
+        guard routes.count == 1, let route = routes.first else { return nil }
+        let matches: [PlayEpisode]
+        if let originalFile = episode.originalResource {
+            matches = route.episodes.filter { item in
+                guard let file = item.originalResource else { return false }
+                let match = originalFile.match(file)
+                return match == .sameFile || match == .samePath
+            }
+        } else {
+            let exact = route.episodes.filter { $0.name == episode.name && $0.url == episode.url }
+            if exact.count == 1 { return (route, exact[0]) }
+            guard source.episodes.filter({ $0.name == episode.name }).count == 1 else { return nil }
+            matches = route.episodes.filter { $0.name == episode.name }
+        }
+        guard matches.count == 1, let match = matches.first else { return nil }
+        return (route, match)
+    }
+
     var canRetryCurrentPlayback: Bool {
         isPlayerPresented && !isShutdownRequested && !isClosingPlayer
             && (livePlaybackNavigationContext != nil || activePlayback != nil || pendingPlayback != nil)
     }
 
-    func retryCurrentPlayback(preserveProgress: Bool = false) async {
-        guard canRetryCurrentPlayback else { return }
+    func retryCurrentPlayback(preserveProgress: Bool = false, expectedRequestID: UUID? = nil) async {
+        guard canRetryCurrentPlayback, claimedEmptyAddressID != activePlayerRequestID,
+              expectedRequestID == nil || expectedRequestID == activePlayerRequestID else { return }
         let diagnosticParent = activePlayerRequestID
+        let refreshEmpty = hasEmptyPlaybackAddress
+        if !isLivePlayback, activePlayback == nil, pendingPlayback != nil,
+           playbackResolutionState == .resolving { return }
+        if refreshEmpty {
+            claimedEmptyAddressID = diagnosticParent
+            emptyAddressRequestID = nil
+        }
+        defer { if claimedEmptyAddressID == diagnosticParent { claimedEmptyAddressID = nil } }
         playbackDiagnostics.record(requestID: diagnosticParent, stage: .retry, retry: .user)
         if let context = livePlaybackNavigationContext, let channel = livePlaybackChannel,
            let stream = livePlaybackStream, liveFlowMayLoad(context) {
@@ -23308,6 +24642,15 @@ final class AppState: ObservableObject {
                   let source = activePlayback?.source ?? pendingPlayback?.source,
                   let episode = activePlayback?.episode ?? pendingPlayback?.episode {
             let configurationID = activePlayback?.configurationID ?? pendingPlayback?.configurationID
+            var retry: PlaybackSelectionRequest = refreshEmpty ? .refreshSelection : .standard
+            if providers[detail.summary.siteKey]?.usesAndroidBridge == true {
+                retry = .refreshSelection
+                if activePlayback != nil || pendingPlayback?.canReplaySelectedFile == true,
+                   let resource = episode.originalResource?.validated,
+                   resource.fileID != nil || (resource.shareRelativePath != nil && resource.originalFilename != nil) {
+                    retry = .selectedEpisode
+                }
+            }
             await startPlayback(detail: detail, source: source, episode: episode,
                 origin: pendingPlayback?.origin ?? .direct,
                 configurationID: configurationID, windowActivation: .preserveFocus,
@@ -23317,7 +24660,8 @@ final class AppState: ObservableObject {
                     return NodePlaybackRecoveryCheckpoint(position: playerSnapshot.position,
                         paused: preserveProgress ? playerSnapshot.status == .paused : (nodePlaybackLastCheckpoint?.1.paused ?? false),
                         qualityName: selectedPlaybackQualityName)
-                } ?? pendingPlayback?.recoveryCheckpoint, diagnosticRetryFrom: diagnosticParent)
+                } ?? pendingPlayback?.recoveryCheckpoint, diagnosticRetryFrom: diagnosticParent,
+                selectionRequest: retry)
         }
     }
 
@@ -23367,14 +24711,13 @@ final class AppState: ObservableObject {
         playbackDiagnostics.record(requestID: sessionID, stage: .resolved)
         clearPlayerEpisodeListRecovery()
         preparePlayerEpisodePresentations(detail: detail, source: source, sessionID: sessionID)
-        let isTVBoxPlayback = providers[detail.summary.siteKey]?.capability
-            == .javaDexSpider
+        let isTVBoxPlayback = providers[detail.summary.siteKey]?.usesAndroidBridge == true
         var scopedMedia = media
         scopedMedia.subtitlePreferenceIdentity = PlayerSubtitlePreferenceStore.opaqueIdentity([
             configurationID.uuidString, detail.summary.siteKey, detail.summary.id,
             source.id, episode.id
         ])
-        scopedMedia.mediaProxyPreference = MediaProxyPreference.enabled
+        scopedMedia.mediaProxyPreference = media.mediaProxyPreference ?? MediaProxyPreference.enabled
         if isTVBoxPlayback {
             scopedMedia.transportProfile = .tvBox
         }
@@ -23433,12 +24776,16 @@ final class AppState: ObservableObject {
         }
         let recoveryCheckpoint = pendingPlayback?.requestID == sessionID
             ? pendingPlayback?.recoveryCheckpoint : nil
-        let startPosition = historyOrigin?.startsFromBeginning == true ? 0 : recoveryCheckpoint.map { mediaCanSeek ? $0.position : 0 }
-            ?? PlaybackSkipPolicy.startPosition(
-            resumePosition: wasCompletedByEndingSkip && historyOrigin?.isHistory != true
+        let hasTimeshift = scopedMedia.timeshift.flatMap { $0.bounds(nowMilliseconds: SourceTimeshiftTimeline.milliseconds(Date()) ?? 0) } != nil
+        let startPosition = hasTimeshift ? nil : historyOrigin?.startsFromBeginning == true ? 0 : recoveryCheckpoint.map { mediaCanSeek ? $0.position : 0 }
+            ?? SourcePlaybackSkipPolicy.startPosition(
+            resume: wasCompletedByEndingSkip && historyOrigin?.isHistory != true
                 ? nil
                 : Self.historyResumePosition(from: existing),
-            openingEnd: effectiveSkipRule.openingEnd,
+            providerMilliseconds: scopedMedia.providerPositionMilliseconds,
+            segments: scopedMedia.skipSegments,
+            line: lineSkipRule,
+            episode: episodeSkipRule,
             canSeek: mediaCanSeek
         )
         let skipSession = PlaybackSkipSessionState(
@@ -23447,7 +24794,8 @@ final class AppState: ObservableObject {
             historyRecordID: historyRecordID,
             lineRule: lineSkipRule,
             episodeRule: episodeSkipRule,
-            effectiveRule: effectiveSkipRule
+            effectiveRule: effectiveSkipRule,
+            openingSkipSuppressed: historyOrigin?.startsFromBeginning == true
         )
         let playback = ActivePlaybackContext(
             configurationID: configurationID,
@@ -23469,7 +24817,9 @@ final class AppState: ObservableObject {
                 ).id
                 return $0.id == replacementID ? nil : $0
             },
-            requestID: sessionID
+            requestID: sessionID,
+            provider: resolvingPlaybackProvider.flatMap { $0.0 == sessionID ? $0.1 : nil }
+                ?? providers[detail.summary.siteKey]
         )
         livePlaybackChannel = nil
         liveCatchupProgramme = nil
@@ -23478,6 +24828,7 @@ final class AppState: ObservableObject {
         livePlaybackNavigationContext = nil
         // Successful resolution also leaves the independent browser detail intact.
         activePlayerRequestID = sessionID
+        configureSourceTimeshift(media: scopedMedia, requestID: sessionID, configurationID: configurationID)
         presentPlayer(
             requestID: sessionID,
             activation: .preserveFocus
@@ -23526,10 +24877,12 @@ final class AppState: ObservableObject {
             if let load = resolvedPlaybackMediaLoadForTesting {
                 try await load()
             } else {
-                try await loadPlayerAfterRenderSurfaceReady(scopedMedia, startPosition: startPosition, requestID: sessionID)
+                try await loadPlayerAfterRenderSurfaceReady(scopedMedia, startPosition: startPosition,
+                    requestID: sessionID, startPaused: recoveryCheckpoint?.paused == true)
             }
             #else
-            try await loadPlayerAfterRenderSurfaceReady(scopedMedia, startPosition: startPosition, requestID: sessionID)
+            try await loadPlayerAfterRenderSurfaceReady(scopedMedia, startPosition: startPosition,
+                requestID: sessionID, startPaused: recoveryCheckpoint?.paused == true)
             #endif
             didReachFileLoaded = true
             try execution.checkOwnership()
@@ -23539,16 +24892,14 @@ final class AppState: ObservableObject {
             try await execution.perform { await releaseReplacedTransferMediaLeases(keeping: sessionID) }
             // MPV's file-loaded boundary owns autoplay. Wait for actual
             // progress instead of sending another play command here.
-            if recoveryCheckpoint?.paused == true {
-                try await execution.perform { try await environment.player.pause() }
-            } else {
+            if recoveryCheckpoint?.paused != true {
                 if let startupGate {
                     try await awaitPlaybackStartup(startupGate.stream)
                     try execution.checkOwnership()
                 }
             }
-            if let checkpoint = recoveryCheckpoint,
-               DASHPlaybackPolicy.supportsRecovery(mediaURL: scopedMedia.url, container: playerSnapshot.mediaInfo?.container) {
+            if let checkpoint = recoveryCheckpoint {
+                try await restoreRecoveryTracks(checkpoint, requestID: sessionID)
                 var restored = false
                 for _ in 0..<100 {
                     try execution.checkOwnership()
@@ -23561,9 +24912,9 @@ final class AppState: ObservableObject {
                     throw AppError.playback(L10n.string("player.recovery.position-unconfirmed",
                         fallback: "Playback could not resume at the saved position. Your watch progress is preserved. Please retry."))
                 }
-                NSLog("[DASH-RECOVERY] restored request=%@ position=%.3f", sessionID.uuidString, playerSnapshot.position)
+                NSLog("[PLAYBACK-RECOVERY] restored request=%@ position=%.3f", sessionID.uuidString, playerSnapshot.position)
             }
-            if historyOrigin?.isHistory == true, historyOrigin?.startsFromBeginning == false,
+            if !hasTimeshift, historyOrigin?.isHistory == true, historyOrigin?.startsFromBeginning == false,
                let record = authoritativeHistoryRecord,
                let savedPosition = Self.historyResumePosition(from: record) {
                 // Skip-opening rules may move a saved early position forward.
@@ -23586,7 +24937,7 @@ final class AppState: ObservableObject {
             try execution.checkOwnership()
             activePlayback = playback
             playerSnapshotState.endRecovery()
-            danmaku.begin(
+            beginDanmaku(
                 context: scopedMedia.danmakuContext,
                 playbackSessionID: sessionID,
                 database: environment.database
@@ -23624,6 +24975,7 @@ final class AppState: ObservableObject {
             }
         } catch {
             playbackDiagnostics.record(requestID: sessionID, stage: .failed, failure: .classify(error))
+            if sourceTimeshift?.requestID == sessionID { clearSourceTimeshift() }
             if didReachFileLoaded {
                 // The replacement is now the native active media. Stop waits
                 // for its actual unload boundary before the fallback release.
@@ -23660,6 +25012,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func beginDanmaku(context: DanmakuPlaybackContext?, playbackSessionID: UUID, database: SQLiteStore) {
+        var subscribe: LiveDanmakuPlaybackSession.Subscribe?
+        if let context, let scope = liveDanmakuProviderScopes[context.runtimeGeneration],
+           scope.configurationID == context.contentIdentity.configurationID {
+            subscribe = { url in try await scope.subscribe(url) }
+        }
+        danmaku.begin(context: context, playbackSessionID: playbackSessionID, database: database,
+            liveSubscribe: subscribe, liveSnapshot: { [weak self] in self?.playerSnapshot ?? PlayerSnapshot() },
+            continuing: continuingDanmakuSelection)
+        continuingDanmakuSelection = nil
+    }
+
     private func makeDanmakuPlaybackContext(
         configurationID: UUID,
         provider: SiteProvider,
@@ -23675,7 +25039,7 @@ final class AppState: ObservableObject {
             ecosystem = .xtream
         case .javaScriptSpider where provider is NodeHTTPSpiderSiteProvider:
             ecosystem = .catPaw
-        case .javaScriptSpider, .javaDexSpider:
+        case .javaScriptSpider, .javaDexSpider, .pythonSpider:
             ecosystem = .tvBox
         case .standardXML, .standardJSON, .base64JSON,
              .unsupportedSpider:
@@ -23719,7 +25083,15 @@ final class AppState: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !configured.isEmpty {
             if searchCapabilities.isEmpty || !configured.contains("/website/danmu/fe") {
-                searchCapabilities.append(.configuredEndpoint(value: configured))
+                let resolved = ConfigurationResourceResolver.reference(configured, baseURL: activeConfigurationRecord?.baseURL)
+                if let url = URL(string: resolved),
+                   ["127.0.0.1", "localhost", "::1"].contains(url.host ?? ""),
+                   let provider = providers[detail.summary.siteKey]?.androidBridgeProvider,
+                   let endpoint = provider.danmakuEndpoint(url) {
+                    searchCapabilities.append(.resolvedEndpoint(endpoint))
+                } else {
+                    searchCapabilities.append(.configuredEndpoint(value: resolved))
+                }
             }
         }
         var context = DanmakuPlaybackContext(
@@ -23736,6 +25108,11 @@ final class AppState: ObservableObject {
         context.matchRequest = DanmakuMatchRequest(title: detail.summary.title, year: detail.summary.year,
             category: detail.summary.categoryName, episode: episode, siblings: source.episodes)
         context.upstreamRequestID = sessionID
+        let playingGeneration = activePlayback?.media.danmakuContext?.runtimeGeneration
+        liveDanmakuProviderScopes = liveDanmakuProviderScopes.filter { $0.key == playingGeneration }
+        if activeConfigurationRecord?.id == configurationID {
+            liveDanmakuProviderScopes[generation] = .init(configurationID: configurationID, providers: providers)
+        }
         return context
     }
 
@@ -23790,8 +25167,11 @@ final class AppState: ObservableObject {
               playback.requestID == activePlayerRequestID,
               !suppressedHistorySessions.contains(playbackSessionID),
               ownedRequestID == nil || ownedRequestID == playback.requestID else { return nil }
-        guard let trusted = historyProgressCheckpoint.resolve(position: position, duration: duration,
-            reliable: PlayerHistoryProgressCheckpoint.isReliable(playerSnapshot),
+        // A moving window is not a resumable VOD timestamp. Keep the history
+        // identity, but reopening the item starts at live as in FongMi.
+        let timeshift = sourceTimeshift?.requestID == playback.requestID
+        guard let trusted = historyProgressCheckpoint.resolve(position: timeshift ? 0 : position, duration: timeshift ? 0 : duration,
+            reliable: timeshift || PlayerHistoryProgressCheckpoint.isReliable(playerSnapshot),
             owner: ownedRequestID ?? activePlayerRequestID) else { return nil }
         let position = trusted.position
         let duration = trusted.duration
@@ -23819,7 +25199,8 @@ final class AppState: ObservableObject {
                     providerCapability: providers[detail.summary.siteKey]?
                         .capability,
                     isNodeProvider: providers[detail.summary.siteKey]
-                        is NodeHTTPSpiderSiteProvider
+                        is NodeHTTPSpiderSiteProvider,
+                    usesAndroidBridge: providers[detail.summary.siteKey]?.usesAndroidBridge == true
                 ),
                 mediaReference: Self.persistentHistoryMediaReference(
                     playback.media.url,
@@ -23955,7 +25336,9 @@ final class AppState: ObservableObject {
         _ media: ResolvedMedia,
         startPosition: TimeInterval?,
         requestID: UUID,
-        liveFlow: LivePlaybackNavigationContext? = nil
+        startPaused: Bool = false,
+        liveFlow: LivePlaybackNavigationContext? = nil,
+        verifiedNetworkMedia: ResolvedMedia? = nil
     ) async throws {
         await livePreviews.quiesce()
         guard let environment else {
@@ -23969,30 +25352,60 @@ final class AppState: ObservableObject {
             throw CancellationError()
         }
         playbackDiagnostics.record(requestID: requestID, stage: .loading)
-        let networkMedia = try await MediaBridgeNetworkPreparation.prepare(media)
+        let networkMedia: ResolvedMedia
+        if let verifiedNetworkMedia {
+            // Range proof belongs to this exact session, including its network policy and login epoch.
+            networkMedia = verifiedNetworkMedia
+        } else {
+            let networkPlan = MediaPlaybackNetworkPlan.current(for: media)
+            let sourceEndpoint: URL?
+            if let context = media.sourceRequestContext, context.requiresRelay, networkPlan.bridgePolicy != nil {
+                sourceEndpoint = try await environment.androidDexBridge.sourceNetworkEndpoint(for: context)
+            } else { sourceEndpoint = nil }
+            try Task.checkCancellation()
+            guard liveFlow.map(liveFlowMayLoad) ?? true, isPlayerPresented,
+                  activePlayerRequestID == requestID else { throw CancellationError() }
+            networkMedia = try await MediaBridgeNetworkPreparation.prepare(media, plan: networkPlan, sourceEndpoint: sourceEndpoint)
+        }
         try Task.checkCancellation()
         guard liveFlow.map(liveFlowMayLoad) ?? true, isPlayerPresented,
               activePlayerRequestID == requestID else { throw CancellationError() }
-        try await environment.player.load(
-            networkMedia,
-            startPosition: startPosition,
-            requestID: requestID,
-            waitForRenderSurface: { [weak self] renderOwnerID in
-                guard let self else { throw CancellationError() }
-                try await self.playerRenderSurfaceGate.waitUntilReady(
-                    requestID: requestID,
-                    renderOwnerID: renderOwnerID
-                )
-                try Task.checkCancellation()
-                guard liveFlow.map(self.liveFlowMayLoad) ?? true,
-                      self.isPlayerPresented,
-                      self.activePlayerRequestID == requestID,
-                      environment.player.renderPlayer?.renderOwnerID
-                        == renderOwnerID else {
-                    throw CancellationError()
+        preparedPlaybackNetworkMedia = (requestID, networkMedia)
+        do {
+            try await environment.player.load(
+                networkMedia,
+                startPosition: startPosition,
+                requestID: requestID,
+                startPaused: startPaused,
+                waitForRenderSurface: { [weak self] renderOwnerID in
+                    guard let self else { throw CancellationError() }
+                    try await self.playerRenderSurfaceGate.waitUntilReady(
+                        requestID: requestID,
+                        renderOwnerID: renderOwnerID
+                    )
+                    try Task.checkCancellation()
+                    guard liveFlow.map(self.liveFlowMayLoad) ?? true,
+                          self.isPlayerPresented,
+                          self.activePlayerRequestID == requestID,
+                          environment.player.renderPlayer?.renderOwnerID
+                            == renderOwnerID else {
+                        throw CancellationError()
+                    }
                 }
-            }
-        )
+            )
+        } catch {
+            // An observed plugin failure belongs to this media session. Reading
+            // the error record avoids reopening a provider stream for diagnostics.
+            guard !AsyncCancellationPolicy.isCancellation(error), liveFlow == nil,
+                  requestID == activePlayerRequestID, isPlayerPresented,
+                  LongPlaybackFailureProbe.bridgeSessionID(networkMedia.url) != nil else { throw error }
+            let failure = await LongPlaybackFailureProbe.observe(media: networkMedia, prepared: nil,
+                http: environment.httpClient)
+            try Task.checkCancellation()
+            guard requestID == activePlayerRequestID, isPlayerPresented else { throw CancellationError() }
+            if failure == .emptyAddress { throw PlaybackPreparationIssue.emptyAddress }
+            throw error
+        }
     }
 
     private func presentPlayer(

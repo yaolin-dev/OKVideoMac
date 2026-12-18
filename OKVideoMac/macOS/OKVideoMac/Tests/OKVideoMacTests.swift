@@ -115,6 +115,435 @@ final class CategoryCrashRegressionTests: XCTestCase {
     }
 }
 
+@MainActor
+final class FongMiTimeshiftAppTests: XCTestCase {
+    private func fixture(client: TimeshiftAppHTTP, player: TimeshiftAppPlayer, startAgeMilliseconds: Int64 = 600_000) throws -> AppState {
+        let now = try XCTUnwrap(SourceTimeshiftTimeline.milliseconds(Date()))
+        let configuration = try XCTUnwrap(PlaybackTimeshift(urlTemplate: "https://fixture.invalid/seek?t={time}",
+            startMilliseconds: now - startAgeMilliseconds, windowMilliseconds: 60_000))
+        let state = AppState(environment: nil)
+        state.seedSourceTimeshiftForTesting(configuration: configuration, client: client, actions: player.actions,
+            snapshot: .init(status: .paused, position: 4, duration: 1_000))
+        return state
+    }
+
+    private func waitForRequests(_ client: TimeshiftAppHTTP, _ count: Int) async throws {
+        let deadline = Date().addingTimeInterval(3)
+        while await client.count < count, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        let actual = await client.count
+        XCTAssertEqual(actual, count)
+    }
+
+    func testSeekLoadsOnlyResultMediaPreservesMetadataPauseAndZeroResumeHistory() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player)
+        defer { state.transitionHistoryForTesting() }
+        let original = state.sourceTimeshiftStateForTesting?.requestID
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        await client.respond(0)
+        await seek.value
+        XCTAssertEqual(player.loads.count, 1)
+        XCTAssertEqual(player.loads.first?.media.url.absoluteString, "https://media.invalid/replay.m3u8")
+        XCTAssertNil(player.loads.first?.position)
+        XCTAssertEqual(player.loads.first?.media.headers["Referer"], "https://fixture.invalid/")
+        XCTAssertEqual(player.loads.first?.media.subtitleTracks.first?.flags, 3)
+        XCTAssertEqual(player.loads.first?.media.timeshift?.windowMilliseconds, 60_000)
+        XCTAssertEqual(player.pauses, 1)
+        XCTAssertEqual(player.danmakuResumes, 1)
+        XCTAssertNotEqual(state.sourceTimeshiftStateForTesting?.requestID, original)
+        XCTAssertTrue(state.canSeekPlayback)
+        XCTAssertEqual(state.playbackResolutionState, .playing)
+        XCTAssertFalse(state.canEditPlaybackSkip)
+        XCTAssertEqual(state.sourceTimeshiftHistoryForTesting?.position, 0)
+        XCTAssertEqual(state.sourceTimeshiftHistoryForTesting?.duration, 0)
+    }
+
+    func testHTTPFailureLeavesNativePlayerAndWindowOwnerUnchanged() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player)
+        defer { state.transitionHistoryForTesting() }
+        let original = state.sourceTimeshiftStateForTesting?.requestID
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        await client.respond(0, status: 503)
+        await seek.value
+        XCTAssertTrue(player.loads.isEmpty)
+        XCTAssertEqual(state.sourceTimeshiftStateForTesting?.requestID, original)
+        XCTAssertEqual(state.sourceTimeshiftStateForTesting?.nativeSnapshot.position, 4)
+        XCTAssertFalse(state.playerSnapshot.isSeeking)
+        XCTAssertTrue(state.canSeekPlayback)
+    }
+
+    func testSecondSeekWinsEvenIfCancelledTransportReturnsLate() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player)
+        defer { state.transitionHistoryForTesting() }
+        let first = Task { await state.seek(to: 10) }
+        try await waitForRequests(client, 1)
+        let second = Task { await state.seek(to: 25) }
+        try await waitForRequests(client, 2)
+        await client.respond(1, name: "second")
+        await second.value
+        await client.respond(0, name: "first")
+        await first.value
+        XCTAssertEqual(player.loads.map { $0.media.url.lastPathComponent }, ["second.m3u8"])
+        XCTAssertEqual(player.pauses, 1)
+    }
+
+    func testEpisodeReplacementDiscardsPendingHTTPResult() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player)
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        state.transitionHistoryForTesting()
+        await client.respond(0)
+        await seek.value
+        XCTAssertTrue(player.loads.isEmpty)
+        XCTAssertNil(state.sourceTimeshiftStateForTesting)
+        XCTAssertFalse(state.canSeekPlayback)
+    }
+
+    func testNativeFailureRestoresOriginalAtNativePositionWithFreshOwnership() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        player.failLoad = 1
+        let state = try fixture(client: client, player: player)
+        defer { state.transitionHistoryForTesting() }
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        await client.respond(0)
+        await seek.value
+        XCTAssertEqual(player.loads.count, 2)
+        XCTAssertEqual(player.loads.last?.media.url.absoluteString, "https://example.invalid/movie.mp4")
+        XCTAssertEqual(player.loads.last?.position, 4)
+        XCTAssertNotEqual(player.loads.first?.request, player.loads.last?.request)
+        XCTAssertEqual(state.sourceTimeshiftStateForTesting?.requestID, player.loads.last?.request)
+        XCTAssertEqual(player.pauses, 1)
+        XCTAssertTrue(state.canSeekPlayback)
+    }
+
+    func testNativeTransitionDisablesConcurrentSeekAndReplacementPreventsLatePause() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        player.suspendLoad = true
+        let state = try fixture(client: client, player: player)
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        await client.respond(0)
+        let deadline = Date().addingTimeInterval(3)
+        while player.loads.isEmpty, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(player.loads.count, 1)
+        XCTAssertFalse(state.canSeekPlayback)
+        await state.seek(to: 30)
+        let requests = await client.count
+        XCTAssertEqual(requests, 1)
+        state.transitionHistoryForTesting()
+        player.releaseLoad()
+        await seek.value
+        XCTAssertEqual(player.pauses, 0)
+        XCTAssertEqual(player.danmakuResumes, 0)
+        XCTAssertNil(state.sourceTimeshiftStateForTesting)
+    }
+
+    func testCancelledSeekDoesNotChangeMediaAndClearsPendingPresentation() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player)
+        defer { state.transitionHistoryForTesting() }
+        let seek = Task { await state.seek(to: 15) }
+        try await waitForRequests(client, 1)
+        seek.cancel()
+        await client.respond(0)
+        await seek.value
+        XCTAssertTrue(player.loads.isEmpty)
+        XCTAssertFalse(state.playerSnapshot.isSeeking)
+        XCTAssertTrue(state.canSeekPlayback)
+    }
+
+    func testPausedWindowTicksWithoutNativeSnapshotsAndStopsOnReplacement() async throws {
+        let state = try fixture(client: TimeshiftAppHTTP(), player: TimeshiftAppPlayer())
+        defer { state.transitionHistoryForTesting() }
+        let initial = state.playerSnapshot.position
+        try await Task.sleep(nanoseconds: 1_150_000_000)
+        XCTAssertLessThan(state.playerSnapshot.position, initial - 0.8)
+        XCTAssertEqual(state.sourceTimeshiftStateForTesting?.nativeSnapshot.position, 4)
+        state.transitionHistoryForTesting()
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+        XCTAssertEqual(state.playerSnapshot.position, 0)
+    }
+
+    func testDisplayedRightEdgeOfGrowingWindowStillRequestsLiveZero() async throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player, startAgeMilliseconds: 2_000)
+        defer { state.transitionHistoryForTesting() }
+        let displayedEnd = state.playerSnapshot.duration
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let seek = Task { await state.seek(to: displayedEnd) }
+        try await waitForRequests(client, 1)
+        let request = await client.request(at: 0)
+        XCTAssertEqual(request?.url.query, "t=0")
+        await client.respond(0)
+        await seek.value
+        XCTAssertEqual(state.sourceTimeshiftStateForTesting?.timeline.isReplaying, false)
+        XCTAssertEqual(player.loads.count, 1)
+    }
+
+    func testNotYetActiveWindowKeepsOrdinaryVODControlsAndHistory() throws {
+        let client = TimeshiftAppHTTP(), player = TimeshiftAppPlayer()
+        let state = try fixture(client: client, player: player, startAgeMilliseconds: -60_000)
+        defer { state.transitionHistoryForTesting() }
+        XCTAssertNil(state.sourceTimeshiftStateForTesting)
+        XCTAssertTrue(state.canSeekPlayback)
+        XCTAssertTrue(state.canEditPlaybackSkip)
+        XCTAssertEqual(state.sourceTimeshiftHistoryForTesting?.position, 4)
+        XCTAssertEqual(state.sourceTimeshiftHistoryForTesting?.duration, 1_000)
+    }
+
+    func testRealHTTPTaskCancellationReleasesPendingSeekWithoutFailureAlert() async throws {
+        let server = try XtreamNetworkFixture()
+        try await server.start()
+        defer { server.close() }
+        let player = TimeshiftAppPlayer(), state = AppState(environment: nil)
+        let now = try XCTUnwrap(SourceTimeshiftTimeline.milliseconds(Date()))
+        let configuration = try XCTUnwrap(PlaybackTimeshift(urlTemplate: server.url.absoluteString + "/hang?time={time}",
+            startMilliseconds: now - 600_000, windowMilliseconds: 60_000))
+        state.seedSourceTimeshiftForTesting(configuration: configuration, client: URLSessionHTTPClient.isolatedEphemeral(),
+            actions: player.actions, snapshot: .init(status: .paused, position: 4, duration: 1_000))
+        defer { state.transitionHistoryForTesting() }
+        let seek = Task { await state.seek(to: 15) }
+        let deadline = Date().addingTimeInterval(3)
+        while server.requests.isEmpty, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(server.requests.contains { $0.hasPrefix("GET /hang?") })
+        let cancelledAt = Date()
+        seek.cancel()
+        await seek.value
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 2)
+        XCTAssertNil(state.playerPresentedError)
+        XCTAssertTrue(player.loads.isEmpty)
+        XCTAssertFalse(state.playerSnapshot.isSeeking)
+        XCTAssertTrue(state.canSeekPlayback)
+    }
+
+    func testAndroidTemplateRewritesOnlyKnownBridgeAndPreservesTimePlaceholder() throws {
+        let bridge = AndroidDexBridgeClient()
+        let template = bridge.hostReachableProxyURL("http://127.0.0.1:9978/proxy?time={time}&token=a%2Fb")
+        let config = try XCTUnwrap(PlaybackTimeshift(urlTemplate: template, startMilliseconds: 1, windowMilliseconds: 60_000))
+        XCTAssertEqual(config.endpoint(atMilliseconds: 12_345)?.port, 19978)
+        XCTAssertEqual(config.endpoint(atMilliseconds: 12_345)?.query, "time=12345&token=a%2Fb")
+        XCTAssertEqual(bridge.hostReachableProxyURL("https://remote.invalid/proxy?time={time}"), "https://remote.invalid/proxy?time={time}")
+    }
+
+    func testOwnedAndroidTimeshiftCapabilitiesAndIPv6KeepScopedRoutes() throws {
+        let bridge = AndroidDexBridgeClient()
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let template = bridge.hostReachableProxyURL("http://\(host):9978/proxy/timeshift/fixture-id?time={time}")
+            let config = try XCTUnwrap(PlaybackTimeshift(urlTemplate: template, startMilliseconds: 1, windowMilliseconds: 60_000))
+            let endpoint = try XCTUnwrap(config.endpoint(atMilliseconds: 1_234_567_890_123))
+            XCTAssertEqual(endpoint.host, "127.0.0.1")
+            XCTAssertEqual(endpoint.port, 19978)
+            XCTAssertEqual(endpoint.path, "/proxy/timeshift/fixture-id")
+            XCTAssertEqual(endpoint.query, "time=1234567890123")
+        }
+        XCTAssertTrue(AndroidDexBridgeClient.isLoopbackURL("http://[::1]:12345/media"))
+        XCTAssertThrowsError(try bridge.hostReachableMediaURL("http://[::1]:12345/media"))
+        XCTAssertEqual(try bridge.hostReachableMediaURL("http://[::1]:9978/proxy/media/fixture-id"),
+                       "http://127.0.0.1:19978/proxy/media/fixture-id")
+    }
+
+    func testNativeHTTPReplayAndReturnToLiveKeepPauseAndUseResultHeaders() async throws {
+        let server = try XtreamNetworkFixture()
+        try await server.start()
+        defer { server.close() }
+        let player = try MPVPlayerClient(teardownMode: .fullDestroy)
+        try await player.setMuted(true)
+        let state = AppState(environment: nil)
+        let now = try XCTUnwrap(SourceTimeshiftTimeline.milliseconds(Date()))
+        let configuration = try XCTUnwrap(PlaybackTimeshift(urlTemplate: server.url.absoluteString + "/timeshift?time={time}",
+            startMilliseconds: now - 600_000, windowMilliseconds: 60_000))
+        let actions = SourceTimeshiftPlayerActions(load: { media, position, request in
+            try await player.load(media, startPosition: position, requestID: request)
+        }, pause: { try await player.pause() }, mediaURL: { url, _ in url }, resumeDanmaku: { _, _ in })
+        state.seedSourceTimeshiftForTesting(configuration: configuration, client: URLSessionHTTPClient.isolatedEphemeral(),
+            actions: actions, snapshot: .init(status: .paused, position: 0),
+            mediaURL: server.url.appendingPathComponent("original.wav"), subtitleTracks: [])
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 320, height: 180), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let view = MPVOpenGLView(player: player, onError: { XCTFail($0.localizedDescription) }, onSurfaceReady: { _ in }, onSurfaceUnavailable: { _ in })
+        window.contentView = view; view.frame = NSRect(x: 0, y: 0, width: 320, height: 180); view.prepareOpenGL()
+        let reader = Task { @MainActor in
+            for await event in player.events {
+                if case .snapshot(let snapshot, let request) = event { state.observeSourceTimeshiftForTesting(snapshot, requestID: request) }
+            }
+        }
+        let renderer = Task { @MainActor in
+            while !Task.isCancelled { view.draw(view.bounds); try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        do {
+            try await player.load(XCTUnwrap(state.sourceTimeshiftMediaForTesting), startPosition: nil,
+                requestID: XCTUnwrap(state.sourceTimeshiftStateForTesting?.requestID))
+            try await player.pause()
+            let pauseDeadline = Date().addingTimeInterval(3)
+            while state.sourceTimeshiftStateForTesting?.nativeSnapshot.status != .paused, Date() < pauseDeadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(state.sourceTimeshiftStateForTesting?.nativeSnapshot.status, .paused)
+            await state.seek(to: 15)
+            let replayDeadline = Date().addingTimeInterval(3)
+            while state.sourceTimeshiftStateForTesting?.nativeSnapshot.status != .paused, Date() < replayDeadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(state.sourceTimeshiftStateForTesting?.nativeSnapshot.status, .paused)
+            XCTAssertEqual(state.sourceTimeshiftStateForTesting?.timeline.isReplaying, true)
+            XCTAssertEqual(state.playerSnapshot.position, 15, accuracy: 2)
+            XCTAssertLessThan(state.sourceTimeshiftStateForTesting?.nativeSnapshot.position ?? 100, 2)
+            await state.seek(to: state.playerSnapshot.duration)
+            let liveDeadline = Date().addingTimeInterval(3)
+            while state.sourceTimeshiftStateForTesting?.nativeSnapshot.status != .paused, Date() < liveDeadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(state.sourceTimeshiftStateForTesting?.timeline.isReplaying, false)
+            XCTAssertEqual(state.sourceTimeshiftStateForTesting?.nativeSnapshot.status, .paused)
+            XCTAssertGreaterThan(state.playerSnapshot.position, 57)
+            let requests = server.requests
+            XCTAssertEqual(requests.filter { $0.hasPrefix("GET /timeshift?") }.count, 2)
+            XCTAssertTrue(requests.contains { $0.hasPrefix("GET /timeshift?time=0 ") })
+            XCTAssertTrue(requests.contains { $0.hasPrefix("GET /audio.wav?") && $0.lowercased().contains("x-timeshift-result: fixture") })
+            XCTAssertFalse(requests.filter { $0.hasPrefix("GET /timeshift?") }.contains { $0.lowercased().contains("x-timeshift-result:") })
+        } catch {
+            state.transitionHistoryForTesting(); renderer.cancel(); reader.cancel(); view.tearDown()
+            await player.shutdown(); window.close(); throw error
+        }
+        state.transitionHistoryForTesting(); renderer.cancel(); reader.cancel(); view.tearDown()
+        await player.shutdown(); window.close()
+    }
+}
+
+private actor TimeshiftAppHTTP: HTTPClient {
+    private var calls: [(HTTPRequest, CheckedContinuation<HTTPResponse, Never>?)] = []
+    var count: Int { calls.count }
+    func request(at index: Int) -> HTTPRequest? { calls.indices.contains(index) ? calls[index].0 : nil }
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        await withCheckedContinuation { calls.append((request, $0)) }
+    }
+    func respond(_ index: Int, status: Int = 200, name: String = "replay") {
+        guard calls.indices.contains(index), let continuation = calls[index].1 else { return }
+        let request = calls[index].0
+        calls[index].1 = nil
+        let body = Data("{\"url\":\"https://media.invalid/\(name).m3u8\",\"parse\":0,\"header\":{\"Referer\":\"https://fixture.invalid/\"}}".utf8)
+        continuation.resume(returning: .init(url: request.url, statusCode: status, headers: [:], body: body))
+    }
+}
+
+@MainActor
+private final class TimeshiftAppPlayer {
+    var loads: [(media: ResolvedMedia, position: Double?, request: UUID)] = []
+    var pauses = 0, danmakuResumes = 0
+    var failLoad: Int?
+    var suspendLoad = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    var actions: SourceTimeshiftPlayerActions {
+        .init(load: { media, position, request in
+            self.loads.append((media, position, request))
+            if self.suspendLoad { await withCheckedContinuation { self.continuation = $0 } }
+            if self.loads.count == self.failLoad { throw AppError.playback("Fixture native load failure") }
+        }, pause: { self.pauses += 1 }, mediaURL: { url, _ in url }, resumeDanmaku: { _, _ in self.danmakuResumes += 1 })
+    }
+    func releaseLoad() { continuation?.resume(); continuation = nil }
+}
+
+final class FongMiPlaybackMetadataAppTests: XCTestCase {
+    func testSubtitleCommandAndSelectionHonorExplicitFlags() {
+        let url = URL(string: "https://media.invalid/sub.srt")!
+        XCTAssertEqual(MPVPlayerClient.subtitleLoadCommand(.init(url: url, name: "简体", language: "zh-Hans", flags: 3)),
+            ["sub-add", url.absoluteString, "auto+forced+default", "简体", "zh-Hans"])
+        XCTAssertEqual(MPVPlayerClient.subtitleLoadCommand(.init(url: url))[2], "auto+default")
+        let tracks = [MediaTrack(id: 1, type: .subtitle, title: "中文", language: "zh-Hans", isForced: true, isDefault: true),
+                      MediaTrack(id: 2, type: .subtitle, title: "English", language: "en", isForced: false, isDefault: false),
+                      MediaTrack(id: 3, type: .subtitle, title: "English default", language: "en", isForced: false, isDefault: true)]
+        XCTAssertEqual(MPVPlayerClient.preferredSubtitleTrack(in: tracks)?.id, 3)
+        XCTAssertEqual(PlayerSubtitleTrackPreference.matchingTrack(in: tracks,
+            preference: .init(track: tracks[0]))?.id, 1, "An explicit user choice still wins over automatic scoring")
+    }
+
+    @MainActor
+    func testNativeSubtitlesKeepNamesLanguagesFlagsAndRemainDisabledUntilSelected() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ok159-subtitles-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let video = directory.appendingPathComponent("fixture.y4m")
+        var bytes = Data("YUV4MPEG2 W160 H90 F10:1 Ip A1:1 C420jpeg\n".utf8)
+        for _ in 0..<300 {
+            bytes.append(Data("FRAME\n".utf8))
+            bytes.append(Data(repeating: 70, count: 160 * 90))
+            bytes.append(Data(repeating: 128, count: 160 * 90 / 2))
+        }
+        try bytes.write(to: video)
+        let full = directory.appendingPathComponent("full.srt")
+        let forced = directory.appendingPathComponent("forced.srt")
+        for url in [full, forced] {
+            try Data("1\n00:00:00,000 --> 00:00:29,000\nOKVideo subtitle fixture\n".utf8).write(to: url)
+        }
+        let player = try MPVPlayerClient(teardownMode: .fullDestroy)
+        try await player.setMuted(true)
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 320, height: 180), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let view = MPVOpenGLView(player: player, onError: { XCTFail("Renderer: \($0)") }, onSurfaceReady: { _ in }, onSurfaceUnavailable: { _ in })
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        view.prepareOpenGL()
+        var latest = PlayerSnapshot()
+        let reader = Task { @MainActor in
+            for await event in player.events {
+                if case .snapshot(let snapshot, _) = event { latest = snapshot }
+            }
+        }
+        let renderer = Task { @MainActor in
+            while !Task.isCancelled {
+                view.draw(view.bounds)
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        do {
+            let media = ResolvedMedia(url: video, headers: [:], subtitleTracks: [
+                .init(url: full, name: "完整英文", language: "en", flags: 1),
+                .init(url: forced, name: "简体标志", language: "zh-Hans", flags: 2)],
+                siteKey: "fixture", sourceName: "line", episodeName: "1")
+            try await player.load(media, startPosition: nil, requestID: UUID())
+            let deadline = Date().addingTimeInterval(5)
+            while latest.tracks.filter({ $0.type == .subtitle }).count < 2, Date() < deadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let tracks = latest.tracks.filter { $0.type == .subtitle }
+            XCTAssertEqual(tracks.count, 2)
+            XCTAssertTrue(tracks.allSatisfy { !$0.isSelected })
+            let english = try XCTUnwrap(tracks.first { $0.title == "完整英文" })
+            let chinese = try XCTUnwrap(tracks.first { $0.title == "简体标志" })
+            XCTAssertEqual(english.language, "en")
+            XCTAssertEqual(english.isDefault, true)
+            XCTAssertEqual(english.isForced, false)
+            XCTAssertEqual(chinese.language, "zh-Hans")
+            XCTAssertEqual(chinese.isDefault, false)
+            XCTAssertEqual(chinese.isForced, true)
+            XCTAssertEqual(MPVPlayerClient.preferredSubtitleTrack(in: tracks)?.id, english.id)
+            try await player.selectTrack(id: chinese.id, type: .subtitle)
+            let selectDeadline = Date().addingTimeInterval(3)
+            while !latest.tracks.contains(where: { $0.type == .subtitle && $0.id == chinese.id && $0.isSelected }), Date() < selectDeadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertTrue(latest.tracks.contains { $0.type == .subtitle && $0.id == chinese.id && $0.isSelected })
+            try await player.selectTrack(id: -1, type: .subtitle)
+            let disableDeadline = Date().addingTimeInterval(3)
+            while latest.tracks.contains(where: { $0.type == .subtitle && $0.isSelected }), Date() < disableDeadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertFalse(latest.tracks.contains { $0.type == .subtitle && $0.isSelected })
+        } catch {
+            renderer.cancel(); reader.cancel(); view.tearDown()
+            await player.shutdown(); window.close(); throw error
+        }
+        renderer.cancel(); reader.cancel(); view.tearDown()
+        await player.shutdown(); window.close()
+    }
+}
+
 final class BilibiliPlaybackFixTests: XCTestCase {
     private struct JavaBiliFixture: SiteProvider {
         let site = SiteConfiguration(key: "Bili", name: "Bili fixture", type: 3, api: "csp_BiliGuard")
@@ -201,6 +630,8 @@ final class BilibiliPlaybackFixTests: XCTestCase {
         value.isPausedForCache = true
         XCTAssertFalse(DASHPlaybackPolicy.restored(snapshot: value, target: 133, paused: false))
         value.isPausedForCache = false; value.status = .paused
+        XCTAssertFalse(DASHPlaybackPolicy.restored(snapshot: value, target: 133, paused: true))
+        value.position = 133.08
         XCTAssertTrue(DASHPlaybackPolicy.restored(snapshot: value, target: 133, paused: true))
         value.position = 0
         XCTAssertFalse(DASHPlaybackPolicy.restored(snapshot: value, target: 133, paused: true))
@@ -2351,6 +2782,90 @@ private actor LiveValidationAppGate {
         await withCheckedContinuation { continuation = $0 }
     }
     func release() { open = true; continuation?.resume(); continuation = nil }
+}
+
+@MainActor
+final class PlayerSeekOwnershipTests: XCTestCase {
+    private func progress(_ position: Double, owner: PlayerSeekTransaction? = nil) -> PlayerSnapshot {
+        var value = PlayerSnapshot(status: .playing, position: position, duration: 600)
+        value.seekTransaction = owner
+        return value
+    }
+
+    func testSourceSkipClaimsTimelineAfterManualSeekAndYieldsToNextManualSeek() throws {
+        let state = PlayerSnapshotState(snapshot: progress(10))
+        let manual = PlayerSeekTransaction(id: UUID(), target: 80, phase: .completed)
+        state.beginSeek(id: manual.id, target: manual.target)
+        state.update(progress(80, owner: manual))
+        let skip = PlayerSeekTransaction(id: UUID(), target: 160, phase: .completed)
+        let pending = try XCTUnwrap(state.beginSeek(id: skip.id, target: skip.target, automatic: true))
+        XCTAssertEqual(pending.seekTransaction?.id, skip.id)
+        state.update(pending)
+        state.update(progress(164, owner: skip))
+        XCTAssertEqual(state.displayedPosition, 164)
+        let latest = UUID()
+        state.beginSeek(id: latest, target: 300)
+        XCTAssertNil(state.beginSeek(id: UUID(), target: 400, automatic: true))
+        state.update(progress(165, owner: skip))
+        state.failSeek(id: skip.id, preflight: .init(underlying: CancellationError(), retained: manual))
+        XCTAssertEqual(state.requestedSeek?.id, latest)
+        XCTAssertEqual(state.pendingSeekTarget, 300)
+    }
+
+    func testRejectedFirstSeekResumesUntaggedProgressAndExcludesRejectedID() throws {
+        let state = PlayerSnapshotState(snapshot: progress(12))
+        let id = UUID()
+        state.update(try XCTUnwrap(state.beginSeek(id: id, target: 99)))
+        state.failSeek(id: id, preflight: .init(underlying: CancellationError(), retained: nil))
+        XCTAssertNil(state.pendingSeekTarget)
+        XCTAssertFalse(state.snapshot.isSeeking)
+        state.update(progress(15))
+        state.update(progress(99, owner: .init(id: id, target: 99, phase: .completed)))
+        state.update(progress(599, owner: .init(id: UUID(), target: 599, phase: .failed)))
+        XCTAssertEqual(state.displayedPosition, 15)
+        state.resetSeek()
+        state.update(progress(0))
+        XCTAssertEqual(state.displayedPosition, 0)
+    }
+
+    func testPreflightRejectionRestoresOnlyNativeOwnerAcrossRapidSeeks() throws {
+        let state = PlayerSnapshotState(snapshot: progress(20))
+        let retained = PlayerSeekTransaction(id: UUID(), target: 65, phase: .completed)
+        state.beginSeek(id: retained.id, target: retained.target)
+        state.update(progress(65, owner: retained))
+        let intermediate = UUID(), rejected = UUID()
+        state.update(try XCTUnwrap(state.beginSeek(id: intermediate, target: 90)))
+        state.update(try XCTUnwrap(state.beginSeek(id: rejected, target: 222)))
+        state.failSeek(id: rejected, preflight: .init(underlying: CancellationError(), retained: retained))
+        XCTAssertEqual(state.requestedSeek, retained)
+        XCTAssertNil(state.pendingSeekTarget)
+        state.update(progress(72, owner: retained))
+        state.update(progress(222, owner: .init(id: rejected, target: 222, phase: .completed)))
+        state.update(progress(90, owner: .init(id: intermediate, target: 90, phase: .failed)))
+        state.update(progress(23))
+        XCTAssertEqual(state.displayedPosition, 72)
+
+        var stillPending = PlayerSeekTransaction(id: UUID(), target: 140)
+        state.beginSeek(id: stillPending.id, target: stillPending.target)
+        let last = UUID()
+        state.update(try XCTUnwrap(state.beginSeek(id: last, target: 290)))
+        state.failSeek(id: last, preflight: .init(underlying: CancellationError(), retained: stillPending))
+        XCTAssertEqual(state.pendingSeekTarget, 140)
+        stillPending.phase = .completed
+        state.update(progress(143, owner: stillPending))
+        XCTAssertEqual(state.displayedPosition, 143)
+    }
+
+    func testAcceptedCommandFailureKeepsNativeOwner() throws {
+        let state = PlayerSnapshotState(snapshot: progress(35))
+        let id = UUID()
+        state.update(try XCTUnwrap(state.beginSeek(id: id, target: 70)))
+        state.failSeek(id: id)
+        state.update(progress(99))
+        XCTAssertEqual(state.displayedPosition, 35)
+        state.update(progress(39, owner: .init(id: id, target: 70, phase: .failed)))
+        XCTAssertEqual(state.displayedPosition, 39)
+    }
 }
 
 @MainActor
@@ -6784,7 +7299,7 @@ final class OKVideoMacTests: XCTestCase {
         XCTAssertTrue(options.contains("cache-secs=60"))
         XCTAssertTrue(options.contains("demuxer-max-bytes=128MiB"))
         XCTAssertTrue(options.contains("demuxer-max-back-bytes=32MiB"))
-        XCTAssertTrue(options.contains("demuxer-hysteresis-secs=10"))
+        XCTAssertTrue(options.contains("demuxer-hysteresis-secs=55"))
         XCTAssertTrue(options.contains("demuxer-lavf-format=hls"))
 
         let fallback = MPVTVBoxPlaybackPolicy.loadCommand(
@@ -6805,8 +7320,55 @@ final class OKVideoMacTests: XCTestCase {
         let fallback = MPVTVBoxPlaybackPolicy.loadCommand(for: media, omitFormatHint: true, startPosition: 1008.25).last!
         XCTAssertTrue(fallback.contains("start=1008.250"))
         XCTAssertFalse(fallback.contains("demuxer-lavf-format"))
-        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last!.contains("start=0.000"))
-        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media, startPosition: .nan).last!.contains("start=0.000"))
+        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last!.contains("start=none"))
+        XCTAssertTrue(MPVTVBoxPlaybackPolicy.loadCommand(for: media, startPosition: .nan).last!.contains("start=none"))
+    }
+
+    func testTVBoxHLSRefillAndZeroStartAreScopedToRemoteOnDemandMedia() throws {
+        var media = ResolvedMedia(url: URL(string: "https://example.test/film.M3U8?route=1")!,
+                                  headers: [:], format: nil, siteKey: "fixture", sourceName: "line",
+                                  episodeName: "1", transportProfile: .tvBox)
+        for omitHint in [false, true] {
+            let fields = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(
+                for: media, omitFormatHint: omitHint, startPosition: 0
+            ).last).split(separator: ",")
+            XCTAssertTrue(fields.contains("start=none"))
+            XCTAssertTrue(fields.contains("demuxer-hysteresis-secs=55"))
+            XCTAssertFalse(fields.contains("demuxer-hysteresis-secs=10"))
+        }
+        for url in ["file:///tmp/test.m3u8", "https://example.test/file.mp4",
+                    "https://example.test/file.mpd", "https://example.test/live.m3u8"] {
+            media.url = try XCTUnwrap(URL(string: url))
+            if url.hasSuffix("/live.m3u8") { media.compatibilityPolicy = .nativeXtreamLive }
+            let options = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last)
+            XCTAssertTrue(options.contains("demuxer-hysteresis-secs=10"))
+            XCTAssertTrue(options.contains("start=0.000"))
+        }
+    }
+
+    func testHLSRecoveryPreservesByteSourceAndLiveOptions() throws {
+        var media = ResolvedMedia(url: try XCTUnwrap(URL(string: "https://example.test/movie.m3u8")),
+                                  headers: [:], format: nil, siteKey: "fixture", sourceName: "line",
+                                  episodeName: "1", transportProfile: .tvBox)
+        let bytes = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(
+            for: media, startPaused: true, sourceOverride: "okvideo-bytes://local/fixture"
+        ).last).split(separator: ",")
+        XCTAssertTrue(bytes.contains("demuxer-hysteresis-secs=30"))
+        XCTAssertTrue(bytes.contains("start=0.000"))
+        XCTAssertTrue(bytes.contains("cache-pause-wait=3"))
+        XCTAssertEqual(bytes.filter { $0 == "pause=yes" }.count, 1)
+
+        let resume = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(
+            for: media, omitFormatHint: true, startPosition: 5.625, startPaused: true
+        ).last).split(separator: ",")
+        XCTAssertTrue(resume.contains("start=5.625"))
+        XCTAssertTrue(resume.contains("demuxer-hysteresis-secs=55"))
+        XCTAssertEqual(resume.filter { $0 == "pause=yes" }.count, 1)
+
+        media.siteKey = "live"
+        let live = try XCTUnwrap(MPVTVBoxPlaybackPolicy.loadCommand(for: media).last)
+        XCTAssertTrue(live.contains("demuxer-hysteresis-secs=10"))
+        XCTAssertTrue(live.contains("start=0.000"))
     }
 
     func testTVBoxSeekRequiresCurrentPositionAndReadyTransport() {
@@ -19467,7 +20029,7 @@ final class OKVideoMacTests: XCTestCase {
         XCTAssertEqual(overriddenRatio ?? 0, 4.0 / 3.0, accuracy: 0.0001)
         XCTAssertEqual(decodedRatio ?? 0, 4.0 / 3.0, accuracy: 0.0001)
         XCTAssertEqual(
-            PlayerViewportPolicy.panscan(siteKey: "live"),
+            PlayerViewport().panscan,
             0,
             accuracy: 0.0001
         )
@@ -22035,6 +22597,312 @@ final class TransferReceiptContractTests: XCTestCase {
 }
 
 final class NodeBundleCompatibilityTests: XCTestCase {
+    func testSelectedSourceNetworkIsInstalledBeforeBundleStartAndRetainsProfileAcrossPolicyChange() async throws {
+        guard let base = ProcessInfo.processInfo.environment["OKVIDEO_JOURNEY_HTTP"], let port = URL(string: base)?.port else {
+            throw XCTSkip("Requires the controlled original Android relay fixture")
+        }
+        let script = #"""
+        'use strict'; let server, result;
+        module.exports = { async start() {
+          void catDartServerPort;
+          result = await (await fetch('http://fixture.invalid:FIXTURE_HTTP_PORT/echo')).text();
+          server = catServerFactory((req,res) => {
+            res.setHeader('Content-Type','application/json');
+            if (req.url === '/config') { res.end('{"video":{"sites":[{"key":"nodejs_fixture","name":"Network fixture","type":3,"api":"/spider/fixture/3"}]}}'); return; }
+            if (req.url === '/check') { res.end('{"ok":true}'); return; }
+            res.end(JSON.stringify({result}));
+          }); server.listen(Number(process.env.DEV_HTTP_PORT), '127.0.0.1');
+        }, stop() { return new Promise(resolve => server ? server.close(resolve) : resolve()); } };
+        """#.replacingOccurrences(of: "FIXTURE_HTTP_PORT", with: String(port))
+        XCTAssertEqual(try NodeRuntimeContractDetector.detect(validatedBundleData: Data(script.utf8)), .hostIntegrated)
+        let fixture = try makeLegacyCacheFixture(script: Data(script.utf8))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let service = NodeBundleRuntimeService(applicationSupportDirectory: fixture.applicationSupportDirectory,
+            cacheDirectory: fixture.cacheDirectory,
+            remoteHTTPClient: NodeProviderStubHTTPClient { _ in throw URLError(.notConnectedToInternet) },
+            nodeExecutableURL: try testNodeExecutableURL(), readinessTimeout: 30, readinessPollInterval: 0.02,
+            prepareSourceNetwork: { context in
+                let response = try await URLSessionHTTPClient.isolatedLoopback().send(.init(
+                    url: URL(string: "http://127.0.0.1:19978/v1/source-network")!, method: .post,
+                    headers: ["Content-Type": "application/json"], body: try JSONEncoder().encode(context), retryPolicy: .none))
+                let object = try JSONSerialization.jsonObject(with: response.body) as! [String: Any]
+                return URL(string: "http://127.0.0.1:19978/v1/source-network/" + (object["token"] as! String))!
+            })
+        do {
+            let id = UUID()
+            var storageKeys: [String] = []
+            for label in ["first", "second"] {
+                let configuration = try ConfigurationParser().parse(Data("{\"headers\":[{\"host\":\"fixture.invalid\",\"header\":{\"X-Captured\":\"\(label)\"}}]}".utf8))
+                let context = ConfigurationRequestContext(configurationID: id.uuidString.lowercased(), hosts: ["fixture.invalid=10.0.2.2"], networkPolicy: try ConfigurationNetworkPolicy.resolve(configuration, selection: .init()))
+                storageKeys.append(NodeRuntimeProfileNamespace(configurationID: id, descriptor: try NodeBundleSourceDescriptor(url: fixture.sourceURL), networkContext: context).storageKey)
+                let endpoint = try await service.ensureReady(from: fixture.sourceURL, configurationID: id, startupStrategy: .cacheOnly, networkContext: context)
+                let (bytes, response) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("result"))
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+                let value = try JSONDecoder().decode(JSONValue.self, from: bytes)
+                XCTAssertEqual(value.objectValue?["result"]?.stringValue, label)
+            }
+            XCTAssertEqual(storageKeys[0], storageKeys[1], "Changing routing must not erase the login profile")
+            await service.stop()
+        } catch { await service.stop(); throw error }
+    }
+
+
+    func testNativePlaybackHostPreservesPOSTOwnerAndSurvivesActionMailboxExpiry() async throws {
+        let script = #"""
+        'use strict';
+        let server, late = null;
+        module.exports = {
+          async start() {
+            const host = `http://127.0.0.1:${catDartServerPort()}`;
+            const call = async (action, opt = {}) => (await fetch(host + '/msg', {method:'POST',
+              headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,opt})})).json();
+            server = catServerFactory(async (request,response) => {
+              response.setHeader('Content-Type','application/json');
+              if (request.url === '/config') { response.end(JSON.stringify({video:{sites:[
+                {key:'nodejs_fixture',name:'Playback fixture',type:3,api:'/spider/fixture/3'}]}})); return; }
+              if (request.url === '/check') { response.end('{"ok":true}'); return; }
+              if (request.url === '/late') { response.end(JSON.stringify(late)); return; }
+              if (request.url === '/spider/fixture/3/play') {
+                let body = ''; for await (const chunk of request) body += chunk;
+                const data = JSON.parse(body);
+                const info = await call('getPlayInfo', {playbackRequestID:'spoof',requestGeneration:999});
+                const pushed = await call('danmuPush', {url:'/fixture.xml'});
+                const cleared = await call('clearDanmu');
+                const emptyPush = await call('danmuPush', {url:''});
+                if (data.late) setTimeout(async () => { late = await call('getPlayInfo'); }, 66000).unref();
+                response.end(JSON.stringify({info,pushed,cleared,emptyPush})); return;
+              }
+              response.end(JSON.stringify(await call('getPlayInfo', {playbackRequestID:'spoof'})));
+            });
+            void catServerFactory;
+            server.listen(Number(process.env.DEV_HTTP_PORT), '127.0.0.1');
+          },
+          stop() { return new Promise(resolve => server ? server.close(resolve) : resolve()); }
+        };
+        """#
+        let fixture = try makeLegacyCacheFixture(script: Data(script.utf8))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let service = makeOfflineRuntime(fixture: fixture, nodeExecutableURL: try testNodeExecutableURL(),
+            readinessTimeout: 30, readinessPollInterval: 0.02)
+        await service.setNativePlaybackHandler { action, options, profile in
+            if options.objectValue?["siteIdentity"] == .string("oversized") {
+                return .object(["success": .bool(true), "code": .integer(0), "title": .string(String(repeating: "x", count: 70000))])
+            }
+            return .object(["ok": .bool(true), "success": .bool(true), "code": .integer(0),
+                "action": .string(action), "owner": options, "profile": .string(profile)])
+        }
+        do {
+            let configuration = UUID()
+            let endpoint = try await service.ensureReady(from: fixture.sourceURL, configurationID: configuration)
+            let http = URLSession(configuration: .ephemeral)
+            defer { http.invalidateAndCancel() }
+            let first = UUID(), second = UUID()
+            func request(_ id: UUID, generation: Int, late: Bool) -> URLRequest {
+                var value = URLRequest(url: endpoint.appendingPathComponent("spider/fixture/3/play"))
+                value.httpMethod = "POST"; value.httpBody = Data("{\"late\":\(late)}".utf8)
+                value.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "X-OKVideo-Transfer-Request-ID")
+                value.setValue(String(generation), forHTTPHeaderField: "X-OKVideo-Transfer-Generation")
+                value.setValue(id.uuidString.lowercased(), forHTTPHeaderField: "X-OKVideo-Authorization-Challenge-ID")
+                value.setValue(configuration.uuidString, forHTTPHeaderField: "X-OKVideo-Configuration-ID")
+                value.setValue("revision", forHTTPHeaderField: "X-OKVideo-Semantic-Revision")
+                value.setValue("site", forHTTPHeaderField: "X-OKVideo-Site-Identity")
+                return value
+            }
+            async let a = http.data(for: request(first, generation: 1, late: true))
+            async let b = http.data(for: request(second, generation: 2, late: false))
+            let results = try await [a, b]
+            for (index, result) in results.enumerated() {
+                let json = try JSONDecoder().decode(JSONValue.self, from: result.0).objectValue
+                for field in ["info", "pushed", "cleared", "emptyPush"] {
+                    let reply = json?[field]?.objectValue
+                    XCTAssertEqual(reply?["success"], .bool(true))
+                    XCTAssertEqual(reply?["action"], .string(field == "info" ? "getPlayInfo" : field == "pushed" ? "danmuPush" : "clearDanmu"))
+                    XCTAssertEqual(reply?["owner"]?.objectValue?["playbackRequestID"],
+                        .string((index == 0 ? first : second).uuidString.lowercased()))
+                    XCTAssertEqual(reply?["owner"]?.objectValue?["requestGeneration"], .integer(Int64(index + 1)))
+                    XCTAssertEqual(reply?["owner"]?.objectValue?["configurationID"], .string(configuration.uuidString))
+                    XCTAssertEqual(reply?["owner"]?.objectValue?["runtimeModulePath"], .string("/spider/fixture/3"))
+                    XCTAssertEqual(reply?["profile"]?.stringValue?.count, 64)
+                }
+            }
+            var oversized = request(UUID(), generation: 3, late: false)
+            oversized.setValue("oversized", forHTTPHeaderField: "X-OKVideo-Site-Identity")
+            let oversizedStart = Date()
+            let (oversizedBytes, _) = try await http.data(for: oversized)
+            let oversizedResult = try JSONDecoder().decode(JSONValue.self, from: oversizedBytes)
+            XCTAssertEqual(oversizedResult.objectValue?["info"], NodePlaybackHost.failure)
+            XCTAssertLessThan(Date().timeIntervalSince(oversizedStart), 5, "Oversized replies fail without waiting for the 10-second host timeout")
+            let (unowned, _) = try await http.data(from: endpoint.appendingPathComponent("unowned"))
+            XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: unowned), NodePlaybackHost.failure)
+            let deadline = Date().addingTimeInterval(75)
+            var delayed: JSONValue = .null
+            while Date() < deadline, delayed == .null {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                let (bytes, _) = try await http.data(from: endpoint.appendingPathComponent("late"))
+                delayed = try JSONDecoder().decode(JSONValue.self, from: bytes)
+            }
+            XCTAssertEqual(delayed.objectValue?["success"], .bool(true))
+            XCTAssertEqual(delayed.objectValue?["owner"]?.objectValue?["playbackRequestID"], .string(first.uuidString.lowercased()))
+            await service.stop()
+        } catch { await service.stop(); throw error }
+    }
+    func testFongMiWebMessagesKeepLargeCookieConditionsAndInitializationOwner() async throws {
+        let script = #"""
+        'use strict';
+        let server, counts = {init:0, action:0, home:0}, lastAck;
+        module.exports = {
+          start() {
+            server = catServerFactory((request,response) => {
+              response.setHeader('Content-Type','application/json');
+              if (request.url === '/config') {
+                response.end(JSON.stringify({video:{sites:[{key:'nodejs_web_fixture',name:'Web fixture',type:3,api:'/spider/web_fixture/3'}]}}));
+                return;
+              }
+              if (request.url === '/counts') { response.end(JSON.stringify({counts,lastAck})); return; }
+              let body=''; request.on('data', chunk => body+=chunk);
+              request.on('end', async () => {
+                const route = request.url.split('/').pop();
+                if (route in counts) counts[route]++;
+                const value = body ? JSON.parse(body) : {};
+                if (route === 'action' || (route === 'init' && value.ext === 'open-init')) {
+                  const opt = {url: value.action === 'invalid' ? 'file:///tmp/forbidden' : 'https://login.example.test/start',
+                    mode:'view', cookie:Array.from({length:8}, (_,i) => ({keys:Array.from({length:4}, (_,k) => 'k'+i+k+'a'.repeat(300))}))};
+                  const ack = await fetch(`http://127.0.0.1:${catDartServerPort()}/msg`, {
+                    method:'POST',headers:{'Content-Type':'application/json'},
+                    body:JSON.stringify({action:route === 'init' ? 'openInternalWebview' : 'openWeb',opt})});
+                  lastAck = await ack.json();
+                  response.end(value.action === 'invalid' ? 'null' : 'not-json');
+                } else response.end('{}');
+              });
+            });
+            server.listen(Number(process.env.DEV_HTTP_PORT), '127.0.0.1');
+          },
+          stop() { return new Promise(resolve => server ? server.close(resolve) : resolve()); }
+        };
+        """#
+        let fixture = try makeLegacyCacheFixture(script: Data(script.utf8))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let service = makeOfflineRuntime(fixture: fixture, nodeExecutableURL: try testNodeExecutableURL(),
+            readinessTimeout: 10, readinessPollInterval: 0.02)
+        let configID = UUID()
+        let endpoint = try await service.ensureReady(from: fixture.sourceURL, configurationID: configID)
+        let key = NodeRuntimeProfileNamespace(configurationID: configID,
+            descriptor: try NodeBundleSourceDescriptor(url: fixture.sourceURL)).storageKey
+        let client = URLSessionHTTPClient(configuration: .ephemeral)
+        func provider(ext: JSONValue? = nil) throws -> NodeHTTPSpiderSiteProvider {
+            try NodeHTTPSpiderSiteProvider(site: .init(key: UUID().uuidString, name: "Web fixture", type: 3,
+                api: "node:/spider/web_fixture/3", ext: ext,
+                extra: ["okNodeHostMessageBridge": .bool(true), "okNodeProfileIdentity": .string(key)]),
+                baseURL: endpoint, httpClient: client)
+        }
+        do {
+            let actionProvider = try provider()
+            for isInit in [false, true] {
+                do {
+                    if isInit { _ = try await provider(ext: .string("open-init")).home() }
+                    else { _ = try await actionProvider.action("login") }
+                    XCTFail("Expected an owned web request before decoding non-JSON")
+                } catch let web as NodeWebAuthorizationRequired {
+                    XCTAssertEqual(web.webProfileKey, key)
+                    XCTAssertEqual(web.completionMode, .providerCookies)
+                    XCTAssertNotNil(web.requestID)
+                    XCTAssertEqual(web.providerWebRequest?.groups.count, 8)
+                    XCTAssertEqual(web.providerWebRequest?.groups.first?.keys.count, 4)
+                    XCTAssertEqual(web.websiteURL.host, "login.example.test")
+                }
+            }
+            func concurrentMessage(_ id: String) async throws -> CatPawHostMessage? {
+                let response = try await client.send(HTTPRequest(
+                    url: endpoint.appendingPathComponent("spider/web_fixture/3/action"), method: .post,
+                    headers: ["Content-Type": "application/json", "X-OKVideo-Invocation-ID": id],
+                    body: Data(#"{"action":"login"}"#.utf8), retryPolicy: .none))
+                XCTAssertEqual(response.headers["X-OKVideo-Host-Message-Pending"], "1")
+                XCTAssertEqual(response.headers["X-OKVideo-Invocation-ID"], id)
+                return try await CatPawHostMessageBridge(httpClient: client).poll(
+                    invocationID: id, baseURL: endpoint, waitMilliseconds: 0)
+            }
+            let firstID = UUID().uuidString.lowercased(), secondID = UUID().uuidString.lowercased()
+            async let first = concurrentMessage(firstID)
+            async let second = concurrentMessage(secondID)
+            let messages = try await (first, second)
+            XCTAssertEqual(messages.0?.opt.objectValue?["requestID"], .string(firstID))
+            XCTAssertEqual(messages.1?.opt.objectValue?["requestID"], .string(secondID))
+            let invalid = try await actionProvider.action("invalid")
+            XCTAssertEqual(invalid, .null)
+            let (data, _) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("counts"))
+            let result = try JSONDecoder().decode(JSONValue.self, from: data)
+            XCTAssertEqual(result.objectValue?["counts"]?.objectValue?["action"], .integer(4))
+            XCTAssertEqual(result.objectValue?["counts"]?.objectValue?["init"], .integer(2))
+            XCTAssertEqual(result.objectValue?["counts"]?.objectValue?["home"], .integer(0))
+            XCTAssertEqual(result.objectValue?["lastAck"]?.objectValue?["success"], .bool(false))
+            XCTAssertEqual(result.objectValue?["lastAck"]?.objectValue?["code"], .integer(-1))
+            await service.stop()
+        } catch { await service.stop(); throw error }
+    }
+
+    func testNativeWebHostWorksDuringStartupAndKeepsConfigurationOwnership() async throws {
+        let script = #"""
+        'use strict';
+        let server;
+        module.exports = {
+          async start() {
+            const host = `http://127.0.0.1:${catDartServerPort()}`;
+            const call = async (action, opt = {}) => {
+              const response = await fetch(host + '/msg', {method:'POST',
+                headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,opt})});
+              return response.json();
+            };
+            const before = await call('getCookie', {url:'https://node-fixture.example.test/'});
+            const saved = await call('setCookie', {url:'https://node-fixture.example.test/',
+              cookie:'session=fixture-secret; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=3600'});
+            const after = await call('getCookie', {url:'https://node-fixture.example.test/'});
+            const ua = await call('getUserAgent');
+            const denied = (await fetch(host + '/native-host')).status;
+            const result = {before,saved,after,ua,denied};
+            server = catServerFactory((request,response) => {
+              response.setHeader('Content-Type','application/json');
+              response.end(JSON.stringify(request.url === '/config'
+                ? {video:{sites:[{key:'nodejs_web_fixture',name:'Web fixture',type:3,api:'/spider/web_fixture/3'}]}}
+                : result));
+            });
+            void catServerFactory;
+            server.listen(Number(process.env.DEV_HTTP_PORT), '127.0.0.1');
+          },
+          stop() { return new Promise(resolve => server ? server.close(resolve) : resolve()); }
+        };
+        """#
+        let fixture = try makeLegacyCacheFixture(script: Data(script.utf8))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let service = makeOfflineRuntime(fixture: fixture, nodeExecutableURL: try testNodeExecutableURL(),
+            readinessTimeout: 30, readinessPollInterval: 0.02)
+        let configuration = UUID()
+        for (id, previous) in [(configuration, ""), (configuration, "session=fixture-secret"), (UUID(), "")] {
+            let endpoint: URL
+            do { endpoint = try await service.ensureReady(from: fixture.sourceURL, configurationID: id) }
+            catch {
+                let diagnostics = (try? runtimeLog(fixture: fixture)) ?? "No runtime diagnostics"
+                await service.stop()
+                XCTFail("Native host startup failed: \(error); \(diagnostics)")
+                return
+            }
+            let (data, _) = try await URLSession.shared.data(from: endpoint.appendingPathComponent("result"))
+            let result = try JSONDecoder().decode(JSONValue.self, from: data)
+            XCTAssertEqual(result.objectValue?["before"]?.objectValue?["cookie"], .string(previous))
+            XCTAssertEqual(result.objectValue?["saved"]?.objectValue?["success"], .bool(true))
+            XCTAssertEqual(result.objectValue?["saved"]?.objectValue?["code"], .integer(0))
+            XCTAssertEqual(result.objectValue?["after"]?.objectValue?["cookie"], .string("session=fixture-secret"))
+            XCTAssertTrue(result.objectValue?["ua"]?.objectValue?["ua"]?.stringValue?.contains("AppleWebKit") == true)
+            XCTAssertEqual(result.objectValue?["denied"], .integer(403))
+            await service.stop()
+        }
+        let log = try runtimeLog(fixture: fixture)
+        XCTAssertFalse(log.contains("fixture-secret"))
+        let descriptor = try NodeBundleSourceDescriptor(url: fixture.sourceURL)
+        let state = fixture.applicationSupportDirectory.appendingPathComponent("NodeRuntime")
+            .appendingPathComponent(descriptor.cacheKey).appendingPathComponent("contract-b-state.json.host")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
+    }
+
     func testCatPawLegacyHistoryMigrationIsStrictlyNodeScoped() {
         let recoveredID = "https://provider.invalid/detail?id=42"
         XCTAssertTrue(
@@ -22569,6 +23437,165 @@ final class NodeBundleCompatibilityTests: XCTestCase {
         XCTAssertNil(environment["SSH_AUTH_SOCK"])
     }
 
+    private var wrappedConfiguration: String {
+        #"""
+        // module.exports = { decoy: true };
+        const text = "var index_config_default = {decoy:true}";
+        var table = {};
+        __export(table, {default: () => index_config_default});
+        module.exports = __toCommonJS(table);
+        var index_config_default = {
+            sites: {list: []}, pans: {list: []}, proof: {value: 'accepted'},
+        };
+        """#
+    }
+
+    func testStaticCompanionResolvesFacadeAndKeepsLegacyExports() throws {
+        let literal = "{proof:{value:'accepted'}}"
+        for text in [wrappedConfiguration, "export default " + literal, "exports.default=" + literal,
+                     "module.exports=" + literal, "let index_config_default = " + literal,
+                     "const index_config_default = " + literal, "var index_config_default = " + literal] {
+            let data = try ContractBCompanionConfigParser.normalizedConfiguration(from: Data(text.utf8))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertNil(object["decoy"])
+            XCTAssertEqual((object["proof"] as? [String: String])?["value"], "accepted")
+        }
+    }
+
+    func testStaticCompanionRejectsAmbiguousAndDynamicValues() {
+        for text in [
+            wrappedConfiguration.replacingOccurrences(of: "() => index_config_default", with: "() => read()"),
+            wrappedConfiguration.replacingOccurrences(of: "__toCommonJS(table)", with: "__toCommonJS(other)"),
+            wrappedConfiguration + "\nmodule.exports = {};",
+            "module.exports = { get key(){return 1} };",
+            "module.exports = { x: call() };",
+            "export default { ['x']:1 };", "export default { __proto__: {} };",
+            "export default { x:1, x:2 };", "export default { ...config };",
+            "const decoy = 'module.exports = {x:1}';"
+        ] {
+            XCTAssertThrowsError(try ContractBCompanionConfigParser.normalizedConfiguration(from: Data(text.utf8)))
+        }
+    }
+
+    private func forwardingEntry(_ child: Data, address: String = "https://cdn.invalid/runtime.js",
+                                 pin: Bool = false) -> String {
+        let extra = pin ? ", sha256:'\(NodeBundleRuntimeService.sha256Hex(child))'" : ""
+        return #"""
+        throw Error('must never execute the updater');
+        const standalone = typeof globalThis.catServerFactory !== 'function';
+        const embedded = { url:'\#(address)', size:\#(child.count), md5:'\#(NodeBundleRuntimeService.md5Hex(child))'\#(extra) };
+        async function resolve() {
+            const file = await download(embedded);
+            const runtime = require(file);
+            return runtime;
+        }
+        async function start(config) { const runtime = await resolve(); return runtime.start(config); }
+        async function stop() {}
+        module.exports = {start, stop};
+        """#
+    }
+
+    func testSecondaryRequiresBoundHTTPSAndStrongPinForPinnedEntry() throws {
+        let child = Data("synthetic".utf8)
+        let loader = forwardingEntry(child)
+        XCTAssertThrowsError(try NodeSecondaryArtifact.descriptor(in: Data(loader.utf8), requiresPin: true))
+        let strong = try NodeSecondaryArtifact.descriptor(
+            in: Data(forwardingEntry(child, pin: true).utf8), requiresPin: true)
+        XCTAssertEqual(strong?.sha256, NodeBundleRuntimeService.sha256Hex(child))
+        for address in ["http://cdn.invalid/m", "https://user:pass@cdn.invalid/m", "https://127.0.0.1/m",
+                        "https://localhost/m", "https://cdn.invalid/m#fragment", "file:///tmp/m"] {
+            let data = Data(forwardingEntry(child, address: address).utf8)
+            XCTAssertThrowsError(try NodeSecondaryArtifact.descriptor(in: data, requiresPin: false))
+        }
+        for text in [loader.replacingOccurrences(of: "download(embedded)", with: "download(other)"),
+                     loader.replacingOccurrences(of: "return runtime.start(config)", with: "return other(config)"),
+                     loader.replacingOccurrences(of: "size:9", with: "size:getSize()")] {
+            let data = Data(text.utf8)
+            XCTAssertNil(try NodeSecondaryArtifact.descriptor(in: data, requiresPin: false))
+            XCTAssertThrowsError(try NodeRuntimeContractDetector.detect(validatedBundleData: data))
+        }
+    }
+
+    func testVerifiedSecondaryLaunchRefreshRollbackAndOfflineReuse() async throws {
+        let fixture = try makeLegacyCacheFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let node = try testNodeExecutableURL()
+        let script = nodeContractBFixtureScript(startDelayMilliseconds: 0)
+            .replacingOccurrences(of: "module.exports = {", with: "exports.default = {")
+            .replacingOccurrences(of: "if (!config ||", with: "if (config.proof?.value !== 'accepted' ||")
+        let child = Data(script.utf8)
+        let configuration = Data(wrappedConfiguration.utf8)
+        let entry = Data(forwardingEntry(child).utf8)
+        let descriptor = try NodeBundleSourceDescriptor(url: fixture.sourceURL)
+        let directory = fixture.cacheDirectory.appendingPathComponent("NodeBundles")
+            .appendingPathComponent(descriptor.cacheKey)
+        let file = directory.appendingPathComponent("verified-module.cjs")
+        func service(fault: String) -> NodeBundleRuntimeService {
+            let client = NodeProviderStubHTTPClient { request in
+                let data: Data
+                var url = request.url
+                switch request.url.path {
+                case "/index.js.md5": data = Data(NodeBundleRuntimeService.md5Hex(entry).utf8)
+                case "/index.js": data = entry
+                case "/index.config.js.md5": data = Data(NodeBundleRuntimeService.md5Hex(configuration).utf8)
+                case "/index.config.js": data = fault == "configuration" ? Data() : configuration
+                case "/runtime.js":
+                    XCTAssertEqual(request.url.host, "cdn.invalid")
+                    XCTAssertEqual(request.maximumRedirects, 0)
+                    XCTAssertEqual(request.maximumResponseBytes, child.count)
+                    XCTAssertEqual(request.headers, HTTPHeaders())
+                    XCTAssertNotEqual(fault, "configuration")
+                    switch fault {
+                    case "size": data = child.dropLast()
+                    case "checksum": data = Data(repeating: 0, count: child.count)
+                    case "redirect":
+                        url = try XCTUnwrap(URL(string: "https://other.invalid/m"))
+                        data = child
+                    default: data = child
+                    }
+                default:
+                    XCTFail("Unexpected resource")
+                    throw URLError(.unsupportedURL)
+                }
+                return HTTPResponse(url: url, statusCode: 200, headers: [:], body: data)
+            }
+            return NodeBundleRuntimeService(
+                applicationSupportDirectory: fixture.applicationSupportDirectory,
+                cacheDirectory: fixture.cacheDirectory, remoteHTTPClient: client,
+                nodeExecutableURL: node, readinessTimeout: 5, readinessPollInterval: 0.02
+            )
+        }
+        let initial = service(fault: "")
+        let result = try await initial.refreshConfiguration(from: fixture.sourceURL)
+        XCTAssertEqual(result.baseURL?.host, "127.0.0.1")
+        XCTAssertTrue(String(decoding: result.rawData, as: UTF8.self).contains("nodejs_contract_b"))
+        await initial.stop(force: true)
+        XCTAssertEqual(try Data(contentsOf: file), child)
+        for fault in ["size", "checksum", "redirect", "configuration"] {
+            let failing = service(fault: fault)
+            do {
+                _ = try await failing.refreshConfiguration(from: fixture.sourceURL)
+                XCTFail("Corrupt refresh accepted")
+            } catch NodeBundleRuntimeError.integrityRejected(_) {
+                XCTAssertNotEqual(fault, "configuration")
+            } catch NodeBundleRuntimeError.configurationContractInvalid {
+                XCTAssertEqual(fault, "configuration")
+            }
+            await failing.stop(force: true)
+            XCTAssertEqual(try Data(contentsOf: file), child)
+        }
+        let offline = makeOfflineRuntime(fixture: fixture, nodeExecutableURL: node, readinessTimeout: 5)
+        let url = try await offline.ensureReady(from: fixture.sourceURL, startupStrategy: .cacheOnly)
+        XCTAssertEqual(url.host, "127.0.0.1")
+        await offline.stop(force: true)
+        try Data(repeating: 32, count: child.count).write(to: file, options: .atomic)
+        do {
+            _ = try await offline.ensureReady(from: fixture.sourceURL, startupStrategy: .cacheOnly)
+            XCTFail("Modified offline module accepted")
+        } catch { XCTAssertTrue(error is NodeBundleRuntimeError) }
+        await offline.stop(force: true)
+    }
+
     func testContractDetectorKeepsContractAAndFindsHostIntegratedContractB() throws {
         let contractA = Data(
             "module.exports={start(){},stop(){}};".utf8
@@ -22963,8 +23990,8 @@ final class NodeBundleCompatibilityTests: XCTestCase {
         XCTAssertEqual(summary.javaScriptSiteCount, 1)
         XCTAssertEqual(summary.otherSiteCount, 1)
         XCTAssertEqual(summary.liveCount, 2)
-        XCTAssertEqual(summary.synchronizableLiveCount, 1)
-        XCTAssertEqual(summary.unsupportedLiveCount, 1)
+        XCTAssertEqual(summary.synchronizableLiveCount, 2)
+        XCTAssertEqual(summary.unsupportedLiveCount, 0)
         XCTAssertTrue(summary.androidBridgeUnavailable)
     }
 
@@ -29214,7 +30241,12 @@ private struct NodeProviderStubHTTPClient: HTTPClient {
     let handler: (HTTPRequest) throws -> HTTPResponse
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        try handler(request)
+        // Legacy fixtures predate optional signed sidecars. Serve an explicit
+        // 404 instead of accidentally returning executable bytes as a manifest.
+        if request.url.path.hasSuffix(".manifest.json") {
+            return HTTPResponse(url: request.url, statusCode: 404, headers: HTTPHeaders(), body: Data())
+        }
+        return try handler(request)
     }
 }
 
@@ -33639,6 +34671,14 @@ private final class XtreamNetworkFixture: @unchecked Sendable {
             }
             self.lock.lock(); self.received.append(text); self.lock.unlock()
             let target = text.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            if target.hasPrefix("/timeshift?") {
+                let time = URLComponents(string: target)?.queryItems?.first { $0.name == "time" }?.value ?? "0"
+                let result: [String: Any] = ["url": self.url.absoluteString + "/audio.wav?time=" + time,
+                    "parse": 0, "header": ["X-Timeshift-Result": "fixture"]]
+                self.reply(connection, status: "200 OK", headers: "Content-Type: application/json\r\n",
+                    body: (try? JSONSerialization.data(withJSONObject: result)) ?? Data())
+                return
+            }
             if target.contains("/hang") { return }
             if target.contains("/redirect") {
                 self.reply(connection, status: "302 Found", headers: "Location: http://cdn.fixture.invalid/audio.wav\r\n", body: Data()); return
@@ -33841,7 +34881,7 @@ final class Danmaku127SessionTests: XCTestCase {
         let siblings = (1...34).map { PlayEpisode(name: "\($0) [2.06GB]", url: "\($0)") }
         var value = DanmakuPlaybackContext(ecosystem: .catPaw, contentIdentity: content,
             editionIdentity: .init(episode: .init(content: content, episodeID: "ep\(episode)", title: siblings[episode-1].name), editionID: "line"),
-            providedSources: provided, searchCapabilities: [.configuredEndpoint(value: "https://danmaku.example/key")], runtimeGeneration: UInt64(episode))
+            providedSources: provided, searchCapabilities: [.catPawAPI(baseURL: URL(string: "https://danmaku.example/key")!, headers: [:])], runtimeGeneration: UInt64(episode))
         value.matchRequest = .init(title: content.title, category: "电视剧", episode: siblings[episode-1], siblings: siblings)
         return value
     }
@@ -33959,6 +34999,43 @@ final class Danmaku127SessionTests: XCTestCase {
         XCTAssertEqual(c.timeline.comments.first?.text, "20034")
         XCTAssertEqual(c.offset, 2.5)
         c.endSession()
+    }
+
+    func testProviderClearCancelsLoadingRetainsSessionAndRejectsManualSelection() async throws {
+        let (c, _, store) = try fixture()
+        var ctx = context(34); ctx.upstreamRequestID = UUID()
+        let owner = ctx.upstreamRequestID!
+        let base = URL(string: "https://danmaku.example/")!
+        c.begin(context: ctx, playbackSessionID: UUID(), database: store)
+        try await wait { self.ready(c) }
+        XCTAssertFalse(c.permitsProviderClear(requestID: UUID(), siteKey: "test"))
+        XCTAssertFalse(c.permitsProviderClear(requestID: owner, siteKey: "other"))
+        XCTAssertTrue(c.permitsProviderClear(requestID: owner, siteKey: "test"))
+        DanmakuPushEvent.publish(.init(requestID: owner, siteKey: "test", baseURL: base, payload: .null))
+        XCTAssertTrue(c.timeline.comments.isEmpty); XCTAssertNil(c.selectedSource)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(c.timeline.comments.isEmpty)
+        DanmakuPushEvent.publish(.init(requestID: owner, siteKey: "test", baseURL: base,
+            payload: .string("<i><d p=\"2,1,25,16777215\">after-clear</d></i>")))
+        try await wait { self.ready(c) && c.timeline.comments.first?.text == "after-clear" }
+        c.select(try XCTUnwrap(c.selectedSource)); try await wait { self.ready(c) }
+        XCTAssertFalse(c.permitsProviderClear(requestID: owner, siteKey: "test"))
+        DanmakuPushEvent.publish(.init(requestID: owner, siteKey: "test", baseURL: base, payload: .null))
+        XCTAssertEqual(c.timeline.comments.first?.text, "after-clear")
+        c.endSession(); DanmakuPushEvent.pending[owner] = nil
+    }
+
+    func testPendingProviderClearSuppressesInitialAutomaticMatch() async throws {
+        let (c, _, store) = try fixture()
+        var ctx = context(34); ctx.upstreamRequestID = UUID()
+        let owner = ctx.upstreamRequestID!
+        DanmakuPushEvent.publish(.init(requestID: owner, siteKey: "test",
+            baseURL: URL(string: "https://danmaku.example/")!, payload: .null))
+        c.begin(context: ctx, playbackSessionID: UUID(), database: store)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(c.loadState, .unavailable); XCTAssertTrue(c.timeline.comments.isEmpty)
+        XCTAssertNil(c.selectedSource)
+        c.endSession(); DanmakuPushEvent.pending[owner] = nil
     }
     func testOnlyCurrentPushCanReplaceAutomaticAndNeverManualSelection() async throws {
         let (c, _, store) = try fixture()
@@ -34979,6 +36056,69 @@ final class AndroidAVDRebuildRegressionTests: XCTestCase {
             host.cacheDisplay(in: host.bounds, to: bitmap)
             try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(dark ? "dark.png" : "light.png"))
             XCTAssertEqual(tooltipViews(host).compactMap(\.toolTip).count, 2)
+        }
+    }
+}
+
+
+@MainActor
+final class ConfigurationUICompletionClientTests: XCTestCase {
+    func testSlowStartupIsPendingAndHasWaitingMessage() throws {
+        let value: [String: Any] = ["interactionID": UUID().uuidString, "phase": "awaitingProviderUI", "outcome": "stay", "workerReturned": true, "uiStartupSlow": true]
+        let state = try JSONDecoder().decode(AndroidBridgeUIState.self, from: JSONSerialization.data(withJSONObject: value))
+        XCTAssertTrue(state.uiStartupSlow == true)
+        XCTAssertEqual(state.configurationInteraction(requestID: UUID(), actionKind: .authorization).outcome, .pending)
+        XCTAssertEqual(state.pendingInterfaceStatus, L10n.string("cloud.android.interface-slow", fallback: "The login window is taking longer to open. Still waiting; you can cancel without repeating the action."))
+        XCTAssertFalse(state.isProviderUIPrompt)
+    }
+    func testPreviouslyShownWindowRetainsExplicitCompletionInstruction() throws {
+        let state = try JSONDecoder().decode(AndroidBridgeUIState.self, from: Data(#"{"workerReturned":true,"uiObserved":true,"phase":"awaitingUserConfirmation","outcome":"stay"}"#.utf8))
+        XCTAssertEqual(state.pendingInterfaceStatus, L10n.string("cloud.android.method-returned", fallback: "The provider method returned. After confirming the Android action is complete, select Finish and Refresh."))
+    }
+    func testReturnedWorkerWithoutWindowNeverAsksToConfirmSuccess() throws {
+        let state = try JSONDecoder().decode(AndroidBridgeUIState.self, from: Data(#"{"workerReturned":true,"phase":"awaitingProviderUI","outcome":"stay"}"#.utf8))
+        XCTAssertEqual(state.pendingInterfaceStatus, L10n.string("cloud.android.window-waiting", fallback: "Waiting for the configuration window to open…"))
+    }
+
+    func testUnconfirmedReturnDoesNotClaimLoginOrSuccess() throws {
+        let id = UUID()
+        let payload: [String: Any] = ["ok": true, "result": "", "interactionID": id.uuidString,
+            "interaction": ["interactionID": id.uuidString, "terminal": true, "outcome": "completed",
+                "completionSource": "unconfirmedReturn"]]
+        let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1/fixture")!, statusCode: 200,
+            httpVersion: nil, headerFields: nil)!
+        let terminal = AndroidDexBridgeClient.decodeTerminalResponse(requestID: id,
+            data: try JSONSerialization.data(withJSONObject: payload), response: response)
+        XCTAssertEqual(terminal.providerResult?.objectValue?["__okvideoUnconfirmedAction"], .bool(true))
+        XCTAssertNotNil(AppState.siteActionMessage(terminal.providerResult!))
+    }
+    func testPendingWindowIsNotTransportSuccess() throws {
+        let id = UUID()
+        let payload: [String: Any] = ["ok": true, "result": "", "interactionID": id.uuidString,
+            "interaction": ["interactionID": id.uuidString, "terminal": false, "phase": "awaitingProviderUI", "outcome": "stay"]]
+        let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1/fixture")!, statusCode: 200,
+            httpVersion: nil, headerFields: nil)!
+        let terminal = AndroidDexBridgeClient.decodeTerminalResponse(requestID: id,
+            data: try JSONSerialization.data(withJSONObject: payload), response: response)
+        XCTAssertEqual(terminal.outcome, .pending)
+    }
+    func testMissingWindowPreservesFailureReason() throws {
+        let id = UUID()
+        let payload: [String: Any] = ["ok": true, "result": "", "interactionID": id.uuidString,
+            "interaction": ["interactionID": id.uuidString, "terminal": true, "outcome": "failed",
+                "error": "Synthetic UI startup timed out", "failureKind": "configurationUIUnavailable"]]
+        let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1/fixture")!, statusCode: 200,
+            httpVersion: nil, headerFields: nil)!
+        let terminal = AndroidDexBridgeClient.decodeTerminalResponse(requestID: id,
+            data: try JSONSerialization.data(withJSONObject: payload), response: response)
+        XCTAssertEqual(terminal.outcome, .failed)
+        XCTAssertEqual(terminal.error, "Synthetic UI startup timed out")
+        XCTAssertEqual(terminal.failureKind, "configurationUIUnavailable")
+    }
+    func testImmediateAndPlaybackResultsRemainUnchanged() {
+        let result = JSONValue.object(["url": .string("https://media.example.test/fixture.mp4")])
+        for source in [nil, "providerReturn", "providerPlaybackResult", "userConfirmed"] {
+            XCTAssertEqual(AndroidDexBridgeClient.configurationResult(result, completionSource: source), result)
         }
     }
 }

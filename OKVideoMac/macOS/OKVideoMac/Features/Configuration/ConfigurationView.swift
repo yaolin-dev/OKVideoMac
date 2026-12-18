@@ -328,6 +328,9 @@ private struct ProviderDetailsSheet: View {
     let record: StoredConfiguration
     @Binding var isPresented: Bool
     @State private var editingAccount = false
+    @State private var editingNetwork = false
+    @State private var depotTrail: [ConfigurationDepotSelection] = []
+    @State private var addingDepotEntry = false
     @State private var showingProfileImporter = false
     @State private var supportsProfile = false
     @State private var importingProfile = false
@@ -341,7 +344,12 @@ private struct ProviderDetailsSheet: View {
 
     var body: some View {
         Group {
-            if editingAccount {
+            if addingDepotEntry, let parent = depotTrail.first?.parentURL {
+                ConfigurationImportSheet(isPresented: $isPresented, initialMode: .remote,
+                    initialRemoteURL: parent, onBack: { addingDepotEntry = false })
+            } else if editingNetwork {
+                SourceNetworkSettings(record: currentRecord, onBack: { editingNetwork = false })
+            } else if editingAccount {
                 XtreamProviderEditorSheet(isPresented: $isPresented, record: currentRecord, onBack: { editingAccount = false })
             } else {
                 VStack(alignment: .leading, spacing: 18) {
@@ -353,6 +361,31 @@ private struct ProviderDetailsSheet: View {
                                 SettingsControlRow(icon: "doc.text", color: .indigo,
                                     title: L10n.string("providers.connection", fallback: "Connection"),
                                     subtitle: sourceDescription) { EmptyView() }
+                            }
+                            if kind != .xtream,
+                               let result = try? ConfigurationParser().parseWithDiagnostics(currentRecord.rawData) {
+                                ConfigurationDiagnosticsView(diagnostics: result.diagnostics)
+                                ConfigurationResourceCheckView(configuration: result.configuration, baseURL: currentRecord.baseURL)
+                                    .id(currentRecord.id.uuidString + String(currentRecord.updatedAt.timeIntervalSince1970))
+                            }
+                            if !depotTrail.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("仓库来源").font(.headline)
+                                    ForEach(Array(depotTrail.enumerated()), id: \.offset) { _, entry in
+                                        Text(LogRedactor.text(entry.parentName) + " → " + LogRedactor.text(entry.childName))
+                                            .font(.caption).textSelection(.enabled)
+                                    }
+                                    Text("刷新固定使用当前子配置；添加其他入口会保存为独立配置。").font(.caption).foregroundColor(.secondary)
+                                    if depotTrail.first?.parentURL != nil {
+                                        Button("添加仓库中的其他配置…") { addingDepotEntry = true }
+                                            .disabled(state.isLoading)
+                                    }
+                                }
+                            }
+                            if kind == .tvbox {
+                                Button("源网络设置…") { editingNetwork = true }
+                                    .disabled(!isActive || state.isLoading)
+                                if !isActive { Text("使用此配置后可调整网络选项").font(.caption).foregroundColor(.secondary) }
                             }
                             if kind == .xtream {
                                 Button(L10n.string("providers.edit-account", fallback: "Edit Server and Account…")) { editingAccount = true }
@@ -399,6 +432,16 @@ private struct ProviderDetailsSheet: View {
         .interactiveDismissDisabled(importingProfile)
         .task(id: state.activeConfigurationRecord?.id) {
             supportsProfile = await state.canImportCatPawSettings(for: record.id)
+        }
+        .task(id: currentRecord.updatedAt) {
+            depotTrail = []
+            do {
+                let trail = try await state.configurationDepotTrail(for: record.id)
+                try Task.checkCancellation()
+                depotTrail = trail
+            } catch is CancellationError {} catch {
+                fileError = UserFacingError(title: "无法读取仓库来源", message: RuntimeUserFacingMessageMapper.message(for: error))
+            }
         }
         // A single importer owned by this sheet; ordinary configuration files
         // have a separate owner in ConfigurationImportSheet.
@@ -744,9 +787,10 @@ private struct ConfigurationImportSheet: View {
     @State private var showingFileImporter = false
     @State private var selectedFile: URL?
 
-    init(isPresented: Binding<Bool>, initialMode: Mode, onBack: @escaping () -> Void) {
+    init(isPresented: Binding<Bool>, initialMode: Mode, initialRemoteURL: URL? = nil, onBack: @escaping () -> Void) {
         _isPresented = isPresented
         _mode = State(initialValue: initialMode)
+        _remoteURL = State(initialValue: initialRemoteURL?.absoluteString ?? "")
         self.onBack = onBack
     }
     @State private var name = ""
@@ -760,6 +804,7 @@ private struct ConfigurationImportSheet: View {
     @State private var importSummary: ConfigurationImportSummary?
     @State private var liveSyncResult: EmbeddedLiveSourceSyncResult?
     @State private var liveSyncTask: Task<Void, Never>?
+    @StateObject private var depotSelection = ConfigurationDepotSelectionController()
 
     var body: some View {
         ZStack {
@@ -854,6 +899,11 @@ private struct ConfigurationImportSheet: View {
                 }
             }
 
+            if let pending = depotSelection.pending {
+                depotChoiceView(pending)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
             if let importSummary {
                 completionView(importSummary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -941,6 +991,7 @@ private struct ConfigurationImportSheet: View {
             let result = await state.importConfigurationForSheet(
                 source: source,
                 name: name,
+                selectingDepot: { depot in try await depotSelection.choose(depot) },
                 progress: { phase in
                     guard activeOperationID == operationID,
                           !Task.isCancelled else { return }
@@ -982,6 +1033,7 @@ private struct ConfigurationImportSheet: View {
         submissionTask = nil
         importPhase = nil
         task?.cancel()
+        depotSelection.cancel()
     }
 
     private func detachActiveImport() {
@@ -992,9 +1044,48 @@ private struct ConfigurationImportSheet: View {
         importPhase = nil
         if shouldCancel {
             task?.cancel()
+            depotSelection.cancel()
         }
         liveSyncTask?.cancel()
         liveSyncTask = nil
+    }
+
+    private func depotChoiceView(_ pending: ConfigurationDepotSelectionController.Pending) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("选择仓库中的配置").font(.title2)
+            Text("选择后读取该入口；入口失败时会提示错误，不会自动改用其他配置。")
+                .font(.callout).foregroundColor(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(pending.depot.entries) { entry in
+                        Button {
+                            depotSelection.select(entry.id, requestID: pending.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(LogRedactor.text(entry.name)).font(.headline)
+                                Text(entry.url.map(LogRedactor.url) ?? entry.issue ?? "入口无效")
+                                    .font(.caption).foregroundColor(.secondary).lineLimit(2)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        }
+                        .disabled(entry.url == nil)
+                        .accessibilityIdentifier("depot-entry-\(entry.id)")
+                        .contextMenu {
+                            if let url = entry.url {
+                                Button("复制入口地址") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pending.depot.omittedEntryCount > 0 {
+                Text("仅展示前 128 个入口，其余 \(pending.depot.omittedEntryCount) 个已省略。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            HStack { Spacer(); Button("取消") { cancelOrDismiss() }.keyboardShortcut(.cancelAction) }
+        }
     }
 
     @ViewBuilder
@@ -1009,7 +1100,12 @@ private struct ConfigurationImportSheet: View {
                 .font(.headline)
             Text(L10n.string("providers.import.complete", fallback: "%d sites added. This provider is now in use.", summary.siteCount))
                 .fixedSize(horizontal: false, vertical: true)
-            DisclosureGroup(L10n.string("providers.compatibility-details", fallback: "Compatibility Details")) {
+            ConfigurationDiagnosticsView(diagnostics: summary.diagnostics)
+            if let configuration = summary.resourceConfiguration {
+                ConfigurationResourceCheckView(configuration: configuration, baseURL: summary.resourceBaseURL, startsAutomatically: true)
+                    .id(summary.configurationID)
+            }
+            ConfigurationDisclosureGroup(L10n.string("providers.compatibility-details", fallback: "Compatibility Details")) {
             Text(
                 L10n.string(
                     "configuration.import.summary",
@@ -1117,5 +1213,85 @@ private struct ConfigurationImportSheet: View {
                 : .downloadingAndParsing
         }
         return .parsing
+    }
+}
+
+private struct ConfigurationDiagnosticsView: View {
+    let diagnostics: [ConfigurationDiagnostic]
+
+    var body: some View {
+        if !diagnostics.isEmpty {
+            ConfigurationDisclosureGroup(L10n.string("configuration.import.diagnostics", fallback: "%d configuration notices", diagnostics.count)) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(diagnostics) { diagnostic in
+                            Text(diagnostic.path + "：" + diagnostic.message)
+                                .font(.caption)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 150)
+            }
+            .foregroundColor(.orange)
+            .accessibilityIdentifier("configuration-import-diagnostics")
+        }
+    }
+}
+
+
+private struct ConfigurationResourceCheckView: View {
+    let configuration: FongMiConfiguration
+    let baseURL: URL?
+    var startsAutomatically = false
+    @State private var generation = 0
+    @State private var checking = false
+    @State private var results: [ConfigurationResourceCheck] = []
+    @State private var completed = false
+    private var resources: [ConfigurationResourcePreflight.Resource] {
+        ConfigurationResourcePreflight.resources(in: configuration, baseURL: baseURL)
+    }
+    var body: some View {
+        if !resources.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Button(checking ? "正在检查脚本和规则资源…" : "检查脚本和规则资源") { generation += 1 }
+                    .disabled(checking)
+                    .accessibilityIdentifier("configuration-resource-check")
+                if completed {
+                    let failed = results.filter { $0.outcome != .reachable }.count
+                    ConfigurationDisclosureGroup("已检查 \(results.count) 个资源，\(failed) 个需要查看") {
+                        Text("检查不会删除或禁用站点；资源可访问不代表能播放。")
+                            .font(.caption).foregroundColor(.secondary)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(results) { item in
+                                    Text(item.fields.joined(separator: "、") + "：" + item.message)
+                                        .font(.caption).textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 160)
+                        Button("复制检查结果") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(results.map { $0.fields.joined(separator: "、") + "：" + $0.message }.joined(separator: "\n"), forType: .string)
+                        }
+                    }
+                    if resources.count > results.count {
+                        Text("本次最多检查 32 个资源，其余资源尚未检查。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            }
+            .task(id: generation) {
+                guard startsAutomatically || generation > 0 else { return }
+                checking = true
+                defer { checking = false }
+                do {
+                    let value = try await ConfigurationResourcePreflight(httpClient: URLSessionHTTPClient.isolatedEphemeral()).check(resources)
+                    try Task.checkCancellation()
+                    results = value; completed = true
+                } catch { /* Closing/replacing the view cancels its advisory check. */ }
+            }
+        }
     }
 }
