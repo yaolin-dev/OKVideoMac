@@ -408,10 +408,26 @@ public final class TVBoxConfigurationTest extends TestCase {
         Field field = DexSpiderRegistry.class.getDeclaredField("proxyMethods"); field.setAccessible(true);
         Map<String, java.lang.reflect.Method> methods = (Map<String, java.lang.reflect.Method>) field.get(DexSpiderRegistry.get(context));
         methods.put(jar, ProxyFixture.class.getMethod("proxy", Map.class));
+        android.webkit.WebView[] browser = new android.webkit.WebView[1];
+        android.webkit.CookieManager[] cookies = new android.webkit.CookieManager[1];
         try {
-            BridgeConfigurationProxy.prepare(context, id);
+            java.util.concurrent.CountDownLatch prepared = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                try {
+                    browser[0] = new android.webkit.WebView(context);
+                    androidx.webkit.WebViewCompat.setProfile(browser[0], "okvideo-config-fixture-" + id);
+                    cookies[0] = androidx.webkit.WebViewCompat.getProfile(browser[0]).getCookieManager();
+                    BridgeConfigurationProxy.prepare(context, id, cookies[0], ok -> {
+                        if (!ok) failure.set(new AssertionError("Capability cookies were rejected"));
+                        prepared.countDown();
+                    });
+                } catch (Throwable error) { failure.set(error); prepared.countDown(); }
+            });
+            assertTrue(prepared.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            if (failure.get() != null) throw new AssertionError("Profile preparation failed", failure.get());
             String endpoint = "http://127.0.0.1:" + FongMiCompatProxyServer.port() + "/proxy?do=fixture";
-            String cookie = android.webkit.CookieManager.getInstance().getCookie(endpoint);
+            String cookie = cookies[0].getCookie(endpoint);
             assertNotNull(cookie);
             assertEquals(200, proxyRequest(endpoint, cookie));
             assertEquals("fixture", ProxyFixture.last.get("do"));
@@ -419,13 +435,20 @@ public final class TVBoxConfigurationTest extends TestCase {
             assertEquals(410, proxyRequest(endpoint, null));
             assertEquals(410, proxyRequest(endpoint, BridgeConfigurationProxy.COOKIE + "=wrong"));
             String guest = "http://" + com.github.catvod.utils.Util.getIp() + ":" + FongMiCompatProxyServer.port() + "/proxy?do=fixture";
-            assertEquals(200, proxyRequest(guest, android.webkit.CookieManager.getInstance().getCookie(guest)));
+            assertEquals(200, proxyRequest(guest, cookies[0].getCookie(guest)));
+            assertTrue(BridgeConfigurationProxy.allowsClose(id, endpoint));
+            assertFalse(BridgeConfigurationProxy.allowsClose(id, "https://example.invalid/proxy"));
+            assertFalse(BridgeConfigurationProxy.allowsClose(id, endpoint.replace("/proxy?", "/other?")));
             BridgeInteractionRegistry.begin(UUID.randomUUID().toString(), "configuration", "detail");
             assertEquals(410, proxyRequest(endpoint, cookie));
         } finally {
             BridgeConfigurationProxy.release(id);
             BridgeProviderOwnerRegistry.releaseInteraction(id);
             methods.remove(jar);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                if (cookies[0] != null) cookies[0].removeAllCookies(null);
+                if (browser[0] != null) browser[0].destroy();
+            });
         }
     }
 
@@ -457,6 +480,7 @@ public final class TVBoxConfigurationTest extends TestCase {
         BridgeServer.start(context);
         String id = UUID.randomUUID().toString();
         String jar = "https://fixture.invalid/" + id + ".jar";
+        String artifactKey = id + "|" + jar;
         DexSpiderRegistry registry = DexSpiderRegistry.get(context);
         Field field = DexSpiderRegistry.class.getDeclaredField("spiders"); field.setAccessible(true);
         Map<String, Spider> spiders = (Map<String, Spider>) field.get(registry);
@@ -466,7 +490,7 @@ public final class TVBoxConfigurationTest extends TestCase {
         spiders.put(fixtureKey, spider);
         Field proxyField = DexSpiderRegistry.class.getDeclaredField("proxyMethods"); proxyField.setAccessible(true);
         Map<String, java.lang.reflect.Method> proxies = (Map<String, java.lang.reflect.Method>) proxyField.get(registry);
-        if (spider instanceof AuthorizationPageSpider) proxies.put(jar, AuthorizationPageProxy.class.getMethod("proxy", Map.class));
+        if (spider instanceof AuthorizationPageSpider) proxies.put(artifactKey, AuthorizationPageProxy.class.getMethod("proxy", Map.class));
         JSONArray candidates = new JSONArray();
         if (spider instanceof NativeLoginSpider) {
             NativeLoginSpider playback = (NativeLoginSpider) spider;
@@ -502,7 +526,7 @@ public final class TVBoxConfigurationTest extends TestCase {
                             : new JSONArray().put(new JSONArray().put("id")))
                     .put("monitorsAuthorization", true).put("observesOptionalUI", true)
                     .put("interactionID", id).put("interactionKind", kind));
-        } finally { spiders.remove(fixtureKey); spiders.remove(settingsKey); proxies.remove(jar); }
+        } finally { spiders.remove(fixtureKey); spiders.remove(settingsKey); proxies.remove(artifactKey); }
     }
 
     private JSONObject request(String path, JSONObject body) throws Exception {

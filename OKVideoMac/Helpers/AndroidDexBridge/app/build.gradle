@@ -13,8 +13,11 @@ def bridgeReleaseKeyPassword = System.getenv(
 
 android {
     buildFeatures { buildConfig = true }
+    sourceSets.androidTest.assets.srcDir("../../../macOS/OKVideoMac/Native/DASHSmoke/fixtures")
     namespace = "com.okvideomac.dexbridge"
-    compileSdk = 35
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         // Explicit developer-only bounded reads; absent from ordinary builds.
@@ -27,8 +30,8 @@ android {
         // dialogs with a null Context. Keep compiling with the current SDK,
         // but declare the compatibility level expected by those packages.
         targetSdk = 27
-        versionCode = 71
-        versionName = "0.3.59"
+        versionCode = 93
+        versionName = "0.3.81"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -44,6 +47,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("compatibilityFixture").getOrElse("false").toBoolean()) {
+                applicationIdSuffix ".compatfixture"
+            }
+        }
         release {
             // The packaging script supplies a pinned, persistent key whose
             // certificate is verified before and after this build. Never fall
@@ -59,9 +67,17 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // These two Release libraries are already stripped and verified
+            // by prepare-python-aar.py. Preserve their recorded bytes: AGP's
+            // additional strip pass otherwise invalidates payload provenance.
+            keepDebugSymbols += ["**/libchaquopy_java.so", "**/libpython3.10.so"]
+        }
         resources {
             excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
@@ -77,6 +93,16 @@ android {
 
 dependencies {
     implementation project(":catvod")
+    // FongMi plugin response ABI; no additional server or engine is started.
+    implementation "org.nanohttpd:nanohttpd:2.3.1"
+    implementation project(":quickjs")
+    implementation project(":python")
+    // Profile-scoped browser cookies must never fall back to WebView's global jar.
+    implementation "androidx.webkit:webkit:1.18.0"
+    // Consume the prepared AAR, not AGP's untransformed project-class/assets
+    // variants (which still contain the stock Chaquopy payload).
+    implementation project(path: ":python-runtime", configuration: "bundledRelease")
+    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs_nio:2.1.5"
     testImplementation "junit:junit:4.13.2"
     androidTestImplementation "junit:junit:4.13.2"
     androidTestImplementation "androidx.test:runner:1.6.2"

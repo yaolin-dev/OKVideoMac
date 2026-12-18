@@ -25,6 +25,54 @@ final class MediaRequestLifetime implements AutoCloseable {
     private boolean disconnected;
     private boolean monitoring;
     private Runnable cancel;
+    private final java.util.Set<InputStream> streams = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+
+    private final java.util.Set<Thread> calls = new java.util.HashSet<>();
+
+    /** Scope only the provider call. Remove its worker under the same lock as
+     * disconnect so cancellation cannot interrupt a later, unrelated request
+     * which has reused that worker. Late returns still pass through track(). */
+    final class ProviderCall implements AutoCloseable {
+        private final Thread thread;
+        private ProviderCall(Thread thread) { this.thread = thread; }
+        @Override public void close() {
+            synchronized (MediaRequestLifetime.this) { calls.remove(thread); }
+        }
+    }
+
+    synchronized ProviderCall beginProviderCall() throws IOException {
+        checkConnected();
+        Thread thread = Thread.currentThread();
+        calls.add(thread);
+        return new ProviderCall(thread);
+    }
+
+    /** Every probe and relay body belongs to this connection, not its sibling
+     * requests. A late provider return is closed before it can start reading. */
+    InputStream track(InputStream input) throws IOException {
+        synchronized (this) {
+            if (!disconnected && !finished) {
+                java.io.FilterInputStream tracked = new java.io.FilterInputStream(input) {
+                    private boolean closed;
+                    @Override public void close() throws IOException {
+                        synchronized (MediaRequestLifetime.this) {
+                            if (closed) return;
+                            closed = true; streams.remove(this);
+                        }
+                        super.close();
+                    }
+                };
+                streams.add(tracked); return tracked;
+            }
+        }
+        input.close(); throw new IOException("Media client disconnected");
+    }
+
+    private void closeStreams() {
+        InputStream[] active;
+        synchronized (this) { active=streams.toArray(new InputStream[0]); streams.clear(); }
+        for (InputStream input : active) try { input.close(); } catch (IOException ignored) { }
+    }
 
     MediaRequestLifetime(Socket client, InputStream input, boolean enabled) throws IOException {
         this.client = client;
@@ -46,6 +94,8 @@ final class MediaRequestLifetime implements AutoCloseable {
         }
     }
 
+    synchronized boolean isDisconnected() { return disconnected; }
+
     void attach(Runnable action) {
         boolean abort;
         synchronized (this) {
@@ -64,15 +114,19 @@ final class MediaRequestLifetime implements AutoCloseable {
         synchronized (this) {
             if (finished || disconnected) return;
             disconnected = true;
+            for (Thread thread : calls) thread.interrupt();
+            calls.clear();
             action = cancel;
             cancel = null;
         }
         // OkHttp Call.cancel interrupts both connect and blocked body reads.
         if (action != null) action.run();
+        closeStreams();
     }
 
     @Override public void close() {
         synchronized (this) { finished = true; cancel = null; }
+        closeStreams();
         if (monitoring) {
             try { client.shutdownInput(); } catch (IOException ignored) { }
         }

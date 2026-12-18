@@ -3,7 +3,6 @@ package com.okvideomac.dexbridge;
 import android.content.Context;
 
 import com.github.catvod.crawler.Spider;
-import com.github.catvod.crawler.SpiderNull;
 import com.github.catvod.net.OkHttp;
 
 import org.json.JSONArray;
@@ -16,6 +15,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,8 +40,10 @@ final class DexSpiderRegistry {
     private final VerifiedDexJarCache jarCache;
     private final ConfigurationHostPolicy hostPolicy;
     private final ProviderLifecycle lifecycle = new ProviderLifecycle();
+    private final LiveDanmakuRegistry liveDanmaku = new LiveDanmakuRegistry();
     private final Map<String, DexClassLoader> loaders = new ConcurrentHashMap<>();
     private final Map<String, Spider> spiders = new ConcurrentHashMap<>();
+    private final Map<String, BridgeSiteCookies> cookieStores = new ConcurrentHashMap<>();
     private final Map<String, Method> proxyMethods = new ConcurrentHashMap<>();
     private final Map<String, Object> spiderLocks = new ConcurrentHashMap<>();
     private final Map<String, Object> loaderLocks = new ConcurrentHashMap<>();
@@ -52,16 +54,12 @@ final class DexSpiderRegistry {
 
     private DexSpiderRegistry(Context context) {
         this.context = context.getApplicationContext();
-        this.httpClient = new OkHttpClient.Builder()
-                .dns(OkHttp.dns())
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .build();
+        this.httpClient = OkHttp.hostBuilder().build();
         this.jarCache = new VerifiedDexJarCache(
                 new File(context.getCacheDir(), "jars")
         );
         this.hostPolicy = new ConfigurationHostPolicy(
-                hosts -> OkHttp.dns().replaceAll(hosts)
+                hosts -> OkHttp.dns().replaceAll(hosts), ConfigurationNetworkPolicy::apply
         );
     }
 
@@ -74,10 +72,36 @@ final class DexSpiderRegistry {
         return instance;
     }
 
+    ConfigurationHostPolicy.Lease acquireSourceNetwork(String configurationID, List<String> hosts,
+            ConfigurationNetworkPolicy network) throws InterruptedException {
+        return hostPolicy.acquire(configurationID, hosts, network);
+    }
+
+    BridgeSiteCookies sourceNetworkCookies(String scope) {
+        return siteCookies("host-network:" + scope);
+    }
+
     Object invoke(JSONObject payload) throws Exception {
         String method = requireString(payload, "method");
         JSONArray arguments = payload.optJSONArray("arguments");
         if (arguments == null) arguments = new JSONArray();
+        if ("danmakuOpen".equals(method) || "danmakuPoll".equals(method) || "danmakuClose".equals(method)) {
+            BridgeProviderOwnerRegistry.Binding owner = BridgeProviderOwnerRegistry.bind(payload, jarKey(payload));
+            String token = arguments.getString(0);
+            if ("danmakuPoll".equals(method)) return liveDanmaku.poll(token, owner);
+            if ("danmakuClose".equals(method)) { liveDanmaku.close(token, owner); return JSONObject.NULL; }
+            String id = LiveDanmakuRegistry.sourceID(arguments.getString(1), owner.siteKey);
+            JSONObject snapshot = new JSONObject(payload.toString());
+            return liveDanmaku.open(token, owner, entry -> {
+                try (ProviderLifecycle.Lease lease = lifecycle.acquire(owner.jarKey, false);
+                     ConfigurationHostPolicy.Lease hosts = hostPolicy.acquire(owner.configurationID, owner.hosts, owner.networkPolicy)) {
+                    entry.subscribe(emit -> spider(snapshot).danmaku(id, emit));
+                }
+            });
+        }
+        liveDanmaku.beforeInvoke(requireString(payload, "configurationID"),
+                ConfigurationHostPolicy.hostMappings(payload.optJSONArray("hosts")), ConfigurationNetworkPolicy.fromRequest(payload),
+                jarKey(payload), "destroy".equals(method));
         try (ProviderLifecycle.Lease lease = lifecycle.acquire(jarKey(payload), "destroy".equals(method))) {
             if ("destroy".equals(method)) {
                 String siteKey = requireString(payload, "siteKey");
@@ -97,7 +121,40 @@ final class DexSpiderRegistry {
     ) throws Exception {
         BridgeProviderOwnerRegistry.Binding providerOwner =
                 BridgeProviderOwnerRegistry.bind(payload, jarKey(payload));
-        Spider spider = spider(payload);
+        if ("danmaku".equals(method)) {
+            return invokeDanmaku(payload, arguments, providerOwner);
+        }
+        if ("parse".equals(method)) {
+            PLAYER_CONTENT_PROXY_LOCK.lockInterruptibly();
+            try (FongMiCompatProxyServer.Lease ignored = FongMiCompatProxyServer.acquire(context, providerOwner)) {
+                Object value = invokeParser(payload, arguments);
+                return BridgeMediaSessionRegistry.securePlaybackResult(value, false, null, providerOwner);
+            } finally {
+                PLAYER_CONTENT_PROXY_LOCK.unlock();
+            }
+        }
+        if ("live".equals(method)) {
+            PLAYER_CONTENT_PROXY_LOCK.lockInterruptibly();
+            try (FongMiCompatProxyServer.Lease ignored = FongMiCompatProxyServer.acquire(context, providerOwner)) {
+                // A document is not a JSON scalar: JSONTokener accepts and
+                // truncates unquoted TXT/M3U at the first token.
+                String document = spider(payload).liveContent(arguments.getString(0));
+                return document == null ? "" : document;
+            } finally { PLAYER_CONTENT_PROXY_LOCK.unlock(); }
+        }
+        if ("liveMedia".equals(method)) {
+            JSONArray routes = arguments.getJSONArray(0);
+            if (routes.length() > 512) throw new IllegalArgumentException("Too many live media routes");
+            JSONArray secured = new JSONArray();
+            for (int index = 0; index < routes.length(); index++) {
+                JSONObject route = routes.getJSONObject(index);
+                JSONObject value = new JSONObject().put("parse", 0).put("url", route.getString("url"))
+                        .put("header", route.optJSONObject("header"));
+                JSONObject result = (JSONObject) BridgeMediaSessionRegistry.securePlaybackResult(value, false, null, providerOwner);
+                secured.put(result.getString("url"));
+            }
+            return secured;
+        }
         if (requiresDialogHandoff(payload, method)) {
             BridgeActivity.prepareDialogHandoff(
                     context,
@@ -105,6 +162,9 @@ final class DexSpiderRegistry {
                     !observesOptionalUI(payload, method)
             );
         }
+        // init() may create a structured login dialog. Bind its Activity to the
+        // request before constructing the Spider, just as for the method call.
+        Spider spider = spider(payload);
         if ("play".equals(method)) {
             return invokePlayer(payload, spider, arguments, providerOwner);
         }
@@ -147,9 +207,9 @@ final class DexSpiderRegistry {
                     );
                 }
                 break;
-            case "live":
-                raw = spider.liveContent(arguments.getString(0));
-                break;
+            case "sniffer":
+            case "isVideo":
+                return invokeVideoCheck(spider, method, arguments.optString(0, ""));
             case "action":
                 ProviderMediaEpoch.advance(providerOwner.jarKey);
                 raw = spider.action(arguments.getString(0));
@@ -158,6 +218,93 @@ final class DexSpiderRegistry {
                 throw new IllegalArgumentException("Unsupported method: " + method);
         }
         return decodeRawResult(raw);
+    }
+
+    static boolean invokeVideoCheck(Spider spider, String method, String url) throws Exception {
+        if ("sniffer".equals(method)) return spider.manualVideoCheck();
+        if ("isVideo".equals(method)) return spider.isVideoFormat(url);
+        throw new IllegalArgumentException("Unsupported video check: " + method);
+    }
+
+    private Object invokeParser(JSONObject payload, JSONArray arguments) throws Exception {
+        JSONObject selected = arguments.getJSONObject(0);
+        JSONArray parsers = arguments.getJSONArray(3);
+        LinkedHashMap<String, String> json = new LinkedHashMap<>();
+        LinkedHashMap<String, HashMap<String, String>> mix = new LinkedHashMap<>();
+        for (int i = 0; i < parsers.length(); i++) {
+            JSONObject item = parsers.getJSONObject(i);
+            String name = item.getString("name");
+            String url = item.optString("url");
+            String ext = item.optJSONObject("ext") == null ? "{}" : item.getJSONObject("ext").toString();
+            HashMap<String, String> entry = new HashMap<>();
+            entry.put("type", String.valueOf(item.getInt("type")));
+            entry.put("url", url);
+            entry.put("ext", ext);
+            mix.put(name, entry);
+            if (item.getInt("type") == 1) {
+                int query = url.indexOf('?');
+                if (!"{}".equals(ext) && query >= 0) {
+                    String encoded = android.util.Base64.encodeToString(ext.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+                    url = url.substring(0, query + 1) + "cat_ext=" + encoded + "&" + url.substring(query + 1);
+                }
+                json.put(name, url);
+            }
+        }
+        Object result = JarParserInvoker.invoke(loader(payload, jarKey(payload)), selected.getInt("type"),
+                selected.getString("url"), selected.getString("name"), arguments.optString(2),
+                arguments.getString(1), json, mix);
+        return result instanceof String ? decodeRawResult((String) result) : result;
+    }
+
+    private Object invokeDanmaku(JSONObject payload, JSONArray arguments,
+                                 BridgeProviderOwnerRegistry.Binding owner) throws Exception {
+        Map<String, String> params = DanmakuProxyRequest.parameters(arguments.getString(0),
+                arguments.optString(1), arguments.optString(2));
+        loader(payload, jarKey(payload));
+        Object[] response = proxy(owner, params);
+        if (response == null || response.length < 3 || !(response[0] instanceof Number)
+                || ((Number) response[0]).intValue() < 200 || ((Number) response[0]).intValue() >= 300
+                || !(response[2] instanceof InputStream)) {
+            throw new IllegalStateException("Source danmaku proxy failed");
+        }
+        try (InputStream input = (InputStream) response[2];
+             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (output.size() + count > 4 * 1024 * 1024) throw new IllegalStateException("Danmaku response too large");
+                output.write(buffer, 0, count);
+            }
+            String body = output.toString("UTF-8");
+            Object decoded = body.trim().startsWith("<") ? body : decodeRawResult(body);
+            return secureDanmakuURLs(decoded, owner, 0);
+        }
+    }
+
+    private Object secureDanmakuURLs(Object value, BridgeProviderOwnerRegistry.Binding owner, int depth) throws Exception {
+        if (depth > 8) throw new IllegalStateException("Danmaku response nesting too deep");
+        if (value instanceof JSONArray) {
+            JSONArray array = (JSONArray) value;
+            if (array.length() > 2000) throw new IllegalStateException("Too many danmaku sources");
+            for (int i = 0; i < array.length(); i++) array.put(i, secureDanmakuURLs(array.get(i), owner, depth + 1));
+        } else if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject) value;
+            java.util.Iterator<String> keys = object.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                Object child = object.get(key);
+                if (child instanceof String && ("url".equals(key) || "xml".equals(key) || "danmaku".equals(key))) {
+                    JSONObject envelope = new JSONObject().put("url", child);
+                    Object secured = BridgeMediaSessionRegistry.securePlaybackResult(envelope, false, null, owner);
+                    if (secured instanceof JSONObject) object.put(key, ((JSONObject) secured).opt("url"));
+                } else if (child instanceof JSONObject || child instanceof JSONArray) {
+                    object.put(key, secureDanmakuURLs(child, owner, depth + 1));
+                }
+            }
+        }
+        return value;
     }
 
     /** Executes a verified login as a child of the original playback owner.
@@ -175,6 +322,9 @@ final class DexSpiderRegistry {
         child.put("siteKey", candidate.getString("siteKey"));
         child.put("api", candidate.getString("api"));
         child.put("ext", candidate.optString("ext"));
+        liveDanmaku.beforeInvoke(requireString(payload, "configurationID"),
+                ConfigurationHostPolicy.hostMappings(payload.optJSONArray("hosts")), ConfigurationNetworkPolicy.fromRequest(payload),
+                jarKey(payload), false);
         try (ProviderLifecycle.Lease lease = lifecycle.acquire(jarKey(payload), false);
              ConfigurationHostPolicy.Lease ignored = hostPolicy.acquire(payload)) {
             Spider config = spider(child);
@@ -194,7 +344,7 @@ final class DexSpiderRegistry {
         synchronized (lock) {
             ProviderMediaEpoch.advance(jarKey(payload));
             Spider removed = spiders.remove(key);
-            if (removed != null) removed.destroy();
+            if (removed != null) { try { removed.close(); } finally { removed.destroy(); } }
             completedPlaybacks.keySet().removeIf(
                     item -> item.startsWith(key + "\u0000")
             );
@@ -305,7 +455,10 @@ final class DexSpiderRegistry {
     ) throws Exception {
         long resolutionEpoch = ProviderMediaEpoch.advance(providerOwner.jarKey);
         Throwable firstError = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        // A modern JS player may perform login/settings side effects. Do not
+        // replay it as part of the older Java proxy recovery heuristic.
+        int attempts = spider instanceof BridgeJavaScriptSpider || spider instanceof com.fongmi.chaquo.Spider ? 1 : 2;
+        for (int attempt = 0; attempt < attempts; attempt++) {
             FongMiCompatProxyServer.Lease lease = null;
             try {
                 ProviderMediaEpoch.requireCurrent(providerOwner.jarKey, resolutionEpoch);
@@ -328,7 +481,7 @@ final class DexSpiderRegistry {
                 FongMiCompatProxyServer.Failure proxyFailure = lease.failure();
                 if (proxyFailure != FongMiCompatProxyServer.Failure.NONE
                         && !isPlayableResponse(raw)) {
-                    if (attempt == 0) {
+                    if (attempt + 1 < attempts) {
                         firstError = playbackProxyFailure(proxyFailure, null);
                         continue;
                     }
@@ -348,7 +501,7 @@ final class DexSpiderRegistry {
                 FongMiCompatProxyServer.Failure proxyFailure = lease == null
                         ? FongMiCompatProxyServer.Failure.NOT_READY
                         : lease.failure();
-                if (attempt == 0
+                if (attempt + 1 < attempts
                         && proxyFailure != FongMiCompatProxyServer.Failure.NONE) {
                     firstError = playbackProxyFailure(proxyFailure, error);
                     continue;
@@ -550,6 +703,11 @@ final class DexSpiderRegistry {
         int retainCount;
     }
 
+    private ProviderLifecycle.Lease acquireProviderLease(BridgeProviderOwnerRegistry.Binding owner) throws Exception {
+        liveDanmaku.beforeInvoke(owner.configurationID, owner.hosts, owner.networkPolicy, owner.jarKey, false);
+        return lifecycle.acquire(owner.jarKey, false);
+    }
+
     Object[] proxy(
             BridgeProviderOwnerRegistry.Binding owner,
             Map<String, String> params
@@ -558,12 +716,102 @@ final class DexSpiderRegistry {
         // A proxy call is part of the provider capability that created it.
         // Never guess from the most recently used jar or probe every loaded
         // jar: both approaches can leak credentials/media across sites.
-        try (ProviderLifecycle.Lease lease = lifecycle.acquire(owner.jarKey, false)) {
-            return invokeProxy(proxyMethods.get(owner.jarKey), params);
+        try (ProviderLifecycle.Lease lease = acquireProviderLease(owner);
+             ConfigurationHostPolicy.Lease hosts = hostPolicy.acquire(owner.configurationID, owner.hosts, owner.networkPolicy)) {
+            if ("jar".equals(params.get("do")) || "js".equals(params.get("do")) || "py".equals(params.get("do"))) {
+                if (!owner.siteKey.equals(params.get("siteKey"))) return null;
+                Spider spider = spiders.get(owner.instanceKey);
+                try { return spider == null ? null : ProxyResponse.normalize(spider.proxy(params)); }
+                catch (Exception error) { throw new IllegalStateException("Spider proxy failed", error); }
+            }
+            return ProxyResponse.normalize(invokeProxy(proxyMethods.get(owner.jarKey), params));
         } catch (InterruptedException cancelled) {
             Thread.currentThread().interrupt();
             return null;
+        } catch (Exception error) {
+            throw new IllegalStateException("Provider proxy network operation failed", error);
         }
+    }
+
+    JSONObject timeshift(BridgeTimeshiftSessionRegistry.Operation operation) throws Exception {
+        BridgeProviderOwnerRegistry.Binding owner = operation.session.owner;
+        operation.attachRunner();
+        try (ProviderLifecycle.Lease ignored = acquireProviderLease(owner);
+             ConfigurationHostPolicy.Lease hosts = hostPolicy.acquire(owner.configurationID, owner.hosts, owner.networkPolicy);
+             com.github.catvod.net.Net network = new com.github.catvod.net.Net(
+                     cookieStores.get(owner.instanceKey))) {
+            operation.attach(network);
+            PLAYER_CONTENT_PROXY_LOCK.lockInterruptibly();
+            try {
+                operation.requireCurrent();
+                String endpoint = operation.endpoint();
+                java.net.URI proxy = BridgeServer.providerProxyURI(endpoint);
+                if (proxy != null) {
+                    // Do not publish a process-global compatibility lease for a
+                    // seek. Dispatch to its captured owner on this worker, so a
+                    // cancelled callback cannot outlive the serialization lock
+                    // and accidentally borrow a later provider's active lease.
+                    Map<String, String> parameters = new java.util.LinkedHashMap<>(BridgeServer.parseQuery(endpoint));
+                    String cookie = network.getCookie(endpoint);
+                    if (!cookie.isEmpty()) parameters.put("cookie", cookie);
+                    parameters.put("user-agent", System.getProperty("http.agent", "OKVideoMac"));
+                    parameters.put("host", proxy.getRawAuthority());
+                    Object[] response = proxy(owner, parameters);
+                    if (response == null || response.length < 3 || !(response[2] instanceof java.io.InputStream)) {
+                        throw new java.io.IOException("Invalid timeshift proxy response");
+                    }
+                    try (java.io.InputStream body = (java.io.InputStream) response[2]) {
+                        operation.requireCurrent();
+                        if (!(response[0] instanceof Integer) || (Integer) response[0] < 200 || (Integer) response[0] >= 300) {
+                            throw new java.io.IOException("Timeshift endpoint failed");
+                        }
+                        if (response.length > 3 && response[3] instanceof Map) {
+                            for (Map.Entry<?, ?> header : ((Map<?, ?>) response[3]).entrySet()) {
+                                if ("set-cookie".equalsIgnoreCase(String.valueOf(header.getKey()))) {
+                                    network.setCookie(endpoint, String.valueOf(header.getValue()));
+                                }
+                            }
+                        }
+                        return readTimeshiftResult(body, operation);
+                    }
+                }
+                var pending = network.requestStreamAsync(endpoint, com.github.catvod.net.NetOptions.from(
+                        "{\"timeout\":15000,\"callTimeout\":15000,\"cookie\":true}"));
+                try (com.github.catvod.net.Net.StreamResult response = pending.get()) {
+                    if (response.code < 200 || response.code >= 300) throw new java.io.IOException("Timeshift endpoint failed");
+                    return readTimeshiftResult(response, operation);
+                } finally { pending.cancel(true); }
+            } finally { PLAYER_CONTENT_PROXY_LOCK.unlock(); }
+        } finally { operation.detach(); }
+    }
+
+    private JSONObject readTimeshiftResult(java.io.InputStream response,
+            BridgeTimeshiftSessionRegistry.Operation operation) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int count;
+        while ((count = response.read(buffer)) != -1) {
+            operation.requireCurrent();
+            if (bytes.size() + count > BridgeTimeshiftSessionRegistry.MAX_BYTES) {
+                throw new java.io.IOException("Timeshift response exceeds 2 MiB");
+            }
+            bytes.write(buffer, 0, count);
+        }
+        operation.requireCurrent();
+        JSONObject result = new JSONObject(bytes.toString(java.nio.charset.StandardCharsets.UTF_8.name()));
+        if (!isPlayableResult(result) || result.optInt("parse", 0) != 0 || result.optInt("jx", 0) != 0) {
+            throw new java.io.IOException("Timeshift endpoint did not return direct media");
+        }
+        if (!(result.opt("url") instanceof String)) throw new java.io.IOException("Invalid timeshift media URL");
+        result.put("url", result.optString("playUrl", "") + result.getString("url"));
+        result.remove("playUrl");
+        // Upstream applies only URL, headers and format from a seek reply;
+        // the original control session and timeline remain.
+        result.remove("timeshift");
+        operation.requireCurrent();
+        JSONObject secured = (JSONObject) BridgeMediaSessionRegistry.securePlaybackResult(result, false, null, operation.session.owner);
+        operation.requireCurrent();
+        return secured;
     }
 
     private Spider spider(JSONObject payload) throws Exception {
@@ -610,30 +858,69 @@ final class DexSpiderRegistry {
     }
 
     private Spider createSpider(JSONObject payload, String siteKey) throws Exception {
+        String key = spiderKey(payload, siteKey);
         String api = requireString(payload, "api");
-        if (!api.startsWith("csp_")) {
+        if (!payload.has("javaScript") && !payload.has("python") && !api.startsWith("csp_")) {
             throw new IllegalArgumentException("Only csp_ Java/Dex APIs are allowed");
         }
+        if (payload.has("javaScript") && payload.has("python")) throw new IllegalArgumentException("Only one script runtime may be selected");
         String jarKey = jarKey(payload);
-        DexClassLoader loader = loader(payload, jarKey);
         Spider created;
-        try {
-            Class<?> type = loader.loadClass(
-                    "com.github.catvod.spider." + api.substring("csp_".length())
-            );
-            Object value = type.getDeclaredConstructor().newInstance();
+        if (payload.has("python")) {
+            BridgePythonDescriptor descriptor = new BridgePythonDescriptor(payload.getJSONObject("python"));
+            BridgePythonSources sources = new BridgePythonSources(descriptor, httpClient, siteCookies(key));
+            String configurationID = requireString(payload, "configurationID");
+            created = new com.fongmi.chaquo.Loader().spider(descriptor.rootURL, siteKey, key, siteCookies(key),
+                    () -> BridgeConfigurationWebView.userAgent(context), sources, () -> {
+                        BridgeActionActivity activity = BridgeActionActivity.currentActivity();
+                        String interaction = activity == null ? "" : activity.ownedInteractionID();
+                        BridgeProviderOwnerRegistry.Binding owner = BridgeProviderOwnerRegistry.binding(interaction);
+                        if (owner == null || !owner.configurationID.equals(configurationID)
+                                || !owner.jarKey.equals(jarKey) || !owner.siteKey.equals(siteKey) || !owner.instanceKey.equals(key)
+                                || !BridgeInteractionRegistry.ownsLatest(interaction) || BridgeInteractionRegistry.terminal(interaction)) {
+                            throw new IllegalStateException("Python dialog requires an active interaction for this provider");
+                        }
+                    });
+        } else if (payload.has("javaScript")) {
+            BridgeJavaScriptDescriptor descriptor = new BridgeJavaScriptDescriptor(payload.getJSONObject("javaScript"));
+            DexClassLoader functions = payload.optString("jarURL", "").isEmpty() ? null : loader(payload, jarKey);
+            BridgeJavaScriptModule modules = new BridgeJavaScriptModule(descriptor, httpClient);
+            created = new BridgeJavaScriptSpider(descriptor, functions, modules, siteCookies(key),
+                    key, requireString(payload, "configurationID"), jarKey, siteKey);
+        } else {
+            DexClassLoader loader = loader(payload, jarKey);
+            Object value = SpiderClassResolver.instantiate(loader, api);
             if (!(value instanceof Spider)) {
                 throw new IllegalStateException("DEX class is not a CatVod Spider");
             }
             created = (Spider) value;
-        } catch (ClassNotFoundException error) {
-            // Match FongMi's JarLoader: a missing optional spider is an
-            // empty provider, not a failure that poisons multi-site search.
-            created = new SpiderNull();
         }
         created.siteKey = siteKey;
-        created.init(hostContext(), payload.optString("ext", ""));
+        if (!(created instanceof com.fongmi.chaquo.Spider)) created.net = new com.github.catvod.net.Net(siteCookies(key), key);
+        created.local = new com.github.catvod.utils.Local(key);
+        // Match upstream JarLoader: Spider.init receives Application, while
+        // UI interactions obtain their owned Activity through the runtime.
+        try { created.init(payload.has("javaScript") || payload.has("python") ? context
+                : BridgeApplication.pluginContext(context), payload.optString("ext", "")); }
+        catch (Exception | Error error) {
+            try { created.close(); } catch (Throwable cleanup) { error.addSuppressed(cleanup); }
+            try { created.destroy(); } catch (Throwable cleanup) { error.addSuppressed(cleanup); }
+            throw error;
+        }
         return created;
+    }
+
+    private BridgeSiteCookies siteCookies(String key) {
+        return cookieStores.computeIfAbsent(key, scope -> new BridgeSiteCookies(context, scope));
+    }
+
+    BridgeSiteCookies webCookies(BridgeProviderOwnerRegistry.Binding owner) {
+        if (owner == null || !owner.sameOwner(BridgeProviderOwnerRegistry.binding(owner.interactionID))
+                || !BridgeInteractionRegistry.ownsLatest(owner.interactionID)
+                || BridgeInteractionRegistry.terminal(owner.interactionID)) {
+            throw new IllegalStateException("Provider web interaction expired");
+        }
+        return siteCookies(owner.instanceKey);
     }
 
     private DexClassLoader loader(JSONObject payload, String key) throws Exception {
@@ -656,7 +943,7 @@ final class DexSpiderRegistry {
                     jar.getAbsolutePath(),
                     optimized.getAbsolutePath(),
                     optimized.getAbsolutePath(),
-                    context.getClassLoader()
+                    com.github.catvod.utils.RuntimeModule.getSpiderClassLoader()
             );
             invokePackageInit(created);
             registerProxy(key, created);
@@ -675,13 +962,16 @@ final class DexSpiderRegistry {
     }
 
     private static Object[] invokeProxy(Method method, Map<String, String> params) {
-        if (method == null) return null;
+        if (method == null) throw new BridgeProxyFailure("proxyNotRegistered");
+        final Object value;
         try {
-            Object value = method.invoke(null, params);
-            return value instanceof Object[] ? (Object[]) value : null;
-        } catch (Throwable ignored) {
-            return null;
+            value = method.invoke(null, params);
+        } catch (Throwable error) {
+            throw new BridgeProxyFailure("jarInvocation", error);
         }
+        if (value == null) throw new BridgeProxyFailure("nullResponse");
+        if (!(value instanceof Object[])) throw new BridgeProxyFailure("invalidReturnType");
+        return (Object[]) value;
     }
 
     private File downloadJar(String rawURL, String expectedMD5) throws Exception {
@@ -715,38 +1005,52 @@ final class DexSpiderRegistry {
         });
     }
 
-    private void invokePackageInit(DexClassLoader loader) {
-        try {
-            Class<?> type = loader.loadClass("com.github.catvod.spider.Init");
-            Method method = type.getMethod("init", Context.class);
-            // This package bootstrap explicitly casts to Application. The
-            // individual Spider still receives the visible Activity below so
-            // account dialogs have a valid window owner.
-            method.invoke(null, context);
-        } catch (ClassNotFoundException ignored) {
-        } catch (Throwable error) {
-            throw new IllegalStateException("DEX Init failed", error);
-        }
-    }
-
-    private Context hostContext() {
-        Context activity = BridgeActivity.hostContext();
-        return activity == null ? context : activity;
+    private void invokePackageInit(DexClassLoader loader) throws Exception {
+        Class<?> type;
+        try { type = loader.loadClass("com.github.catvod.spider.Init"); }
+        catch (ClassNotFoundException absent) { return; }
+        Method method = type.getMethod("init", Context.class);
+        // FongMi bootstraps packages with Application. Only an absent Init is
+        // optional; exceptions thrown by an existing initializer propagate.
+        ProviderReflection.invoke(method, null, BridgeApplication.pluginContext(context));
     }
 
     private static String jarKey(JSONObject payload) {
         String md5 = payload.optString("jarMD5", "").trim();
-        return md5.isEmpty()
+        String artifact = md5.isEmpty()
                 ? payload.optString("jarURL", "").trim()
                 : md5.toLowerCase(Locale.ROOT);
+        if (payload.has("javaScript")) {
+            try {
+                BridgeJavaScriptDescriptor descriptor = new BridgeJavaScriptDescriptor(payload.getJSONObject("javaScript"));
+                artifact = "js:" + descriptor.identity + "|functions:" + artifact;
+            } catch (Exception error) {
+                throw new IllegalArgumentException("Invalid JavaScript source descriptor", error);
+            }
+        }
+        if (payload.has("python")) {
+            if (payload.has("javaScript")) throw new IllegalArgumentException("Only one script runtime may be selected");
+            try {
+                BridgePythonDescriptor descriptor = new BridgePythonDescriptor(payload.getJSONObject("python"));
+                artifact = "py:" + descriptor.identity;
+            } catch (Exception error) {
+                throw new IllegalArgumentException("Invalid Python source descriptor", error);
+            }
+        }
+        return payload.optString("configurationID", "").trim() + "|" + artifact;
     }
 
     static String spiderKey(JSONObject payload, String siteKey) {
-        return ProviderInstanceIdentity.key(
+        String[] inputs = new String[] {
                 payload.optString("configurationID", "").trim(), siteKey,
                 payload.optString("api", ""), payload.optString("ext", ""),
                 payload.optString("jarURL", ""), jarKey(payload),
-                payload.optJSONArray("hosts") == null ? "[]" : payload.optJSONArray("hosts").toString());
+                payload.optJSONArray("hosts") == null ? "[]" : payload.optJSONArray("hosts").toString() };
+        ConfigurationNetworkPolicy network = ConfigurationNetworkPolicy.fromRequest(payload);
+        if (network.empty) return ProviderInstanceIdentity.key(inputs);
+        String[] scoped = java.util.Arrays.copyOf(inputs, inputs.length + 1);
+        scoped[inputs.length] = network.identity;
+        return ProviderInstanceIdentity.key(scoped);
     }
 
     private static String requireString(JSONObject object, String key) {

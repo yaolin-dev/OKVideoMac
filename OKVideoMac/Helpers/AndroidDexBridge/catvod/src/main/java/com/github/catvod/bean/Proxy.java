@@ -68,6 +68,11 @@ public class Proxy implements Comparable<Proxy> {
         return uris.stream().filter(uri -> isScheme(uri, scheme) && host.equalsIgnoreCase(uri.getHost())).map(Uri::getUserInfo).filter(Objects::nonNull).findFirst().orElse(null);
     }
 
+    /** Credentials belong to a proxy endpoint, including its port. */
+    public String getUserInfo(String host, String scheme, int port) {
+        return uris.stream().filter(uri -> isScheme(uri, scheme) && host.equalsIgnoreCase(uri.getHost()) && port == uri.getPort()).map(Uri::getUserInfo).filter(Objects::nonNull).findFirst().orElse(null);
+    }
+
     private boolean isValid(Uri uri) {
         return uri.getScheme() != null && uri.getHost() != null && uri.getPort() > 0;
     }

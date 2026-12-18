@@ -109,6 +109,7 @@ export OKVIDEOMAC_ANDROID_BRIDGE_KEY_ALIAS="$KEY_ALIAS"
 export OKVIDEOMAC_ANDROID_BRIDGE_KEY_PASSWORD="$KEY_PASSWORD"
 
 cd "$HELPER_DIR"
+python3 scripts/prepare-python-runtime.py
 ./gradlew --no-daemon :app:assembleRelease
 
 APK="$HELPER_DIR/app/build/outputs/apk/release/app-release.apk"
@@ -116,13 +117,9 @@ APK="$HELPER_DIR/app/build/outputs/apk/release/app-release.apk"
     print -u2 "Bridge APK was not produced"
     exit 1
 }
-APK_CERTIFICATE="$($APKSIGNER verify --print-certs "$APK" |
-    awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {
-        value=$2
-        gsub(/[^0-9A-Fa-f]/, "", value)
-        print tolower(value)
-        exit
-    }')"
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-android-python.py" "$APK"
+APK_CERTIFICATE="$(python3 "$SCRIPT_DIR/verify-android-certificate.py" \
+    --apksigner "$APKSIGNER" --apk "$APK" --pin "$EXPECTED_CERTIFICATE_FILE")"
 [[ "$APK_CERTIFICATE" == "$EXPECTED_CERTIFICATE" ]] || {
     print -u2 "Built Android Bridge certificate does not match the pinned identity."
     exit 1

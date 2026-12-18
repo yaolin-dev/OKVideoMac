@@ -258,8 +258,17 @@ final class FongMiCompatProxyServer {
             // the same parameter map after query/form data.
             params.putAll(headers);
             if (!configuration) lease.recordRequest();
-            Object[] response = DexSpiderRegistry.get(applicationContext)
-                    .proxy(configuration ? configurationOwner : lease.owner, params);
+            Object[] response;
+            try {
+                response = DexSpiderRegistry.get(applicationContext)
+                        .proxy(configuration ? configurationOwner : lease.owner, params);
+            } catch (Exception error) {
+                if (!configuration) lease.recordFailure(Failure.SPIDER_INTERNAL);
+                providerDispatched = true;
+                Log.w(TAG, "Compatibility proxy response failed diagnostic=" + BridgeProxyFailure.diagnostic(error));
+                BridgeServer.writeJSON(output, 502, BridgeServer.failure("Spider internal proxy failed"));
+                return;
+            }
             providerDispatched = true;
             if (!validProxyResponse(response)) {
                 if (!configuration) lease.recordFailure(Failure.SPIDER_INTERNAL);
@@ -277,7 +286,7 @@ final class FongMiCompatProxyServer {
                         ready() ? Failure.SPIDER_INTERNAL : Failure.NOT_READY
                 );
             }
-            Log.w(TAG, "Compatibility proxy request failed", error);
+            Log.w(TAG, "Compatibility proxy request failed diagnostic=" + BridgeProxyFailure.diagnostic(error));
         }
     }
 
@@ -319,7 +328,8 @@ final class FongMiCompatProxyServer {
         String normalized = host.toLowerCase(Locale.ROOT);
         return "localhost".equals(normalized)
                 || "127.0.0.1".equals(normalized)
-                || "::1".equals(normalized);
+                || "::1".equals(normalized)
+                || "[::1]".equals(normalized);
     }
 
     private static void closeQuietly(ServerSocket socket) {

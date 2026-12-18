@@ -264,6 +264,10 @@ final class BridgeServer {
              BufferedInputStream input = new BufferedInputStream(client.getInputStream());
              BufferedOutputStream output = new BufferedOutputStream(client.getOutputStream())) {
             client.setSoTimeout(15_000);
+            // Range reads alternate small headers and ready media bytes. Do
+            // not hold the first body packet behind delayed acknowledgements
+            // on the loopback/ADB transport.
+            client.setTcpNoDelay(true);
             String requestInteractionID = "";
             try {
                 String requestLine = readLine(input);
@@ -352,18 +356,48 @@ final class BridgeServer {
                     writeJSON(output, 200, continuity);
                     return;
                 }
+                if ("POST".equals(method) && "/v1/source-network".equals(path)) {
+                    String token = SourceNetworkRelay.create(context, readJSONPayload(input, headers, 512 * 1024));
+                    writeJSON(output, 200, new JSONObject().put("ok", true).put("token", token));
+                    return;
+                }
+                if (path.startsWith(SourceNetworkRelay.PREFIX)) {
+                    String token = path.substring(SourceNetworkRelay.PREFIX.length());
+                    if (token.matches("[a-fA-F0-9-]{36}")) {
+                        SourceNetworkRelay.serve(client, input, output, token, method, headers);
+                        return;
+                    }
+                }
+                if ("POST".equals(method) && "/v1/media-failure".equals(path)) {
+                    String id = readJSONPayload(input, headers, 1024).optString("sessionID", "");
+                    if (!id.matches("[a-fA-F0-9-]{36}")) throw new IOException("Invalid media capability");
+                    BridgeMediaSessionRegistry.Session selected = BridgeMediaSessionRegistry.get(id);
+                    JSONObject result = new JSONObject().put("ok", true);
+                    if (selected == null) result.put("failure", new JSONObject().put("kind", "session_expired").put("status", 410).put("ageMilliseconds", 0));
+                    else {
+                        MediaFailureState.Failure failure = selected.failures.current();
+                        if (failure == null) result.put("failure", JSONObject.NULL);
+                        else result.put("failure", new JSONObject().put("kind", failure.kind).put("status", failure.status)
+                                .put("sequence", failure.sequence).put("ageMilliseconds", selected.failures.age(failure)));
+                    }
+                    writeJSON(output, 200, result);
+                    return;
+                }
                 if ("POST".equals(method) && "/v1/media-network".equals(path)) {
                     JSONObject payload = readJSONPayload(input, headers, 131072);
                     URI source = requireHTTPMediaURI(payload.optString("url", ""));
                     String host = source.getHost().toLowerCase(Locale.ROOT);
-                    if (!("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host) || "[::1]".equals(host))
-                            || !(source.getPort() == PORT || source.getPort() == 19978)) {
-                        throw new IOException("Expected local media capability");
-                    }
+                    boolean localCapability = ("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host) || "[::1]".equals(host))
+                            && (source.getPort() == PORT || source.getPort() == 19978);
                     MediaRequestNetworkPolicy policy = MediaRequestNetworkPolicy.decode(payload.optString("policy", ""));
+                    if (payload.has("sourceNetworkToken")) policy = policy.withSource(SourceNetworkRelay.get(payload.getString("sourceNetworkToken")));
+                    if (!localCapability && policy.source == null) throw new IOException("Expected local media capability");
                     BridgeMediaSessionRegistry.Session selected;
                     String mediaPath = source.getPath();
-                    if ("/v1/media".equals(mediaPath)) {
+                    if (!localCapability) {
+                        URI remote = requireRemoteMediaURI(source.toString());
+                        selected = BridgeMediaSessionRegistry.remoteWithNetworkPolicy(remote.toString(), payload.optJSONObject("headers"), policy);
+                    } else if ("/v1/media".equals(mediaPath)) {
                         URI remote = requireRemoteMediaURI(parseQuery(source.toString()).get("url"));
                         selected = BridgeMediaSessionRegistry.remoteWithNetworkPolicy(remote.toString(), payload.optJSONObject("headers"), policy);
                     } else {
@@ -376,6 +410,11 @@ final class BridgeServer {
                     // Only the host-created capability opts into the full-duplex mpv contract.
                     selected.cancelOnDisconnect = payload.optBoolean("cancelOnDisconnect", false);
                     writeJSON(output, 200, new JSONObject().put("ok", true).put("path", "/proxy/media/" + selected.id));
+                    return;
+                }
+                if (path.startsWith(BridgeTimeshiftSessionRegistry.PREFIX) && "GET".equals(method)) {
+                    writeTimeshift(context, client, input, output,
+                            path.substring(BridgeTimeshiftSessionRegistry.PREFIX.length()), parseQuery(target));
                     return;
                 }
                 if (path.startsWith("/proxy/media/")
@@ -466,9 +505,10 @@ final class BridgeServer {
                     BridgeActionActivity activity = BridgeActionActivity.currentActivity();
                     boolean accepted = url != null && activity != null
                             && BridgeActionActivity.isReadyFor(webInteraction);
-                    if (accepted) BridgeConfigurationWebView.show(activity, webInteraction, url);
+                    if (accepted) accepted = BridgeConfigurationWebView.show(activity, webInteraction, url);
                     JSONObject state = BridgeActivity.uiState(context, webInteraction);
                     state.put("webAccepted", accepted);
+                    if (!accepted) state.put("webError", BridgeConfigurationWebView.unavailableMessage());
                     writeJSON(output, accepted ? 200 : 409, state);
                     return;
                 }
@@ -680,6 +720,9 @@ final class BridgeServer {
                         return;
                     }
                     payload.put("interactionID", interactionID);
+                    BridgeInteractionRegistry.configureUICompletion(interactionID,
+                            DexSpiderRegistry.observesOptionalUI(payload, payload.optString("method", ""))
+                                    && payload.has("configurationSelectionText"));
                 }
                 Object result;
                 Future<Object> invocation = null;
@@ -720,6 +763,9 @@ final class BridgeServer {
                         );
                     }
                     result = await(invocation);
+                    if (interactive) BridgeInteractionRegistry.prepareUIResult(interactionID, result);
+                    boolean explicitWeb = interactive && "action".equals(payload.optString("method", ""))
+                            && BridgeConfigurationWebView.openResult(context, interactionID, result);
                     if (interactive && DexSpiderRegistry.observesOptionalUI(
                             payload, payload.optString("method", ""))) {
                         // Configuration providers can return a placeholder and
@@ -740,7 +786,7 @@ final class BridgeServer {
                                 BridgeConfigurationWebView.linksFromResult(result));
                         JSONObject observed = BridgeActivity.uiState(context, interactionID);
                         String selectedWebLink = BridgeConfigurationWebView.selectedWebLink(payload, result);
-                        if (selectedWebLink != null
+                        if (!explicitWeb && selectedWebLink != null
                                 && !observed.optBoolean("uiObserved", false)
                                 && !observed.optBoolean("surfaceDelegated", false)
                                 && !observed.optBoolean("terminal", false)) {
@@ -752,7 +798,9 @@ final class BridgeServer {
                             // invocationReturned would retire this exact owner
                             // while its WebView is still queued for creation.
                             BridgeInteractionRegistry.expectProviderUI(interactionID);
-                            BridgeConfigurationWebView.show(activity, interactionID, selectedWebLink);
+                            if (!BridgeConfigurationWebView.show(activity, interactionID, selectedWebLink)) {
+                                throw new IllegalStateException(BridgeConfigurationWebView.unavailableMessage());
+                            }
                             BridgeActivity.uiState(context, interactionID);
                         }
                     }
@@ -808,8 +856,7 @@ final class BridgeServer {
                     if (interactive) {
                         if (!BridgeInteractionRegistry.terminal(interactionID)) {
                             BridgeInteractionRegistry.failed(
-                                    interactionID,
-                                    safeMessage(error)
+                                    interactionID, safeMessage(error), BridgeInvocationFailure.kind(error)
                             );
                         }
                         releaseTerminalInteraction(context, interactionID);
@@ -1142,6 +1189,55 @@ final class BridgeServer {
         }));
     }
 
+    private static void writeTimeshift(Context context, Socket client, BufferedInputStream input,
+            BufferedOutputStream output, String id, Map<String, String> query) throws Exception {
+        if (id.isEmpty() || id.contains("/") || query.size() != 1 || !query.containsKey("time")) {
+            writeJSON(output, 400, failure("Invalid timeshift request"));
+            return;
+        }
+        if (BridgeTimeshiftSessionRegistry.get(id) == null) {
+            writeJSON(output, 410, failure("Timeshift session expired"));
+            return;
+        }
+        BridgeTimeshiftSessionRegistry.Operation operation;
+        try { operation = BridgeTimeshiftSessionRegistry.begin(id, query.get("time")); }
+        catch (IOException invalid) { writeJSON(output, 400, failure("Invalid timeshift request")); return; }
+        Future<JSONObject> pending = MEDIA_WORKERS.submit(() -> DexSpiderRegistry.get(context).timeshift(operation));
+        int previousTimeout = client.getSoTimeout();
+        try {
+            client.setSoTimeout(100);
+            while (true) {
+                if (System.nanoTime() >= operation.deadline) {
+                    writeJSON(output, 504, failure("Timeshift endpoint timed out"));
+                    return;
+                }
+                try {
+                    JSONObject result = pending.get(100, TimeUnit.MILLISECONDS);
+                    operation.requireCurrent();
+                    writeJSON(output, 200, result);
+                    return;
+                } catch (java.util.concurrent.TimeoutException waiting) {
+                    // This route has no request body or pipelining. Observe EOF
+                    // so cancelling a Mac seek also cancels the Android HTTP
+                    // request, including one stalled before response headers.
+                    try {
+                        if (input.read() == -1) return;
+                        writeJSON(output, 400, failure("Unexpected timeshift request body"));
+                        return;
+                    } catch (java.net.SocketTimeoutException stillConnected) { }
+                } catch (ExecutionException | IOException failed) {
+                    writeJSON(output, 502, failure("Timeshift request failed or was superseded"));
+                    return;
+                }
+            }
+        } finally {
+            operation.cancel();
+            pending.cancel(true);
+            operation.close();
+            client.setSoTimeout(previousTimeout);
+        }
+    }
+
     private static <T> T await(Future<T> future) throws Exception {
         try {
             return future.get();
@@ -1297,11 +1393,7 @@ final class BridgeServer {
     }
 
     private static String safeMessage(Throwable error) {
-        String message = error.getMessage();
-        if (message == null || message.trim().isEmpty()) {
-            return error.getClass().getSimpleName();
-        }
-        return error.getClass().getSimpleName() + ": " + message;
+        return BridgeInvocationFailure.message(error);
     }
 
     private static void writeSessionMedia(
@@ -1310,16 +1402,67 @@ final class BridgeServer {
             Map<String, String> clientHeaders, Map<String, String> query,
             boolean headersOnly
     ) throws IOException {
-        BridgeMediaSessionRegistry.Session session = BridgeMediaSessionRegistry.get(sessionID.split("/dash/", 2)[0]);
+        BridgeMediaSessionRegistry.Session session = BridgeMediaSessionRegistry.get(sessionID.split("/(?:dash|hls)/", 2)[0]);
         // Legacy clients may half-close their write side before reading the
         // response. Monitor only capabilities explicitly prepared by our mpv
-        // host, and only body-free requests handled by cancellable HTTP calls.
-        boolean watch = session != null && session.cancelOnDisconnect && !headersOnly
-                && (sessionID.contains("/dash/") || providerProxyURI(session.upstreamURL) == null)
+        // host. Provider streams are now owned by the same request lifetime.
+        boolean watch = session != null && session.cancelOnDisconnect && (!headersOnly || isSeekVerification(clientHeaders))
                 && !clientHeaders.containsKey("transfer-encoding")
                 && parseLength(clientHeaders.get("content-length")) == 0;
         try (MediaRequestLifetime lifetime = new MediaRequestLifetime(client, input, watch)) {
             writeSessionMediaOwned(context, output, sessionID, clientHeaders, query, headersOnly, lifetime);
+        }
+    }
+
+    private static boolean isSeekVerification(Map<String, String> headers) {
+        return "verify-v1".equals(headers.get("x-okvideomac-range-proof"));
+    }
+
+    static final class SeekProof {
+        final SizedIsoMedia media;
+        final int status;
+
+        private SeekProof(SizedIsoMedia media, int status) {
+            this.media = media;
+            this.status = status;
+        }
+
+        static SeekProof verify(BridgeMediaSessionRegistry.Session session, String sessionFingerprint,
+                MediaRequestLifetime lifetime, PrefixedIsoMedia.Source proxySource,
+                java.util.function.Consumer<String> diagnostic) {
+            synchronized (session.prefixedIsoLock) {
+                final SizedIsoMedia.PendingProof pending;
+                synchronized (session) {
+                    if (lifetime.isDisconnected() || !session.isCurrent() || !sessionFingerprint.equals(session.upstreamFingerprint)) {
+                        return new SeekProof(null, 410);
+                    }
+                    if (session.sizedIso != null) return new SeekProof(session.sizedIso, 206);
+                    pending = session.pendingIsoProof;
+                    if (pending == null) return new SeekProof(null, 409);
+                }
+                SizedIsoMedia confirmed = null;
+                boolean temporary = false;
+                try {
+                    confirmed = pending.verify(proxySource, diagnostic);
+                } catch (Exception failure) {
+                    temporary = SizedIsoMedia.canRetryProof(failure);
+                    diagnostic.accept("reason=" + BridgeProxyFailure.diagnostic(failure));
+                }
+                // Keep the saved prefix until the same connection commits its
+                // result. Disconnect and commit share the lifetime monitor.
+                synchronized (session) {
+                    synchronized (lifetime) {
+                        if (!lifetime.isDisconnected() && session.isCurrent() && session.pendingIsoProof == pending
+                                && sessionFingerprint.equals(session.upstreamFingerprint)) {
+                            session.sizedIso = confirmed;
+                            if (!temporary) session.pendingIsoProof = null;
+                            return new SeekProof(confirmed, confirmed != null ? 206 : temporary ? 503 : 409);
+                        }
+                    }
+                }
+                if (confirmed != null) confirmed.releaseCache();
+                return new SeekProof(null, 410);
+            }
         }
     }
 
@@ -1331,18 +1474,21 @@ final class BridgeServer {
             Map<String, String> query,
             boolean headersOnly, MediaRequestLifetime lifetime
     ) throws IOException {
-        String[] resourcePath = sessionID.split("/dash/", 2);
-        boolean dashChild = resourcePath.length == 2;
+        String[] resourcePath = sessionID.split("/(?:dash|hls)/", 2);
+        boolean dashChild = resourcePath.length == 2 && sessionID.contains("/dash/");
+        boolean hlsChild = resourcePath.length == 2 && sessionID.contains("/hls/");
         BridgeMediaSessionRegistry.Session session =
                 BridgeMediaSessionRegistry.get(resourcePath[0]);
         if (session == null) {
             writeJSON(output, 410, failure("Media session expired or missing"));
             return;
         }
+        final long failureOwner = session.failures.begin(sessionID);
         java.util.List<String> upstreamURLs;
         try {
-            upstreamURLs = dashChild ? session.resolveDashResource(resourcePath[1], query) : java.util.Collections.singletonList(session.upstreamURL);
+            upstreamURLs = dashChild ? session.resolveDashResource(resourcePath[1], query) : java.util.Collections.singletonList(hlsChild ? session.resolveHLSResource(resourcePath[1], query) : session.upstreamURL);
         } catch (IOException error) {
+            session.failures.record(sessionID, failureOwner, "session_expired", 410, lifetime.isDisconnected());
             writeJSON(output, 410, failure("DASH media context expired or invalid"));
             return;
         }
@@ -1374,16 +1520,25 @@ final class BridgeServer {
                     entry.getValue()
             );
         }
+        if (hlsChild && !sameOrigin(requireSessionMediaURI(session.upstreamURL), requireSessionMediaURI(upstreamURL))) {
+            stripCrossOriginProviderHeaders(forwarded);
+        }
         String range = clientHeaders.get("range");
         if (range != null && !range.trim().isEmpty()) {
             putHeaderIgnoreCase(forwarded, "Range", range);
         }
         URI providerProxy = providerProxyURI(upstreamURL);
+        boolean seekVerification = isSeekVerification(clientHeaders);
+        if (seekVerification && (!headersOnly || !"bytes=0-0".equals(range)
+                || providerProxy == null || hlsChild || dashChild)) {
+            writeBytes(output, 409, "text/plain", new byte[0]);
+            return;
+        }
         if (BuildConfig.MEDIA_RANGE_AUDIT && "1".equals(clientHeaders.get("x-okvideomac-range-audit"))) {
             writeJSON(output, 200, MediaRangeAudit.run(session, forwarded, providerProxy == null));
             return;
         }
-        if (!dashChild && session.aliOriginalFileCompatibility && session.owner != null
+        if (!dashChild && !hlsChild && session.aliOriginalFileCompatibility && session.owner != null
                 && LocalCloudFileReader.supports(requireSessionMediaURI(upstreamURL))) {
             lifetime.checkConnected();
             final LocalCloudFileReader.Opened opened;
@@ -1429,49 +1584,222 @@ final class BridgeServer {
                         entry.getValue()
                 );
             }
-            Object[] response;
+            Log.i(TAG, "MediaProxyContext request=" + requestID + " session=" + shortHash(session.id)
+                    + " cookie=" + params.containsKey("cookie") + " referer=" + params.containsKey("referer")
+                    + " userAgent=" + params.containsKey("user-agent") + " range=" + params.containsKey("range"));
+            Object[] response = null;
             long proxyStarted = System.nanoTime();
+            boolean continuousReader = "continuous-v1".equals(clientHeaders.get("x-okvideomac-byte-source"));
+            boolean sequentialStart = continuousReader && !headersOnly && "bytes=0-".equals(range)
+                    && "on-demand-v1".equals(clientHeaders.get("x-okvideomac-range-proof"));
+            // Shared verified byte windows own only immutable session context.
+            // A downstream reader can detach without canceling another reader.
+            PrefixedIsoMedia.Source windowSource = requested -> {
+                if (!session.isCurrent() || !sessionFingerprint.equals(session.upstreamFingerprint))
+                    throw new IOException("Media context changed");
+                Map<String, String> scoped = new LinkedHashMap<>(params);
+                if (requested == null) scoped.remove("range"); else scoped.put("range", requested);
+                Object[] value = DexSpiderRegistry.get(context).proxy(session.owner, scoped);
+                if (validProxyResponse(value)) {
+                    value = value.clone(); value[2] = session.guardStream((InputStream)value[2]);
+                }
+                return value;
+            };
+            PrefixedIsoMedia.Source proxySource = requested -> {
+                lifetime.checkConnected();
+                if (!session.isCurrent() || !sessionFingerprint.equals(session.upstreamFingerprint))
+                    throw new IOException("Media context changed");
+                Map<String, String> scoped = new LinkedHashMap<>(params);
+                if (requested == null) scoped.remove("range"); else scoped.put("range", requested);
+                Object[] value;
+                try (MediaRequestLifetime.ProviderCall call = lifetime.beginProviderCall()) {
+                    value = DexSpiderRegistry.get(context).proxy(session.owner, scoped);
+                }
+                Log.i(TAG, "MediaProxySource request=" + requestID
+                        + " status=" + (validProxyResponse(value) ? value[0] : 0)
+                        + " contentRange=" + safeByteMetadata(value == null ? null : PrefixedIsoMedia.header(value, "Content-Range"))
+                        + " identity=" + (value != null && PrefixedIsoMedia.identityEncoding(value)));
+                if (validProxyResponse(value)) {
+                    value = value.clone(); value[2] = lifetime.track(session.guardStream((InputStream)value[2]));
+                }
+                return value;
+            };
+            if (seekVerification) {
+                SeekProof result = SeekProof.verify(session, sessionFingerprint, lifetime, proxySource,
+                        stage -> Log.i(TAG, "IsoSeekVerification request=" + requestID + " " + stage));
+                if (lifetime.isDisconnected()) return;
+                if (result.media == null) {
+                    writeBytes(output, result.status, "text/plain", new byte[0]);
+                } else {
+                    try { writeProxy(output, result.media.open(range, proxySource, true), true); }
+                    catch (Exception error) { throw new IOException("Could not serve verified media length", error); }
+                }
+                return;
+            }
             try {
-                response = runProvider(
-                        () -> DexSpiderRegistry.get(context)
-                                .proxy(session.owner, params)
-                );
+                PrefixedIsoMedia verified;
+                SizedMatroskaMedia matroska;
+                SizedIsoMedia iso;
+                synchronized (session) { verified = session.prefixedIso; matroska = session.sizedMatroska; iso = session.sizedIso; }
+                if (verified != null) {
+                    response = verified.open(range, proxySource, headersOnly);
+                } else if (iso != null) {
+                    response = iso.open(range, continuousReader ? proxySource : windowSource, headersOnly, continuousReader);
+                } else if (matroska != null) {
+                    response = matroska.open(range, proxySource, headersOnly);
+                } else {
+                    Future<Object[]> opening = PROVIDER_WORKERS.submit(() -> proxySource.open(range));
+                    lifetime.attach(() -> opening.cancel(true));
+                    response = await(opening);
+                    if (!headersOnly && range != null && MediaProbeBudget.reportsEmptyPlaybackAddress(response)) {
+                        // Resolving a plugin stream can have side effects. An explicit
+                        // player retry can obtain a fresh capability for this episode.
+                        throw new MediaProbeBudget.ResponseFailure(200, "empty_playback_address", false);
+                    }
+                    Log.i(TAG, "MediaProxyTiming request=" + requestID + " stage=first_response elapsedMs="
+                            + (System.nanoTime() - proxyStarted) / 1_000_000);
+                    long[] requested = VirtualMediaRange.requestedRange(range);
+                    if (!headersOnly && (range == null || requested != null && requested[0] == 0)) {
+                        synchronized (session.prefixedIsoLock) {
+                            boolean inspect;
+                            synchronized (session) {
+                                verified = session.prefixedIso;
+                                matroska = session.sizedMatroska;
+                                iso = session.sizedIso;
+                                // A failed upstream read says nothing about the container.
+                                // Leave the probe available when a later media GET succeeds.
+                                inspect = !session.prefixedIsoProbeAttempted && validProxyResponse(response)
+                                        && (Integer) response[0] >= 200 && (Integer) response[0] < 300
+                                        && !MediaProbeBudget.nonMedia(response);
+                            }
+                            if (inspect) {
+                                SizedIsoMedia.PendingProof[] deferred = new SizedIsoMedia.PendingProof[1];
+                                verified = PrefixedIsoMedia.inspect(response, proxySource, proxyStarted);
+                                if (verified == null) matroska = SizedMatroskaMedia.inspect(response, proxySource, proxyStarted,
+                                        stage -> Log.i(TAG, "MatroskaProof request=" + requestID + " " + stage));
+                                if (verified == null && matroska == null) iso = SizedIsoMedia.inspect(response, proxySource, proxyStarted,
+                                        stage -> Log.i(TAG, "IsoProof request=" + requestID + " " + stage),
+                                        pending -> deferred[0] = pending, sequentialStart);
+                                synchronized (session) {
+                                    if (!session.isCurrent() || !sessionFingerprint.equals(session.upstreamFingerprint)) {
+                                        if (validProxyResponse(response)) ((InputStream)response[2]).close();
+                                        throw new IOException("Media context changed");
+                                    }
+                                    session.pendingIsoProof = deferred[0];
+                                    session.prefixedIso = verified;
+                                    session.sizedMatroska = matroska;
+                                    session.sizedIso = iso;
+                                    session.prefixedIsoProbeAttempted = true;
+                                }
+                            }
+                            if (verified != null) {
+                                if (validProxyResponse(response)) ((InputStream)response[2]).close();
+                                response = verified.open(range, proxySource, false);
+                                Log.i(TAG, "MediaContainerProof request=" + requestID + " prefix=" + verified.prefix
+                                        + " length=" + verified.length + " ranges=verified eof=verified");
+                            } else if (iso != null) {
+                                response = iso.decorate(response, range);
+                                Log.i(TAG, "MediaContainerProof request=" + requestID + " container=iso"
+                                        + " length=" + iso.length + " cachedBytes=" + iso.cachedBytes
+                                        + " ranges=verified eof=verified");
+                            } else if (matroska != null) {
+                                // Proof restored every sniffed byte. Keep this valid
+                                // response instead of asking the provider to reopen it.
+                                response = matroska.decorate(response, range);
+                                Log.i(TAG, "MediaContainerProof request=" + requestID + " container=matroska"
+                                        + " length=" + matroska.length + " ranges=verified eof=verified");
+                            }
+                        }
+                    }
+                }
             } catch (Exception error) {
-                writeJSON(
-                        output,
-                        502,
-                        failure("Spider internal proxy failed")
-                );
+                if (validProxyResponse(response)) try { ((InputStream)response[2]).close(); } catch (IOException ignored) { }
+                if (error instanceof MediaProbeBudget.ResponseFailure) {
+                    MediaProbeBudget.ResponseFailure failure = (MediaProbeBudget.ResponseFailure) error;
+                    boolean httpError = failure.status >= 400 && failure.status <= 599;
+                    session.failures.record(sessionID, failureOwner, httpError ? "http" : failure.reason,
+                            failure.status, lifetime.isDisconnected());
+                    writeBytes(output, httpError ? failure.status : 502, "text/plain", new byte[0], failure.terminalReason());
+                    return;
+                }
+                String kind = MediaFailureState.transport(error);
+                if (kind == null) kind = "plugin";
+                session.failures.record(sessionID, failureOwner, kind, 0, lifetime.isDisconnected());
+                Log.w(TAG, "MediaProxyFailure request=" + requestID + " session=" + shortHash(session.id)
+                        + " diagnostic=" + BridgeProxyFailure.diagnostic(error));
+                writeMediaFailure(output, kind, "Spider internal proxy failed");
                 return;
             }
             if (!validProxyResponse(response)) {
-                writeJSON(
-                        output,
-                        502,
-                        failure("Spider internal proxy failed")
-                );
+                session.failures.record(sessionID, failureOwner, "plugin", 0, lifetime.isDisconnected());
+                Log.w(TAG, "MediaProxyFailure request=" + requestID + " session=" + shortHash(session.id)
+                        + " diagnostic=invalidResponse");
+                writeMediaFailure(output, "plugin", "Spider internal proxy failed");
                 return;
             }
+            session.failures.record(sessionID, failureOwner, (Integer)response[0] >= 400 ? "http" : null,
+                    (Integer)response[0], lifetime.isDisconnected());
             response = response.clone();
-            response[2] = session.guardStream((InputStream) response[2]);
-            if ((Integer) response[0] == 200 && DashManifest.isDASH((String) response[1])) {
+            response[2] = lifetime.track(session.guardStream((InputStream) response[2]));
+            if (!headersOnly && (Integer) response[0] == 206 && !completeManifestResponse(206, PrefixedIsoMedia.header(response, "Content-Range"))
+                    && DashManifest.isDASH((String) response[1])) {
+                ((InputStream) response[2]).close();
+                session.failures.record(sessionID, failureOwner, "unsupported", 0, lifetime.isDisconnected());
+                writeMediaFailure(output, "unsupported", "Plugin returned an incomplete playlist");
+                return;
+            }
+            if (!headersOnly && completeManifestResponse((Integer) response[0], PrefixedIsoMedia.header(response, "Content-Range")) && DashManifest.isDASH((String) response[1])) {
                 byte[] manifest = DashManifest.rewrite((InputStream) response[2], upstreamURL,
                         url -> session.registerDashResource(url, sessionFingerprint), value -> session.staticDASH = value);
                 // Rewritten bytes have new framing; upstream byte ranges and
                 // Content-Length no longer describe the downstream manifest.
                 response = new Object[]{200, "application/dash+xml", session.guardStream(new java.io.ByteArrayInputStream(manifest))};
             }
+            if (!headersOnly && ((Integer) response[0] == 200 || (Integer) response[0] == 206) && networkPolicy.source != null) {
+                HLSManifest.Probe probe = HLSManifest.probe((InputStream) response[2], (String) response[1], upstreamURL);
+                response[2] = probe.stream;
+                if (probe.hls) {
+                    if (!completeManifestResponse((Integer) response[0], PrefixedIsoMedia.header(response, "Content-Range"))) {
+                        probe.stream.close();
+                        session.failures.record(sessionID, failureOwner, "unsupported", 0, lifetime.isDisconnected());
+                        writeMediaFailure(output, "unsupported", "Plugin returned an incomplete playlist");
+                        return;
+                    }
+                    byte[] manifest = HLSManifest.rewrite(probe.stream, upstreamURL,
+                        hlsChild ? session.hlsVariables(resourcePath[1]) : java.util.Collections.emptyMap(),
+                        (url, variables) -> session.registerHLSResource(url, variables, sessionFingerprint));
+                    response = new Object[]{200, "application/vnd.apple.mpegurl", session.guardStream(new java.io.ByteArrayInputStream(manifest))};
+                }
+            }
             Log.i(TAG, "MediaProxyReady request=" + requestID + " session=" + shortHash(session.id)
                     + " setupMs=" + (System.nanoTime() - proxyStarted) / 1_000_000
-                    + " status=" + response[0] + " clientRange=" + safeByteMetadata(range));
+                    + " status=" + response[0] + " clientRange=" + safeByteMetadata(range)
+                    + " contentRange=" + safeByteMetadata(PrefixedIsoMedia.header(response, "Content-Range")));
+            if (continuousReader) {
+                synchronized (session) {
+                    String state = null;
+                    if (session.pendingIsoProof != null && sessionFingerprint.equals(session.upstreamFingerprint)
+                            && Integer.valueOf(206).equals(response[0]) && !MediaProbeBudget.nonMedia(response)
+                            && PrefixedIsoMedia.header(response, "Content-Range") == null) {
+                        state = sequentialStart && session.pendingIsoProof.hasSequentialStart ? "sequential-v1" : "pending-v1";
+                    }
+                    response = ProxyResponse.withRangeProofState(response, state);
+                }
+            }
             MEDIA_READ_REQUEST.set(requestID);
             try { writeProxy(output, response, headersOnly); }
-            finally { MEDIA_READ_REQUEST.remove(); }
+            catch (IOException error) {
+                String kind = MediaFailureState.transport(error);
+                if (kind != null) session.failures.record(sessionID, failureOwner, kind, 0, lifetime.isDisconnected());
+                if (!lifetime.isDisconnected()) Log.w(TAG, "MediaReadFailure request=" + requestID
+                        + " diagnostic=" + BridgeProxyFailure.diagnostic(error));
+                throw error;
+            } finally { MEDIA_READ_REQUEST.remove(); }
             return;
         }
         synchronized (session) {
             if (!sessionFingerprint.equals(session.upstreamFingerprint)) throw new IOException("Media context changed");
-            if (!dashChild && session.virtualRange != null && range != null) {
+            if (!dashChild && !hlsChild && session.virtualRange != null && range != null) {
                 putHeaderIgnoreCase(forwarded, "Range", session.virtualRange.upstreamRange(range));
             }
         }
@@ -1484,6 +1812,23 @@ final class BridgeServer {
                 try {
                     selected = executeSessionMedia(requireSessionMediaURI(candidate), forwarded, headersOnly, networkPolicy, lifetime, resumeDASH);
                     int status = selected.response.code();
+                    // libmpv also sends Range for manifests. A complete 206 is
+                    // a whole document, but a partial document must be fetched
+                    // without Range before any relative URI is exposed.
+                    if (!headersOnly && status == 206
+                            && (DashManifest.isDASH(selected.response.header("Content-Type"))
+                                || (networkPolicy.source != null && isHLSResponse(selected.response, selected.upstream.toString())))
+                            && !completeManifestResponse(status, selected.response.header("Content-Range"))) {
+                        selected.response.close(); selected = null;
+                        Map<String, String> documentHeaders = new LinkedHashMap<>(forwarded);
+                        documentHeaders.keySet().removeIf(key -> key.equalsIgnoreCase("Range") || key.equalsIgnoreCase("If-Range"));
+                        selected = executeSessionMedia(requireSessionMediaURI(candidate), documentHeaders, false, networkPolicy, lifetime, false);
+                        status = selected.response.code();
+                        if (status == 206 && !completeManifestResponse(status, selected.response.header("Content-Range"))) {
+                            selected.response.close(); selected = null;
+                            throw new IOException("Upstream returned an incomplete playlist");
+                        }
+                    }
                     if (dashChild && status == 403) {
                         Map<String, String> compatibility = DashManifest.forbiddenCDNHeaders(candidate, forwarded, sessionHeaders);
                         if (compatibility != null) {
@@ -1505,6 +1850,9 @@ final class BridgeServer {
             if (selected == null) throw lastFailure == null ? new IOException("No DASH media mirror available") : lastFailure;
             mediaResponse = selected;
         } catch (IOException | IllegalArgumentException error) {
+            String kind = MediaFailureState.transport(error);
+            if (kind == null) kind = "unsupported";
+            session.failures.record(sessionID, failureOwner, kind, 0, lifetime.isDisconnected());
             Log.w(
                     TAG,
                     "Media session request=" + requestID
@@ -1515,21 +1863,32 @@ final class BridgeServer {
                             + " range=" + hasHeaderIgnoreCase(forwarded, "range")
                             + " headers=" + redactedHeaderNames(forwarded)
             );
-            writeJSON(output, 502, failure("Upstream media request failed"));
+            writeMediaFailure(output, kind, "Upstream media request failed");
             return;
         }
         try (Response response = mediaResponse.response) {
-            if (!headersOnly && response.code() == 200 && DashManifest.isDASH(response.header("Content-Type")) && response.body() != null) {
+            session.failures.record(sessionID, failureOwner, response.code() >= 400 ? "http" : null,
+                    response.code(), lifetime.isDisconnected());
+            if (!headersOnly && completeManifestResponse(response.code(), response.header("Content-Range")) && DashManifest.isDASH(response.header("Content-Type")) && response.body() != null) {
                 byte[] manifest = DashManifest.rewrite(session.guardStream(response.body().byteStream()),
                         mediaResponse.upstream.toString(), url -> session.registerDashResource(url, sessionFingerprint), value -> session.staticDASH = value);
                 writeProxy(output, new Object[]{200, "application/dash+xml", session.guardStream(new java.io.ByteArrayInputStream(manifest))}, false);
                 return;
             }
+            if (!headersOnly && completeManifestResponse(response.code(), response.header("Content-Range")) && networkPolicy.source != null
+                    && isHLSResponse(response, mediaResponse.upstream.toString())) {
+                byte[] manifest = HLSManifest.rewrite(session.guardStream(response.body().byteStream()), mediaResponse.upstream.toString(),
+                    hlsChild ? session.hlsVariables(resourcePath[1]) : java.util.Collections.emptyMap(),
+                    (url, variables) -> session.registerHLSResource(url, variables, sessionFingerprint));
+                writeProxy(output, new Object[]{200, "application/vnd.apple.mpegurl", session.guardStream(new java.io.ByteArrayInputStream(manifest))}, false);
+                return;
+            }
             String normalizedRange = null;
+            boolean changedRange = false;
             synchronized (session) {
                 if (!sessionFingerprint.equals(session.upstreamFingerprint)
                         || BridgeMediaSessionRegistry.get(session.id) != session) throw new IOException("Media context changed");
-                if (!dashChild && !headersOnly && !session.virtualRangeProbeAttempted
+                if (!dashChild && !hlsChild && !headersOnly && !session.virtualRangeProbeAttempted
                         && VirtualMediaRange.candidate(response, range)) {
                     session.virtualRangeProbeAttempted = true;
                     session.virtualRange = VirtualMediaRange.probe(response, mediaResponse.headers, networkPolicy);
@@ -1537,14 +1896,19 @@ final class BridgeServer {
                     Log.i(TAG, "MediaRangeProof session=" + shortHash(session.id)
                             + " outcome=" + (session.virtualRange == null ? "unproven" : "verified"));
                 }
-                if (!dashChild && session.virtualRange != null && range != null && response.code() == 206) {
-                    normalizedRange = session.virtualRange.downstreamRange(range, response.header("Content-Range"));
+                if (!dashChild && !hlsChild && session.virtualRange != null && range != null && response.code() == 206) {
+                    try { normalizedRange = session.virtualRange.downstreamRange(range, response.header("Content-Range")); }
+                    catch (IOException invalid) { changedRange = true; }
                 } else if (response.code() == 206) {
                     long[] requested = VirtualMediaRange.requestedRange(range);
                     long[] returned = VirtualMediaRange.contentRange(response.header("Content-Range"));
-                    if (requested != null && returned != null && requested[0] != returned[0])
-                        throw new IOException("Upstream byte offset mismatch");
+                    changedRange = requested != null && returned != null && requested[0] != returned[0];
                 }
+            }
+            if (changedRange) {
+                session.failures.record(sessionID, failureOwner, "invalid_range_response", response.code(), lifetime.isDisconnected());
+                writeMediaFailure(output, "invalid_range_response", "Upstream media range changed");
+                return;
             }
             Log.i(
                     TAG,
@@ -1594,25 +1958,40 @@ final class BridgeServer {
                 // Closing the response eventually releases the body, but an
                 // explicit cancel stops the upstream transfer immediately
                 // when mpv abandons an old Range request during seeking.
+                String kind = MediaFailureState.transport(error);
+                if (kind != null && !mediaResponse.call.isCanceled())
+                    session.failures.record(sessionID, failureOwner, kind, 0, lifetime.isDisconnected());
                 mediaResponse.call.cancel();
                 throw error;
             }
         }
     }
 
-    private static URI providerProxyURI(String rawURL) {
+    static boolean completeManifestResponse(int status, String range) {
+        if (status == 200) return true;
+        long[] bytes = VirtualMediaRange.contentRange(range);
+        return status == 206 && bytes != null && bytes[0] == 0 && bytes[1] == bytes[2] - 1;
+    }
+
+    private static boolean isHLSResponse(Response response, String url) throws IOException {
+        return response.body() != null && (HLSManifest.isHLS(response.header("Content-Type"), url)
+                || (response.body().source().request(7) && response.body().source().buffer().clone().readUtf8(7).equals("#EXTM3U")));
+    }
+
+    static URI providerProxyURI(String rawURL) {
         try {
             URI value = requireHTTPMediaURI(rawURL);
             String host = value.getHost().toLowerCase(Locale.ROOT);
             boolean loopback = "localhost".equals(host)
                     || "127.0.0.1".equals(host)
-                    || "::1".equals(host);
+                    || "::1".equals(host) || "[::1]".equals(host);
             String path = value.getPath() == null ? "" : value.getPath();
             return loopback
                     && (value.getPort() == BridgeServer.PORT
                     || FongMiCompatProxyServer.owns(value))
                     && ("/proxy".equals(path) || path.startsWith("/proxy/"))
                     && !path.startsWith("/proxy/media/")
+                    && !path.startsWith(BridgeTimeshiftSessionRegistry.PREFIX)
                     ? value
                     : null;
         } catch (Throwable ignored) {
@@ -1656,6 +2035,16 @@ final class BridgeServer {
             lifetime.attach(call::cancel);
             lifetime.checkConnected();
             Response response = call.execute();
+            if (networkPolicy.source != null) {
+                // FongMi's interceptor owns the entire redirect chain so a
+                // matched proxy remains selected until another rule replaces it.
+                URI finalURL = requireSessionMediaURI(response.request().url().toString());
+                LinkedHashMap<String, String> finalHeaders = new LinkedHashMap<>();
+                for (String name : response.request().headers().names()) finalHeaders.put(name, response.request().header(name));
+                com.github.catvod.net.HostRedirectPolicy followed = response.request().tag(com.github.catvod.net.HostRedirectPolicy.class);
+                return new SessionMediaResponse(response, call, finalURL, finalHeaders,
+                        followed == null ? 0 : followed.redirects.size());
+            }
             String location = response.header("Location");
             if (!isRedirect(response.code())
                     || location == null
@@ -2014,67 +2403,11 @@ final class BridgeServer {
         return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
-    private static void appendForwardedProxyHeaders(
-            StringBuilder output,
-            Map<?, ?> headers
-    ) {
-        if (headers == null) return;
-        for (Object entryObject : headers.entrySet()) {
-            Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObject;
-            String name = String.valueOf(entry.getKey());
-            String lower = name.toLowerCase(Locale.ROOT);
-            if ("content-length".equals(lower)
-                    || "transfer-encoding".equals(lower)
-                    || "connection".equals(lower)
-                    || name.indexOf('\r') >= 0
-                    || name.indexOf('\n') >= 0) {
-                continue;
-            }
-            String value = String.valueOf(entry.getValue());
-            if (value.indexOf('\r') < 0 && value.indexOf('\n') < 0) {
-                output.append(name).append(": ").append(value).append("\r\n");
-            }
-        }
-    }
-
     static void writeProxy(
             BufferedOutputStream output,
             Object[] response,
             boolean headersOnly
     ) throws IOException {
-        if (response == null || response.length < 3
-                || !(response[0] instanceof Integer)
-                || !(response[1] instanceof String)
-                || !(response[2] instanceof java.io.InputStream)) {
-            writeJSON(output, 502, failure("Invalid Spider proxy response"));
-            return;
-        }
-        int status = (Integer) response[0];
-        if (status < 100 || status > 599) status = 502;
-        String mime = (String) response[1];
-        java.io.InputStream body = (java.io.InputStream) response[2];
-        StringBuilder rawHeaders = new StringBuilder()
-                .append("HTTP/1.1 ").append(status).append(" Proxy Response\r\n")
-                .append("Content-Type: ")
-                .append(mime == null || mime.trim().isEmpty()
-                        ? "application/octet-stream" : mime)
-                .append("\r\n")
-                .append("Transfer-Encoding: chunked\r\n")
-                .append("Connection: close\r\n");
-        long expectedBytes = -1;
-        if (response.length > 3 && response[3] instanceof Map) {
-            appendForwardedProxyHeaders(
-                    rawHeaders,
-                    (Map<?, ?>) response[3]
-            );
-            for (Map.Entry<?, ?> entry : ((Map<?, ?>) response[3]).entrySet()) {
-                if ("Content-Range".equalsIgnoreCase(String.valueOf(entry.getKey()))) {
-                    long[] range = VirtualMediaRange.contentRange(String.valueOf(entry.getValue()));
-                    if (range != null && (status == 200 || status == 206)) expectedBytes = range[1] - range[0] + 1;
-                }
-            }
-        }
-        rawHeaders.append("\r\n");
         String requestID = MEDIA_READ_REQUEST.get();
         MediaRelay.Observer observer = requestID == null ? MediaRelay.QUIET : new MediaRelay.Observer() {
             public void firstByte(long elapsed) {
@@ -2087,10 +2420,14 @@ final class BridgeServer {
             }
         };
         try {
-            MediaRelay.write(output, rawHeaders.toString().getBytes(StandardCharsets.US_ASCII),
-                    body, expectedBytes, headersOnly, observer);
+            ProxyResponse.relay(output, response, headersOnly, observer);
         } catch (MediaRelay.Failure error) {
             throw new MediaResponseCommittedException(error, error.bytesWritten, error.category);
+        } catch (IOException error) {
+            // Metadata validation occurs before any response bytes are sent.
+            // A committed/truncated stream must never get a second HTTP body.
+            Log.w(TAG, "Invalid proxy metadata diagnostic=" + BridgeProxyFailure.diagnostic(error));
+            writeMediaFailure(output, "plugin", "Invalid Spider proxy response metadata");
         }
     }
 
@@ -2132,15 +2469,12 @@ final class BridgeServer {
             int status,
             JSONObject object
     ) throws IOException {
-        byte[] data = object.toString().getBytes(StandardCharsets.UTF_8);
-        String reason = status == 200 ? "OK" : "Error";
-        String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
-                + "Content-Type: application/json; charset=utf-8\r\n"
-                + "Content-Length: " + data.length + "\r\n"
-                + "Connection: close\r\n\r\n";
-        output.write(headers.getBytes(StandardCharsets.US_ASCII));
-        output.write(data);
-        output.flush();
+        writeBytes(output, status, "application/json; charset=utf-8", object.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeMediaFailure(BufferedOutputStream output, String kind, String message) throws IOException {
+        writeBytes(output, 502, "application/json; charset=utf-8",
+                failure(message).toString().getBytes(StandardCharsets.UTF_8), kind);
     }
 
     private static void writeBytes(
@@ -2149,10 +2483,17 @@ final class BridgeServer {
             String contentType,
             byte[] data
     ) throws IOException {
+        writeBytes(output, status, contentType, data, null);
+    }
+
+    private static void writeBytes(BufferedOutputStream output, int status,
+            String contentType, byte[] data, String terminalMediaFailure) throws IOException {
+        terminalMediaFailure = status == 502 ? MediaFailureState.terminalReason(terminalMediaFailure) : null;
         String reason = status == 200 ? "OK" : "Error";
         String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + data.length + "\r\n"
+                + (terminalMediaFailure == null ? "" : "X-OKVideoMac-Media-Failure: " + terminalMediaFailure + "\r\n")
                 + "Connection: close\r\n\r\n";
         output.write(headers.getBytes(StandardCharsets.US_ASCII));
         output.write(data);

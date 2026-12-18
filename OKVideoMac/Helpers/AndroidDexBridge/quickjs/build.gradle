@@ -1,0 +1,55 @@
+plugins { id "com.android.library" }
+
+def wrapperSources = files(
+        fileTree("upstream/src/main/java") { include "**/*.java" },
+        fileTree("upstream/vendor/chicory/runtime/src/main/java") { include "**/*.java" },
+        fileTree("upstream/vendor/chicory/wasm/src/main/java") { include "**/*.java" })
+
+// Generate JNI declarations from the exact Java sources compiled into this APK.
+// This task is independent of Android compilation, so CMake has no task cycle.
+def jniHeaders = tasks.register("generateQuickJSHeaders", JavaCompile) {
+    source = wrapperSources
+    classpath = files()
+    destinationDirectory = layout.buildDirectory.dir("jni-classes")
+    options.headerOutputDirectory = layout.buildDirectory.dir("generated/jni")
+    options.encoding = "UTF-8"
+    options.release = 17
+}
+
+android {
+    namespace = "com.okvideomac.quickjs"
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
+    ndkVersion = "29.0.14206865"
+    defaultConfig {
+        minSdk = 24
+        ndk { abiFilters "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_static", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                        "-DQUICKJS_JNI_HEADERS=${layout.buildDirectory.dir('generated/jni').get().asFile.absolutePath}"
+                targets "quickjs-wrapper"
+            }
+        }
+    }
+    sourceSets.main {
+        java.srcDirs += ["upstream/src/main/java", "upstream/vendor/chicory/runtime/src/main/java", "upstream/vendor/chicory/wasm/src/main/java"]
+        resources.srcDirs += ["upstream/src/main/resources"]
+    }
+    externalNativeBuild { cmake { path = file("upstream/CMakeLists.txt"); version = "3.22.1" } }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(jniHeaders)
+}
+
+dependencies {
+    api project(":catvod")
+    implementation "org.jsoup:jsoup:1.24.1"
+    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs_nio:2.1.5"
+}

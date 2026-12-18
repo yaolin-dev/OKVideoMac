@@ -117,7 +117,10 @@ public final class BridgeActivity extends Activity {
         if (host == null) {
             throw new IllegalStateException("Bridge host activity is unavailable");
         }
-        if (BridgeActionActivity.isReadyFor(id)) return;
+        if (BridgeActionActivity.isReadyFor(id)) {
+            BridgeInteractionRegistry.hostReady(id);
+            return;
+        }
         BridgeActionActivity.finishIfOwnedByOther(id);
         if (!BridgeActionActivity.awaitNoForeignOwner(id, 2_000L)) {
             throw new IllegalStateException(
@@ -167,6 +170,7 @@ public final class BridgeActivity extends Activity {
             BridgeActionActivity.releaseLaunchReservation(id);
             throw new IllegalStateException("Action session is unavailable");
         }
+        BridgeInteractionRegistry.hostReady(id);
     }
 
     static JSONObject uiState() throws Exception {
@@ -183,6 +187,7 @@ public final class BridgeActivity extends Activity {
                 id,
                 actionSurfaceState(id)
         );
+        state = BridgeInteractionRegistry.settleUIResult(id, System.nanoTime());
         if (state.optBoolean("terminal", false)) {
             BridgeServer.releaseTerminalInteraction(context, id);
         }
@@ -209,7 +214,6 @@ public final class BridgeActivity extends Activity {
         String id = clean(interactionID);
         if (id.isEmpty()) return false;
         boolean finished = BridgeActionActivity.finishIfOwnedBy(id);
-        if (finished) BridgeActionActivity.awaitReleased(id, 2_000L);
         BridgeActionActivity.releaseLaunchReservation(id);
         BridgeActionActivity.restoreInitContext(context);
         return finished;

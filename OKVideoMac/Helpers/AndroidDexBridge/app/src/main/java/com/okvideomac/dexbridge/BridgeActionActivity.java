@@ -73,7 +73,9 @@ public final class BridgeActionActivity extends Activity {
         if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
                 && intent.getData() != null && isCurrentRequest(interactionID)
                 && BridgeConfigurationWebView.isWebURL(intent.getData().toString())) {
-            BridgeConfigurationWebView.show(this, interactionID, intent.getData().toString());
+            if (!BridgeConfigurationWebView.show(this, interactionID, intent.getData().toString())) {
+                throw new android.content.ActivityNotFoundException(BridgeConfigurationWebView.unavailableMessage());
+            }
             return;
         }
         super.startActivity(intent, options);
@@ -250,6 +252,8 @@ public final class BridgeActionActivity extends Activity {
         }
     }
 
+    String ownedInteractionID() { return interactionID; }
+
     static boolean isReadyFor(String requestedInteractionID) {
         String id = requestedInteractionID == null
                 ? ""
@@ -341,7 +345,7 @@ public final class BridgeActionActivity extends Activity {
         });
     }
 
-    static boolean finishIfOwnedBy(String requestedInteractionID) {
+    static boolean finishIfOwnedBy(String requestedInteractionID) throws Exception {
         String id = requestedInteractionID == null
                 ? ""
                 : requestedInteractionID.trim();
@@ -352,12 +356,17 @@ public final class BridgeActionActivity extends Activity {
                 return false;
             }
         }
-        activity.runOnUiThread(() -> {
-            if (!activity.isFinishing() && !activity.isDestroyed()) {
-                activity.releaseAndFinish();
-            }
+        java.util.concurrent.FutureTask<Boolean> handoff = new java.util.concurrent.FutureTask<>(() -> {
+            // An Activity may have received a newer intent before this main
+            // queue entry runs. Never release that newer interaction.
+            if (!id.equals(activity.interactionID)) return false;
+            if (!activity.isFinishing() && !activity.isDestroyed()) activity.releaseAndFinish();
+            return true;
         });
-        return true;
+        activity.runOnUiThread(handoff);
+        // Dismiss owned dialogs and restore Init synchronously, but let the OS
+        // finish its close animation independently of returning a media URL.
+        return handoff.get(2, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     static boolean commitTextIfOwnedBy(

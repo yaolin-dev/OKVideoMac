@@ -16,6 +16,24 @@ import java.util.Map;
 
 public class Json {
 
+    private static final com.google.gson.Gson OUTPUT = new com.google.gson.GsonBuilder().disableHtmlEscaping().create();
+
+    public static String link(String name, JsonObject target) {
+        if (target == null) throw new IllegalArgumentException("Link requires a target object");
+        return "[a=cr:" + OUTPUT.toJson(target) + "/]" + name + "[/a]";
+    }
+
+    public static JsonElement strict(String json) {
+        if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("JSON is required");
+        try {
+            com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(json));
+            reader.setStrictness(com.google.gson.Strictness.STRICT);
+            JsonElement result = JsonParser.parseReader(reader);
+            if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) throw new IllegalArgumentException("Trailing JSON input");
+            return result;
+        } catch (java.io.IOException error) { throw new IllegalArgumentException("Invalid JSON", error); }
+    }
+
     public static JsonElement parse(String json) {
         try {
             return JsonParser.parseString(json);

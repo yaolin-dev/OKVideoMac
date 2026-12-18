@@ -1,0 +1,386 @@
+{
+  "schema": 1,
+  "components": {
+    "lxml": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/lxml/licenses/LICENSE.txt",
+          "sha256": "69edb445c1335a8312d4c09271847e9956d84f0d9f724d125340cc3fad767b2a"
+        },
+        {
+          "path": "Python/lxml/licenses/LICENSES.txt",
+          "sha256": "41d49dd406aa0e1548a6d5f21a30d6bf638b3cd96eb7289dd348d83ed2e40392"
+        },
+        {
+          "path": "Python/lxml/LICENSE.txt",
+          "sha256": "69edb445c1335a8312d4c09271847e9956d84f0d9f724d125340cc3fad767b2a"
+        },
+        {
+          "path": "Python/lxml/LICENSES.txt",
+          "sha256": "41d49dd406aa0e1548a6d5f21a30d6bf638b3cd96eb7289dd348d83ed2e40392"
+        }
+      ]
+    },
+    "ujson": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/ujson/licenses/LICENSE.txt",
+          "sha256": "36866344f0a486541bd9800f1a407a056c0c214a82c658f059694daf3dc394d2"
+        },
+        {
+          "path": "Python/ujson/LICENSE.txt",
+          "sha256": "36866344f0a486541bd9800f1a407a056c0c214a82c658f059694daf3dc394d2"
+        }
+      ]
+    },
+    "pyquery": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/pyquery/licenses/LICENSE.txt",
+          "sha256": "6e96459ce221aca0d34a41d909f55d2bc8898b14e5e24e74cdd2a51ceb603cb6"
+        }
+      ]
+    },
+    "requests": {
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "path": "Python/requests/licenses/LICENSE",
+          "sha256": "09e8a9bcec8067104652c168685ab0931e7868f9c8284b66f5ae6edae5f1130b"
+        },
+        {
+          "path": "Python/requests/licenses/NOTICE",
+          "sha256": "f5110972dedad2b4e9d314518daf3b7d72d6e02e499acd802181de6f74571dcc"
+        }
+      ]
+    },
+    "cachetools": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/cachetools/licenses/LICENSE",
+          "sha256": "28c000b52b0ee27138a68ef778227e4057046e86b65f62f1cacb99b0cc49e0d2"
+        }
+      ]
+    },
+    "pycryptodome": {
+      "license": "BSD-2-Clause AND Unlicense",
+      "notices": [
+        {
+          "path": "Python/pycryptodome/licenses/LICENSE.rst",
+          "sha256": "4e04660d77c1c64e89d79537919fb8240fa21484a7e3db29f358b2c7f84ea073"
+        },
+        {
+          "path": "Python/pycryptodome/LICENSE.rst",
+          "sha256": "4e04660d77c1c64e89d79537919fb8240fa21484a7e3db29f358b2c7f84ea073"
+        }
+      ]
+    },
+    "cryptography": {
+      "license": "Apache-2.0 OR BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/cryptography/licenses/LICENSE",
+          "sha256": "3e0c7c091a948b82533ba98fd7cbb40432d6f1a9acbf85f5922d2f99a93ae6bb"
+        },
+        {
+          "path": "Python/cryptography/licenses/LICENSE.APACHE",
+          "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+        },
+        {
+          "path": "Python/cryptography/licenses/LICENSE.BSD",
+          "sha256": "602c4c7482de6479dd2e9793cda275e5e63d773dacd1eca689232ab7008fb4fb"
+        },
+        {
+          "path": "Python/cryptography/LICENSE",
+          "sha256": "3e0c7c091a948b82533ba98fd7cbb40432d6f1a9acbf85f5922d2f99a93ae6bb"
+        },
+        {
+          "path": "Python/cryptography/LICENSE.APACHE",
+          "sha256": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+        },
+        {
+          "path": "Python/cryptography/LICENSE.BSD",
+          "sha256": "602c4c7482de6479dd2e9793cda275e5e63d773dacd1eca689232ab7008fb4fb"
+        }
+      ]
+    },
+    "cffi": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/cffi/licenses/LICENSE",
+          "sha256": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63"
+        },
+        {
+          "path": "Python/cffi/LICENSE",
+          "sha256": "5ba24ddc57067f9249add644c3afc41a5d6dc37e23433ef759d95df370b0af63"
+        }
+      ]
+    },
+    "pycparser": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/pycparser/licenses/LICENSE",
+          "sha256": "0a9e78156ae8b96caf1b4f11ac2df424b83de29736f9e757630548a6272fdf90"
+        }
+      ]
+    },
+    "chaquopy-libffi": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/chaquopy-libffi/LICENSE",
+          "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0"
+        },
+        {
+          "path": "Python/chaquopy-libffi/LICENSE-BUILDTOOLS",
+          "sha256": "e67978cd18816c0cb7d29aaaacde7b7447402c2fb321a051698890a8eaedda94"
+        }
+      ]
+    },
+    "pywasm": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/pywasm/licenses/LICENSE",
+          "sha256": "4907d98af0b58e972ff9a89c1ed3fe90505c1f0d9939e2c404d07d32301f85b9"
+        }
+      ]
+    },
+    "numpy": {
+      "license": "BSD-3-Clause AND MIT AND Zlib",
+      "notices": [
+        {
+          "path": "Python/numpy/LICENSE.txt",
+          "sha256": "263223390c43a9d4a0841e0209265fd927a198f8e89c8eee809b7437d7e5e8c2"
+        },
+        {
+          "path": "Python/numpy/LICENSES_bundled.txt",
+          "sha256": "ad41b7898fb2e9112cc665a7a99ba46239cdd780183dbc87f2aae6f3872a6e30"
+        }
+      ]
+    },
+    "chaquopy-openblas": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/chaquopy-openblas/LICENSE",
+          "sha256": "190b5a9c8d9723fe958ad33916bd7346d96fab3c5ea90832bb02d854f620fcff"
+        }
+      ]
+    },
+    "chaquopy-libgfortran": {
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "notices": [
+        {
+          "path": "Python/chaquopy-libgfortran/COPYING.RUNTIME",
+          "sha256": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74"
+        },
+        {
+          "path": "Python/chaquopy-libgfortran/COPYING3",
+          "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+        }
+      ]
+    },
+    "beautifulsoup4": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/beautifulsoup4/licenses/LICENSE",
+          "sha256": "55b4d8d4b1e5bc86d10efac91b74c87bcb77526b0f5b9edaf8b9cd2adc7397b2"
+        }
+      ]
+    },
+    "certifi": {
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "path": "Python/certifi/licenses/LICENSE",
+          "sha256": "e93716da6b9c0d5a4a1df60fe695b370f0695603d21f6f83f053e42cfc10caf7"
+        }
+      ]
+    },
+    "chaquopy-libcxx": {
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "notices": [
+        {
+          "path": "Python/chaquopy-libcxx/LICENSE.TXT",
+          "sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+        }
+      ]
+    },
+    "chaquopy-libxml2": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/chaquopy-libxml2/COPYING",
+          "sha256": "c5c63674f8a83c4d2e385d96d1c670a03cb871ba2927755467017317878574bd"
+        }
+      ]
+    },
+    "chaquopy-libxslt": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/chaquopy-libxslt/COPYING",
+          "sha256": "7e48e290b6bfccc2ec1b297023a1d77f2fd87417f71fbb9f50aabef40a851819"
+        }
+      ]
+    },
+    "charset-normalizer": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/charset-normalizer/licenses/LICENSE",
+          "sha256": "6d0d41bfe170ac6c7dc248c9a63e254d0fb45a60d50a8257d0af92c6e249b887"
+        }
+      ]
+    },
+    "cssselect": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/cssselect/licenses/LICENSE",
+          "sha256": "5c8da9f744e0afba81a48c9b5dbe73048f798b3287d6f1af8a05ee08ebb10892"
+        }
+      ]
+    },
+    "idna": {
+      "license": "BSD-3-Clause",
+      "notices": [
+        {
+          "path": "Python/idna/licenses/LICENSE.md",
+          "sha256": "1a9a4f0e3d479a27240ddd59a9137a66ab4a0f9dfdc8ca6188cc0bfd85187f04"
+        }
+      ]
+    },
+    "soupsieve": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/soupsieve/licenses/LICENSE.md",
+          "sha256": "76a0acdb98c3a63681e20b6f096699ef8cad5fb35d56eef8387e0fa71d797a9a"
+        }
+      ]
+    },
+    "typing_extensions": {
+      "license": "PSF-2.0",
+      "notices": [
+        {
+          "path": "Python/typing_extensions/licenses/LICENSE",
+          "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"
+        }
+      ]
+    },
+    "urllib3": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/urllib3/licenses/LICENSE.txt",
+          "sha256": "130e3a64d5fdd5d096a752694634a7d9df284469de86e5732100268041e3d686"
+        }
+      ]
+    },
+    "yapf": {
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "path": "Python/yapf/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ]
+    },
+    "platformdirs": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/platformdirs/licenses/LICENSE",
+          "sha256": "29e0fd62e929850e86eb28c3fdccf0cefdf4fa94879011cffb3d0d4bed6d4db6"
+        }
+      ]
+    },
+    "tomli": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/tomli/licenses/LICENSE",
+          "sha256": "b80816b0d530b8accb4c2211783790984a6e3b61922c2b5ee92f3372ab2742fe"
+        }
+      ]
+    },
+    "FongMi/python-android": {
+      "notices": [
+        {
+          "path": "Python/FongMi-python-android-LICENSE.txt",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ]
+    },
+    "chaquo/chaquopy": {
+      "notices": [
+        {
+          "path": "Python/chaquo-chaquopy-LICENSE.txt",
+          "sha256": "345a9fdfeed355d37b18569ef277ba56eb0ab7c0b17a08a90163ce8d33d2b862"
+        }
+      ]
+    },
+    "beeware/cpython-android-source-deps": {
+      "notices": [
+        {
+          "path": "Python/beeware-cpython-android-source-deps-LICENSE.txt",
+          "sha256": "5ed9f6b90e2e69eb71741252a152b64c816da9fa461add29e73daeae83731e2e"
+        }
+      ]
+    },
+    "CPython": {
+      "license": "PSF-2.0",
+      "notices": [
+        {
+          "path": "Python/CPython-LICENSE.txt",
+          "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"
+        }
+      ]
+    },
+    "Android-NDK-libcxx": {
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "notices": [
+        {
+          "path": "Python/Android-NDK-toolchain-NOTICE.txt",
+          "sha256": "f96f763beb66a7ba7a667647fc64c0226ace875e590c831fdd9579ec1c1d91e1"
+        }
+      ]
+    },
+    "OpenSSL": {
+      "license": "Apache-2.0",
+      "notices": [
+        {
+          "path": "Python/OpenSSL-3.5.9-LICENSE.txt",
+          "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+        }
+      ]
+    },
+    "libffi-native": {
+      "license": "MIT",
+      "notices": [
+        {
+          "path": "Python/libffi-3.4.4-LICENSE.txt",
+          "sha256": "2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388"
+        }
+      ]
+    },
+    "XZ-native": {
+      "license": "LicenseRef-Python-XZ",
+      "notices": [
+        {
+          "path": "Python/XZ-5.4.6-COPYING.txt",
+          "sha256": "29a1e305b2e34eefe5d4602d00cde1d528b71c5d9f2eec5106972cf6ddb6f73f"
+        }
+      ]
+    }
+  }
+}

@@ -64,6 +64,100 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class BridgeProtocolTest extends TestCase {
+    public void testEmptyPlaybackAddressIsTypedOnlyWithoutAnAuthoritativeProviderFailure() throws Exception {
+        JSONObject empty = new JSONObject().put("parse", 0).put("jx", 0).put("url", " ");
+        assertTrue(BridgePlaybackAuthorization.hasEmptyAddress(empty));
+        assertTrue(BridgePlaybackAuthorization.hasEmptyAddress(new JSONObject().put("url", new JSONArray())));
+        assertFalse(BridgePlaybackAuthorization.hasEmptyAddress(new JSONObject()));
+        assertFalse(BridgePlaybackAuthorization.hasEmptyAddress(new JSONObject().put("url", "").put("code", 403)));
+        assertFalse(BridgePlaybackAuthorization.hasEmptyAddress(new JSONObject().put("url", "").put("msg", "authorization required")));
+        assertFalse(BridgePlaybackAuthorization.hasEmptyAddress(new JSONObject().put("url", "").put("parse", 1)));
+        assertEquals("emptyPlaybackURL", BridgeInvocationFailure.kind(new java.util.concurrent.ExecutionException(
+                new BridgePlaybackAuthorization.EmptyPlaybackAddress())));
+    }
+
+    public void testNanoResponseThroughCompatibilityAndOwnedMediaRoutes() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        ensureBridgeServer();
+        int port = FongMiCompatProxyServer.ensureStarted(context);
+        String jar = "https://unit.invalid/response-" + UUID.randomUUID() + ".jar";
+        BridgeProviderOwnerRegistry.Binding owner = playbackOwner("response",jar);
+        installProxyMethod(jar,FullResponseProxy.class);
+        assertSame(fi.iki.elonen.NanoHTTPD.Response.class,
+                com.github.catvod.utils.RuntimeModule.getSpiderClassLoader().loadClass("fi.iki.elonen.NanoHTTPD$Response"));
+        String target = "http://127.0.0.1:" + port + "/proxy?do=media";
+        JSONObject secured;
+        try (FongMiCompatProxyServer.Lease ignored=FongMiCompatProxyServer.acquire(context,owner)) {
+            checkFullResponseRange(target,"bytes=2-4","CDE");
+            secured=(JSONObject)BridgeMediaSessionRegistry.securePlaybackResult(
+                    new JSONObject().put("parse",0).put("url",target),false,null,owner);
+        }
+        String media=secured.getString("url");
+        // The secured route retains its provider after the UI lease ends.
+        checkFullResponseRange(media,"bytes=0-2","ABC");
+        checkFullResponseRange(media,"bytes=7-9","HIJ");
+        checkFullResponseRange(media,"bytes=1-3","BCD");
+        HttpURLConnection head=(HttpURLConnection)new URL(media).openConnection();
+        head.setRequestMethod("HEAD");head.setConnectTimeout(2000);head.setReadTimeout(5000);
+        try { assertEquals(200,head.getResponseCode()); assertEquals(10,head.getContentLength()); assertEquals(-1,head.getInputStream().read()); }
+        finally {head.disconnect();}
+    }
+
+    public void testNanoResponseRedirectAndFailureRemainHttpResponses() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();ensureBridgeServer();
+        int port=FongMiCompatProxyServer.ensureStarted(context);String jar="https://unit.invalid/status-"+UUID.randomUUID()+".jar";
+        BridgeProviderOwnerRegistry.Binding owner=playbackOwner("status",jar);installProxyMethod(jar,FullResponseProxy.class);
+        try(FongMiCompatProxyServer.Lease ignored=FongMiCompatProxyServer.acquire(context,owner)) {
+            assertEquals(502,loopbackStatus(port,"GET","/proxy?do=media&invalid=true",null,null));
+            assertEquals(502,loopbackStatus(port,"GET","/proxy?do=media&invalid=range",null,null));
+            for(int code:new int[]{302,403,416,500}) {
+                HttpURLConnection connection=(HttpURLConnection)new URL("http://127.0.0.1:"+port+"/proxy?do=media&status="+code).openConnection();
+                connection.setInstanceFollowRedirects(false);connection.setReadTimeout(5000);
+                try {
+                    assertEquals(code,connection.getResponseCode());
+                    assertEquals("https://example.invalid/next",connection.getHeaderField("Location"));
+                    assertEquals(code>=400?"1":null,connection.getHeaderField("X-TV-Proxy-Error"));
+                    assertEquals("fixture",readText(code>=400?connection.getErrorStream():connection.getInputStream()));
+                } finally {connection.disconnect();}
+            }
+        }
+    }
+
+    private void checkFullResponseRange(String url,String range,String expected) throws Exception {
+        HttpURLConnection connection=(HttpURLConnection)new URL(url).openConnection();
+        connection.setRequestProperty("Range",range);connection.setConnectTimeout(2000);connection.setReadTimeout(5000);
+        try {
+            assertEquals(206,connection.getResponseCode());
+            assertEquals("bytes "+range.substring(6)+"/10",connection.getHeaderField("Content-Range"));
+            assertEquals(expected,readText(connection.getInputStream()));
+        } finally {connection.disconnect();}
+    }
+
+    public static final class FullResponseProxy {
+        public static Object[] proxy(Map<String,String> params) {
+            if("range".equals(params.get("invalid"))) {
+                fi.iki.elonen.NanoHTTPD.Response invalid=fi.iki.elonen.NanoHTTPD.newFixedLengthResponse(fi.iki.elonen.NanoHTTPD.Response.Status.PARTIAL_CONTENT,"video/mp4","ABC");
+                invalid.addHeader("Content-Range","bytes 0-1/10"); return new Object[]{invalid};
+            }
+            if(params.containsKey("invalid")) return new Object[]{"invalid","text/plain",new ByteArrayInputStream(new byte[0])};
+            fi.iki.elonen.NanoHTTPD.Response response;
+            if(params.containsKey("status")) {
+                int code=Integer.parseInt(params.get("status"));
+                response=fi.iki.elonen.NanoHTTPD.newFixedLengthResponse(fi.iki.elonen.NanoHTTPD.Response.Status.lookup(code),"text/plain","fixture");
+                response.addHeader("Location","https://example.invalid/next");
+            } else {
+                String data="ABCDEFGHIJ",range=params.get("range");int start=0,end=9;
+                if(range!=null) {String[] parts=range.substring(6).split("-");start=Integer.parseInt(parts[0]);if(parts.length>1)end=Integer.parseInt(parts[1]);}
+                byte[] bytes=data.substring(start,end+1).getBytes(StandardCharsets.US_ASCII);
+                response=fi.iki.elonen.NanoHTTPD.newFixedLengthResponse(range==null?fi.iki.elonen.NanoHTTPD.Response.Status.OK:fi.iki.elonen.NanoHTTPD.Response.Status.PARTIAL_CONTENT,
+                        "video/mp4",new ByteArrayInputStream(bytes),bytes.length);
+                if(range!=null)response.addHeader("Content-Range","bytes "+start+"-"+end+"/10");
+                response.addHeader("Accept-Ranges","bytes");
+            }
+            return new Object[]{response};
+        }
+    }
+
     public void testVirtualRepresentationProofAndBoundedSeekEndToEnd() throws Exception {
         ensureBridgeServer();
         byte[] logical = new byte[10000];
@@ -109,15 +203,22 @@ public final class BridgeProtocolTest extends TestCase {
     }
     public void testProxyKnownRangeStopsWithoutWaitingForInfiniteEOF() throws Exception {
         final java.util.concurrent.atomic.AtomicInteger read = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
         InputStream infinite = new InputStream() {
             public int read() { read.incrementAndGet(); return 65; }
             public int read(byte[] b, int off, int len) { java.util.Arrays.fill(b, off, off+len, (byte)65); read.addAndGet(len); return len; }
+            public void close() { closed.incrementAndGet(); }
         };
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         BridgeServer.writeProxy(new java.io.BufferedOutputStream(bytes), new Object[]{206,"video/mp4",infinite,
                 java.util.Collections.singletonMap("Content-Range","bytes 0-31/32")},false);
         assertEquals(32,read.get());
-        assertTrue(bytes.toString("US-ASCII").endsWith("0\r\n\r\n"));
+        assertEquals(1,closed.get());
+        String wire = bytes.toString("US-ASCII");
+        assertTrue(wire.contains("Content-Length: 32\r\n"));
+        assertTrue(wire.contains("Content-Range: bytes 0-31/32\r\n"));
+        assertFalse(wire.contains("Transfer-Encoding"));
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",wire.substring(wire.indexOf("\r\n\r\n")+4));
     }
     public void testProxyShortRangeCannotEmitSuccessTerminator() throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -803,6 +904,101 @@ public final class BridgeProtocolTest extends TestCase {
         assertEquals("user", cancelled.getString("cancelReason"));
     }
 
+    public void testMissingRequiredConfigurationDialogTimesOutAndReleasesHost() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String id = BridgeInteractionRegistry.begin("missing-configuration-" + UUID.randomUUID(), "nativeSetting", "action");
+        BridgeInteractionRegistry.configureUICompletion(id, true);
+        BridgeActivity.prepareDialogHandoff(context, id, false);
+        BridgeInteractionRegistry.prepareUIResult(id, "");
+        assertFalse(BridgeInteractionRegistry.invocationReturned(id).getBoolean("terminal"));
+        long started = System.nanoTime();
+        JSONObject state;
+        do {
+            Thread.sleep(100L);
+            state = BridgeActivity.uiState(context, id);
+        } while (!state.getBoolean("terminal") && System.nanoTime() - started < 63_000_000_000L);
+        assertEquals("failed", state.getString("outcome"));
+        assertEquals("configurationUIUnavailable", state.getString("failureKind"));
+        assertTrue(state.getString("error").contains("60"));
+        assertTrue(BridgeActionActivity.awaitReleased(id, 2_000L));
+    }
+
+    public void testOptionalConfigurationDialogAfterOldGraceWindow() throws Exception {
+        String id = BridgeInteractionRegistry.begin("late-configuration-" + UUID.randomUUID(), "configuration", "action");
+        BridgeInteractionRegistry.configureUICompletion(id, true);
+        BridgeActivity.prepareDialogHandoff(InstrumentationRegistry.getInstrumentation().getTargetContext(), id, false);
+        BridgeInteractionRegistry.prepareUIResult(id, "");
+        assertFalse(BridgeInteractionRegistry.invocationReturned(id).getBoolean("terminal"));
+        Thread.sleep(2_200L);
+        assertFalse(BridgeActivity.uiState(InstrumentationRegistry.getInstrumentation().getTargetContext(), id).getBoolean("terminal"));
+        assertTrue(BridgeActionActivity.isReadyFor(id));
+        AlertDialog dialog = showOwnedImageDialog(id, true);
+        try {
+            JSONObject state = BridgeActivity.uiState(InstrumentationRegistry.getInstrumentation().getTargetContext(), id);
+            assertTrue(state.toString(), state.getBoolean("uiObserved"));
+            assertFalse(state.getBoolean("terminal"));
+            assertEquals(id, state.getString("interactionID"));
+            String decoded = null;
+            for (int attempt = 0; attempt < 10 && decoded == null; attempt++) {
+                Thread.sleep(150L);
+                Bitmap image = InstrumentationRegistry.getInstrumentation().getUiAutomation().takeScreenshot();
+                assertNotNull(image);
+                int width = image.getWidth(), height = image.getHeight();
+                int[] pixels = new int[width * height];
+                image.getPixels(pixels, 0, width, 0, 0, width, height);
+                try {
+                    decoded = new com.google.zxing.qrcode.QRCodeReader().decode(
+                        new com.google.zxing.BinaryBitmap(new com.google.zxing.common.HybridBinarizer(
+                            new com.google.zxing.RGBLuminanceSource(width, height, pixels)))).getText();
+                } catch (com.google.zxing.NotFoundException ignored) {
+                } finally { image.recycle(); }
+            }
+            assertEquals("The delayed QR must actually be rendered", "okvideomac-legacy-login", decoded);
+        } finally {
+            dismissDialog(dialog);
+            BridgeInteractionRegistry.cancel(id);
+            BridgeServer.releaseTerminalInteraction(InstrumentationRegistry.getInstrumentation().getTargetContext(), id);
+        }
+    }
+
+    public void testOptionalConfigurationRequiredDialogAfterSlowNotice() throws Exception {
+        String id = BridgeInteractionRegistry.begin("late-configuration-" + UUID.randomUUID(), "authorization", "action");
+        BridgeInteractionRegistry.configureUICompletion(id, true);
+        BridgeActivity.prepareDialogHandoff(InstrumentationRegistry.getInstrumentation().getTargetContext(), id, false);
+        BridgeInteractionRegistry.prepareUIResult(id, "");
+        assertFalse(BridgeInteractionRegistry.invocationReturned(id).getBoolean("terminal"));
+        Thread.sleep(16_200L);
+        assertFalse(BridgeActivity.uiState(InstrumentationRegistry.getInstrumentation().getTargetContext(), id).getBoolean("terminal"));
+        assertTrue(BridgeActionActivity.isReadyFor(id));
+        AlertDialog dialog = showOwnedImageDialog(id, true);
+        try {
+            JSONObject state = BridgeActivity.uiState(InstrumentationRegistry.getInstrumentation().getTargetContext(), id);
+            assertTrue(state.toString(), state.getBoolean("uiObserved"));
+            assertFalse(state.getBoolean("terminal"));
+            assertEquals(id, state.getString("interactionID"));
+            String decoded = null;
+            for (int attempt = 0; attempt < 10 && decoded == null; attempt++) {
+                Thread.sleep(150L);
+                Bitmap image = InstrumentationRegistry.getInstrumentation().getUiAutomation().takeScreenshot();
+                assertNotNull(image);
+                int width = image.getWidth(), height = image.getHeight();
+                int[] pixels = new int[width * height];
+                image.getPixels(pixels, 0, width, 0, 0, width, height);
+                try {
+                    decoded = new com.google.zxing.qrcode.QRCodeReader().decode(
+                        new com.google.zxing.BinaryBitmap(new com.google.zxing.common.HybridBinarizer(
+                            new com.google.zxing.RGBLuminanceSource(width, height, pixels)))).getText();
+                } catch (com.google.zxing.NotFoundException ignored) {
+                } finally { image.recycle(); }
+            }
+            assertEquals("The delayed QR must actually be rendered", "okvideomac-legacy-login", decoded);
+        } finally {
+            dismissDialog(dialog);
+            BridgeInteractionRegistry.cancel(id);
+            BridgeServer.releaseTerminalInteraction(InstrumentationRegistry.getInstrumentation().getTargetContext(), id);
+        }
+    }
+
     public void testDelayedProviderUIRemainsOwnedAfterWorkerReturns() throws Exception {
         String id = BridgeInteractionRegistry.begin(
                 "interaction-delayed-ui",
@@ -1233,6 +1429,30 @@ public final class BridgeProtocolTest extends TestCase {
         assertTrue(BridgeActionActivity.isReadyFor(latest));
         assertTrue(BridgeActionActivity.ownsInitContext(latest));
         BridgeActivity.dismissUI(context, latest);
+    }
+
+    public void testTerminalHandoffCompletesBeforeActivityDestruction() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String id="handoff-fixture-"+UUID.randomUUID();
+        BridgeServer.beginAndActivateInteraction(context,id,"playback","play");
+        BridgeActivity.prepareDialogHandoff(context,id);
+        BridgeActionActivity activity=BridgeActionActivity.currentActivity(); assertNotNull(activity);
+        showOwnedDialog(id,"Synthetic authorization",null);
+        BridgeInteractionRegistry.invocationReturned(id,true);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure=new java.util.concurrent.atomic.AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(()->{
+            try {
+                assertTrue(BridgeActivity.releaseTerminalUI(context,id));
+                assertTrue(activity.isFinishing());
+                // onDestroy cannot execute while this main-queue entry runs.
+                assertFalse(activity.isDestroyed());
+                assertFalse(BridgeActionActivity.ownsInitContext(id));
+                assertNotSame(activity,com.github.catvod.Init.context());
+            } catch(Throwable error){ failure.set(error); }
+        });
+        BridgeServer.releaseTerminalInteraction(context,id);
+        if(failure.get()!=null)throw new AssertionError(failure.get());
+        assertTrue(BridgeActionActivity.awaitReleased(id,2000));
     }
 
     public void testPlayableTerminalReleaseClosesExactDialogAndWorker()
@@ -2394,6 +2614,9 @@ public final class BridgeProtocolTest extends TestCase {
                     .securePlaybackResult(
                             new JSONObject()
                                     .put("parse", 0)
+                                    .put("header", new JSONObject().put("Cookie", "session=fixture")
+                                            .put("User-Agent", "fixture-agent")
+                                            .put("Referer", "https://example.invalid/").toString())
                                     .put(
                                             "url",
                                             "http://127.0.0.1:" + compatPort
@@ -2405,6 +2628,8 @@ public final class BridgeProtocolTest extends TestCase {
                     );
         }
 
+        assertFalse(secured.has("header"));
+        assertFalse(secured.toString().contains("session=fixture"));
         HttpURLConnection media = (HttpURLConnection) new URL(
                 secured.getString("url")
         ).openConnection();
@@ -2418,6 +2643,9 @@ public final class BridgeProtocolTest extends TestCase {
         } finally {
             media.disconnect();
         }
+        assertEquals("session=fixture", CompatibilityProxyA.lastParameters.get().get("cookie"));
+        assertEquals("fixture-agent", CompatibilityProxyA.lastParameters.get().get("user-agent"));
+        assertEquals("https://example.invalid/", CompatibilityProxyA.lastParameters.get().get("referer"));
         assertEquals(1, CompatibilityProxyA.invocations.get());
         assertEquals(0, CompatibilityProxyB.invocations.get());
         assertEquals(
@@ -3543,10 +3771,9 @@ public final class BridgeProtocolTest extends TestCase {
 
     private static Intent launchableExternalActivity(Context context) {
         for (String packageName : new String[] {
-                "com.android.calendar",
-                "com.android.contacts",
-                "com.android.gallery3d",
-                "com.android.music",
+                // The emulator's legacy calendar may open an uncloseable
+                // deprecated-SDK system dialog which survives KEYCODE_BACK
+                // and contaminates later authorization tests.
                 "com.android.settings"
         }) {
             Intent intent = context.getPackageManager()

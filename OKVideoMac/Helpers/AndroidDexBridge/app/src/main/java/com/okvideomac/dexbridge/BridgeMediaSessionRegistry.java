@@ -8,6 +8,9 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Iterator;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.TreeMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -74,8 +77,8 @@ final class BridgeMediaSessionRegistry {
         if (result.optInt("parse", 0) != 0) return result;
         Map<String, String> headers = new LinkedHashMap<>();
         collectHeaders(requestHeaders, headers);
-        collectHeaders(result.optJSONObject("header"), headers);
-        collectHeaders(result.optJSONObject("headers"), headers);
+        collectHeaders(result.opt("header"), headers);
+        collectHeaders(result.opt("headers"), headers);
         Object url = result.opt("url");
         boolean protectedAny = false;
         JSONArray metadata = new JSONArray();
@@ -151,6 +154,7 @@ final class BridgeMediaSessionRegistry {
             result.put("refreshPerformed", refreshPerformed);
         } catch (Throwable ignored) {
         }
+        if (owner != null) BridgeTimeshiftSessionRegistry.secure(result, owner);
         return result;
     }
 
@@ -171,6 +175,10 @@ final class BridgeMediaSessionRegistry {
         Session original = get(id);
         if (original == null) throw new java.io.IOException("Media session expired or missing");
         synchronized (original) {
+            // A host refresh changes system proxy intent, not the captured
+            // source context of a capability already prepared by this host.
+            if (policy.source == null && original.networkPolicy.source != null)
+                policy = policy.withSource(original.networkPolicy.source);
             Session copy = new Session(UUID.randomUUID().toString(), original.upstreamURL,
                     original.headerSnapshot(), original.owner, policy, original.aliOriginalFileCompatibility);
             if (!original.isCurrent() || copy.providerEpoch != original.providerEpoch)
@@ -325,18 +333,23 @@ final class BridgeMediaSessionRegistry {
         String normalized = host.toLowerCase(Locale.ROOT);
         return "localhost".equals(normalized)
                 || "127.0.0.1".equals(normalized)
-                || "::1".equals(normalized);
+                || "::1".equals(normalized)
+                || "[::1]".equals(normalized);
     }
 
-    private static void collectHeaders(
-            JSONObject object,
-            Map<String, String> output
-    ) {
-        if (object == null) return;
-        Iterator<String> keys = object.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            String value = object.optString(key, "");
+    private static void collectHeaders(Object raw, Map<String, String> output) {
+        // FongMi HeaderAdapter accepts an object or JSON-encoded object. Decode
+        // before protecting a loopback URL, otherwise its credentials disappear
+        // when the public result's header fields are removed below.
+        if (!(raw instanceof JSONObject) && !(raw instanceof String)) return;
+        final com.google.gson.JsonElement decoded;
+        try { decoded = com.github.catvod.utils.Json.strict(raw.toString()); }
+        catch (RuntimeException invalid) { return; }
+        if (!decoded.isJsonObject()) return;
+        for (Map.Entry<String, com.google.gson.JsonElement> entry : decoded.getAsJsonObject().entrySet()) {
+            if (!entry.getValue().isJsonPrimitive()) continue;
+            String key = entry.getKey();
+            String value = entry.getValue().getAsString();
             if (safeHeaderName(key)
                     && value.indexOf('\r') < 0
                     && value.indexOf('\n') < 0
@@ -483,6 +496,7 @@ final class BridgeMediaSessionRegistry {
     static final class Session {
         final String id;
         final String upstreamURL;
+        final MediaFailureState failures = new MediaFailureState();
         final BridgeProviderOwnerRegistry.Binding owner;
         final long providerEpoch;
         final MediaRequestNetworkPolicy networkPolicy;
@@ -495,6 +509,12 @@ final class BridgeMediaSessionRegistry {
         volatile String upstreamFingerprint;
         // Runtime-only representation proof, owned by this exact session and
         // header revision. It is neither a URL cache nor a permanent identity.
+        final Object prefixedIsoLock = new Object();
+        PrefixedIsoMedia prefixedIso;
+        SizedMatroskaMedia sizedMatroska;
+        SizedIsoMedia sizedIso;
+        SizedIsoMedia.PendingProof pendingIsoProof;
+        boolean prefixedIsoProbeAttempted;
         VirtualMediaRange virtualRange;
         boolean virtualRangeProbeAttempted;
         LocalCloudFileReader localCloudFileReader;
@@ -537,6 +557,7 @@ final class BridgeMediaSessionRegistry {
         }
 
         synchronized void mergeHeaders(Map<String, String> additional) {
+            failures.clear();
             if (additional != null) {
                 for (Map.Entry<String, String> entry : additional.entrySet()) {
                     putHeaderIgnoreCase(
@@ -555,6 +576,13 @@ final class BridgeMediaSessionRegistry {
             if (previousFingerprint != null && !previousFingerprint.equals(upstreamFingerprint)) {
                 dashResources.clear();
                 dashResourceIDs.clear();
+                prefixedIso = null;
+                sizedMatroska = null;
+                if (sizedIso != null) sizedIso.releaseCache();
+                sizedIso = null;
+                pendingIsoProof = null;
+                prefixedIsoProbeAttempted = false;
+                hlsResources.clear(); hlsResourceIDs.clear();
                 virtualRange = null;
                 virtualRangeProbeAttempted = false;
                 localCloudFileReader = null;
@@ -572,6 +600,50 @@ final class BridgeMediaSessionRegistry {
                         () -> isCurrent() && fingerprint.equals(upstreamFingerprint));
             }
             return localCloudFileReader;
+        }
+
+        private final LinkedHashMap<String, HLSResource> hlsResources = new LinkedHashMap<>(16, 0.75f, true);
+        private final Map<String, String> hlsResourceIDs = new HashMap<>();
+        private static final class HLSResource {
+            final String url, identity;
+            final Map<String, String> variables;
+            HLSResource(String url, Map<String, String> variables, String identity) {
+                this.url = url; this.variables = variables; this.identity = identity;
+            }
+        }
+        synchronized String registerHLSResource(String url, Map<String, String> variables, String fingerprint) throws java.io.IOException {
+            if (!isCurrent() || !upstreamFingerprint.equals(fingerprint)) throw new java.io.IOException("Media context changed");
+            String identity = url + "\u0000" + new com.google.gson.Gson().toJson(new TreeMap<>(variables));
+            String child = hlsResourceIDs.get(identity);
+            if (child == null) {
+                child = UUID.randomUUID().toString();
+                hlsResources.put(child, new HLSResource(url, variables, identity)); hlsResourceIDs.put(identity, child);
+                // Rolling live playlists must not grow the session without bound.
+                if (hlsResources.size() > 32768) {
+                    String oldest = hlsResources.keySet().iterator().next();
+                    HLSResource removed = hlsResources.remove(oldest); hlsResourceIDs.remove(removed.identity);
+                }
+            } else { hlsResources.get(child); }
+            return "/proxy/media/" + id + "/hls/" + child;
+        }
+        synchronized Map<String, String> hlsVariables(String child) throws java.io.IOException {
+            HLSResource resource = hlsResources.get(child);
+            if (!isCurrent() || resource == null) throw new java.io.IOException("HLS media context expired");
+            return resource.variables;
+        }
+        synchronized String resolveHLSResource(String child, Map<String, String> query) throws java.io.IOException {
+            HLSResource resource = hlsResources.get(child);
+            if (!isCurrent() || resource == null) throw new java.io.IOException("HLS media context expired");
+            okhttp3.HttpUrl.Builder url = okhttp3.HttpUrl.get(resource.url).newBuilder();
+            for (String key : Arrays.asList("_HLS_msn", "_HLS_part", "_HLS_skip")) {
+                String value = query.get(key);
+                if (value != null) {
+                    if (!(key.equals("_HLS_skip") ? value.matches("YES|v2") : value.matches("[0-9]{1,20}")))
+                        throw new java.io.IOException("Invalid HLS reload parameter");
+                    url.setQueryParameter(key, value);
+                }
+            }
+            return url.build().toString();
         }
 
         synchronized String registerDashResource(List<String> upstreams, String fingerprint) throws java.io.IOException {

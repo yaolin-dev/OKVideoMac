@@ -1,9 +1,15 @@
 plugins {
-    id "com.android.application" version "8.7.3" apply false
-    id "com.android.library" version "8.7.3" apply false
+    id "com.android.application" version "9.5.1" apply false
+    id "com.android.library" version "9.5.1" apply false
+    id "com.chaquo.python" version "17.2.0" apply false
 }
 
 allprojects {
+    // Chaquopy's legacy annotation artifact duplicates the JetBrains classes
+    // already supplied by the retained Kotlin/OkHttp dependency graph.
+    configurations.configureEach {
+        exclude group: 'org.jetbrains', module: 'annotations-java5'
+    }
     dependencyLocking {
         lockAllConfigurations()
     }

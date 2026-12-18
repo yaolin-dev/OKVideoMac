@@ -1,0 +1,129 @@
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import com.android.build.api.artifact.SingleArtifact
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
+abstract class PrepareOKVideoPython extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getInputArchive()
+    @OutputFile abstract RegularFileProperty getOutputArchive()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getRuntimeInputs()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE) abstract DirectoryProperty getHelpers()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getNativeLock()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getCxxLock()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getPatchelf()
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getRecipeFiles()
+    @InputFiles @PathSensitive(PathSensitivity.NONE) abstract ConfigurableFileCollection getNdkInputs()
+    @Internal abstract DirectoryProperty getNdkDirectory()
+    @Input abstract Property<String> getBuildPython()
+    @Inject abstract ExecOperations getExecOperations()
+
+    @TaskAction void prepare() {
+        def scripts = nativeLock.get().asFile.parentFile.parentFile.toPath().resolve('scripts').toFile()
+        def cxx = new File(temporaryDir, 'cxx')
+        execOperations.exec {
+            environment 'PYTHONDONTWRITEBYTECODE', '1'
+            commandLine buildPython.get(), new File(scripts, 'build-python-cxx.py'),
+                    '--ndk', ndkDirectory.get().asFile, '--output', cxx, '--lock', cxxLock.get().asFile
+        }
+        execOperations.exec {
+            environment 'PYTHONDONTWRITEBYTECODE', '1'
+            commandLine buildPython.get(), new File(scripts, 'prepare-python-aar.py'),
+                    '--input', inputArchive.get().asFile, '--output', outputArchive.get().asFile,
+                    '--inputs', runtimeInputs.get().asFile, '--lock', nativeLock.get().asFile,
+                    '--helpers', helpers.get().asFile, '--patchelf', patchelf.get().asFile,
+                    '--cxx', new File(cxx, 'libc++_shared.so'), '--cxx-provenance', new File(cxx, 'provenance.json')
+        }
+    }
+}
+
+plugins {
+    id "com.android.library"
+    id "com.chaquo.python"
+}
+
+android {
+    namespace = "com.okvideomac.python.runtime"
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
+    ndkVersion = "29.0.14206865"
+    defaultConfig {
+        minSdk = 24
+        ndk { abiFilters "arm64-v8a" }
+    }
+}
+
+configurations.create('bundledRelease') {
+    canBeConsumed = true
+    canBeResolved = false
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def prepared = tasks.register("prepare${variant.name.capitalize()}OKVideoPython", PrepareOKVideoPython) { task ->
+        task.runtimeInputs.set(layout.buildDirectory.dir('runtime-inputs'))
+        task.helpers.set(layout.projectDirectory.dir('../python/src/main/python'))
+        task.nativeLock.set(layout.projectDirectory.file('native.lock.json'))
+        task.cxxLock.set(layout.projectDirectory.file('cxx-inputs.lock.json'))
+        task.patchelf.set(layout.file(providers.provider {
+            def explicit = providers.environmentVariable('OKVIDEO_PATCHELF').orNull
+            if (explicit) return file(explicit)
+            def found = System.getenv('PATH').split(File.pathSeparator).collect { new File(it, 'patchelf') }.find { it.canExecute() }
+            if (found == null) throw new GradleException('Python packaging requires PatchELF 0.19.3; set OKVIDEO_PATCHELF')
+            return found
+        }))
+        task.recipeFiles.from(files('../scripts/build-python-cxx.py', '../scripts/python_runtime_archive.py', '../scripts/prepare-python-aar.py'))
+        task.ndkDirectory.set(androidComponents.sdkComponents.ndkDirectory)
+        task.ndkInputs.from(androidComponents.sdkComponents.ndkDirectory.map { directory ->
+            def host = System.getProperty('os.name').startsWith('Mac') ? 'darwin-x86_64' : 'linux-x86_64'
+            def toolchain = directory.dir("toolchains/llvm/prebuilt/${host}").asFile
+            def cxx = new JsonSlurper().parse(file('cxx-inputs.lock.json'))
+            return [directory.file('source.properties').asFile] + cxx.inputs.keySet().collect { new File(toolchain, it) }
+        })
+        task.buildPython.set(providers.environmentVariable('OKVIDEO_PYTHON_BUILD_EXECUTABLE').getOrElse('python3.10'))
+    }
+    variant.artifacts.use(prepared).wiredWithFiles({ it.inputArchive }, { it.outputArchive }).toTransform(SingleArtifact.AAR.INSTANCE)
+    if (variant.buildType == 'release') {
+        project.artifacts.add('bundledRelease', prepared.flatMap { it.outputArchive }) {
+            type = 'aar'
+            builtBy prepared
+        }
+    }
+}
+
+def inputs = layout.buildDirectory.dir('runtime-inputs').get().asFile
+def lock = new JsonSlurper().parse(file('native.lock.json'))
+lock.manifests.each { kind, entry ->
+    def manifest = new File(inputs, "${kind}/manifest.json")
+    if (!manifest.isFile() || MessageDigest.getInstance('SHA-256').digest(manifest.bytes).encodeHex().toString() != entry.sha256) {
+        throw new GradleException('Python inputs are missing or changed; run scripts/prepare-python-runtime.py')
+    }
+}
+def nativeWheels = new JsonSlurper().parse(new File(inputs, 'wheels/manifest.json')).abis['arm64-v8a'].wheels
+def pureWheels = new JsonSlurper().parse(new File(inputs, 'pure-wheels/manifest.json')).wheels
+def wheels = nativeWheels.collect { [kind: 'wheels', entry: it] } + pureWheels.collect { [kind: 'pure-wheels', entry: it] }
+wheels.each { item ->
+    def wheel = new File(inputs, "${item.kind}/${item.entry.file}")
+    if (!wheel.isFile() || MessageDigest.getInstance('SHA-256').digest(wheel.bytes).encodeHex().toString() != item.entry.sha256) {
+        throw new GradleException('Python wheel checksum mismatch')
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.10"
+        buildPython(providers.environmentVariable('OKVIDEO_PYTHON_BUILD_EXECUTABLE').getOrElse('python3.10'))
+        // Helpers are bundled as source and compiled by the target interpreter.
+        // Host Python is used only by the build tooling and cross-platform pip.
+        pyc { src = false; pip = false }
+        pip {
+            // Never resolve a mutable index while building a Release. The
+            // preparer verifies all 28 wheels; pip independently enforces each
+            // pinned hash and checks the complete dependency graph offline.
+            options('--no-index', '--require-hashes')
+            ['wheels', 'pure-wheels', 'dependencies'].each { kind ->
+                options('--find-links', new File(inputs, kind).absolutePath)
+            }
+            install("-r", "requirements.lock.txt")
+        }
+    }
+}

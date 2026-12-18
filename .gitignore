@@ -39,3 +39,7 @@ Tools/SourceAudit/PosterScrollLab.swift
 Tools/SourceAudit/PosterScrollTrace.m
 Tools/SourceAudit/analyze-poster-scroll-trace.py
 Tools/SourceAudit/build-poster-scroll-lab.sh
+
+# Local Python bytecode is not a source input.
+__pycache__/
+*.py[cod]

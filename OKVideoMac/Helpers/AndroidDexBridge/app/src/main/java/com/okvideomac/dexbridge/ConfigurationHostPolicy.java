@@ -20,29 +20,66 @@ final class ConfigurationHostPolicy {
     private final ReentrantReadWriteLock lock =
             new ReentrantReadWriteLock(true);
     private final Consumer<List<String>> replaceHosts;
+    private final Consumer<ConfigurationNetworkPolicy> replaceNetwork;
     private String activeConfigurationID = "";
     private List<String> activeHosts = Collections.emptyList();
+    private ConfigurationNetworkPolicy activeNetwork = ConfigurationNetworkPolicy.SYSTEM;
+    private boolean valid = true;
 
     ConfigurationHostPolicy(Consumer<List<String>> replaceHosts) {
-        this.replaceHosts = Objects.requireNonNull(replaceHosts);
+        this(replaceHosts, network -> { });
     }
 
-    Lease acquire(JSONObject payload) {
+    ConfigurationHostPolicy(Consumer<List<String>> replaceHosts, Consumer<ConfigurationNetworkPolicy> replaceNetwork) {
+        this.replaceHosts = Objects.requireNonNull(replaceHosts);
+        this.replaceNetwork = Objects.requireNonNull(replaceNetwork);
+    }
+
+    Lease acquire(JSONObject payload) throws InterruptedException {
         String configurationID = required(payload, "configurationID");
         List<String> hosts = hostMappings(payload.optJSONArray("hosts"));
+        return acquire(configurationID, hosts, ConfigurationNetworkPolicy.fromRequest(payload));
+    }
 
-        lock.readLock().lock();
-        if (matches(configurationID, hosts)) {
+    Lease acquire(String configurationID, List<String> hosts) throws InterruptedException {
+        return acquire(configurationID, hosts, ConfigurationNetworkPolicy.SYSTEM);
+    }
+
+    Lease acquire(String configurationID, List<String> hosts, ConfigurationNetworkPolicy network) throws InterruptedException {
+        hosts = Collections.unmodifiableList(new ArrayList<>(hosts));
+        // A provider can await its own HTTP callback while holding a read
+        // lease. Let that same configuration reenter even if another source's
+        // writer is queued; otherwise the callback and source switch deadlock.
+        if (!lock.readLock().tryLock()) lock.readLock().lockInterruptibly();
+        if (matches(configurationID, hosts, network)) {
             return new Lease(lock);
         }
         lock.readLock().unlock();
+        if (lock.getReadHoldCount() != 0) {
+            throw new IllegalStateException("Cannot change network policy inside an active provider call");
+        }
 
-        lock.writeLock().lock();
+        if (!lock.writeLock().tryLock(5, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Previous provider network operation is still active; retry");
+        }
         try {
-            if (!matches(configurationID, hosts)) {
-                replaceHosts.accept(hosts);
+            if (!matches(configurationID, hosts, network)) {
+                valid = false;
+                try {
+                    replaceHosts.accept(hosts);
+                    replaceNetwork.accept(network);
+                } catch (RuntimeException error) {
+                    try {
+                        replaceHosts.accept(activeHosts);
+                        replaceNetwork.accept(activeNetwork);
+                        valid = true;
+                    } catch (RuntimeException rollback) { error.addSuppressed(rollback); }
+                    throw error;
+                }
                 activeConfigurationID = configurationID;
                 activeHosts = hosts;
+                activeNetwork = network;
+                valid = true;
             }
             // Downgrade atomically: no different configuration can replace
             // the DNS map between applying it and starting this invocation.
@@ -53,9 +90,9 @@ final class ConfigurationHostPolicy {
         }
     }
 
-    private boolean matches(String configurationID, List<String> hosts) {
-        return activeConfigurationID.equals(configurationID)
-                && activeHosts.equals(hosts);
+    private boolean matches(String configurationID, List<String> hosts, ConfigurationNetworkPolicy network) {
+        return valid && activeConfigurationID.equals(configurationID)
+                && activeHosts.equals(hosts) && activeNetwork.equals(network);
     }
 
     static List<String> hostMappings(JSONArray values) {

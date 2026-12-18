@@ -4,6 +4,7 @@ import org.json.JSONObject;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
 
 /**
  * Binds a host-issued opaque provider capability to one exact DEX request
@@ -26,6 +27,9 @@ final class BridgeProviderOwnerRegistry {
         String siteKey = required(payload, "siteKey");
         String interactionID = clean(payload.optString("interactionID", ""));
         String normalizedJarKey = clean(jarKey);
+        List<String> hosts = ConfigurationHostPolicy.hostMappings(payload.optJSONArray("hosts"));
+        ConfigurationNetworkPolicy networkPolicy = ConfigurationNetworkPolicy.fromRequest(payload);
+        String instanceKey = DexSpiderRegistry.spiderKey(payload, siteKey);
 
         // Browse, detail and playback calls do not own an Android UI
         // interaction. Their bindings are request-scoped capabilities handed
@@ -40,15 +44,16 @@ final class BridgeProviderOwnerRegistry {
                     configurationID,
                     siteKey,
                     interactionID,
-                    normalizedJarKey
+                    normalizedJarKey, hosts, instanceKey, networkPolicy
             );
         }
         String key = key(ownerID, configurationID, siteKey, interactionID);
         Binding existing = BINDINGS.get(key);
         if (existing != null) {
-            if (!existing.jarKey.equals(normalizedJarKey)) {
-                throw new IllegalStateException("Provider owner jar mismatch");
-            }
+            if (!existing.jarKey.equals(normalizedJarKey)) throw new IllegalStateException("Provider owner jar mismatch");
+            if (!existing.hosts.equals(hosts)) throw new IllegalStateException("Provider owner hosts mismatch");
+            if (!existing.networkPolicy.equals(networkPolicy)) throw new IllegalStateException("Provider owner network policy mismatch");
+            if (!existing.instanceKey.equals(instanceKey)) throw new IllegalStateException("Provider initialization inputs changed");
             return existing;
         }
         Binding binding = new Binding(
@@ -56,7 +61,7 @@ final class BridgeProviderOwnerRegistry {
                 configurationID,
                 siteKey,
                 interactionID,
-                normalizedJarKey
+                normalizedJarKey, hosts, instanceKey, networkPolicy
         );
         BINDINGS.put(key, binding);
         if (!interactionID.isEmpty()) {
@@ -124,6 +129,9 @@ final class BridgeProviderOwnerRegistry {
         final String siteKey;
         final String interactionID;
         final String jarKey;
+        final List<String> hosts;
+        final String instanceKey;
+        final ConfigurationNetworkPolicy networkPolicy;
 
         Binding(
                 String ownerID,
@@ -132,11 +140,29 @@ final class BridgeProviderOwnerRegistry {
                 String interactionID,
                 String jarKey
         ) {
+            this(ownerID, configurationID, siteKey, interactionID, jarKey, java.util.Collections.emptyList());
+        }
+
+        Binding(String ownerID, String configurationID, String siteKey, String interactionID,
+                String jarKey, List<String> hosts) {
+            this(ownerID, configurationID, siteKey, interactionID, jarKey, hosts, jarKey + ":" + siteKey);
+        }
+
+        Binding(String ownerID, String configurationID, String siteKey, String interactionID,
+                String jarKey, List<String> hosts, String instanceKey) {
+            this(ownerID, configurationID, siteKey, interactionID, jarKey, hosts, instanceKey, ConfigurationNetworkPolicy.SYSTEM);
+        }
+
+        Binding(String ownerID, String configurationID, String siteKey, String interactionID,
+                String jarKey, List<String> hosts, String instanceKey, ConfigurationNetworkPolicy networkPolicy) {
+            this.networkPolicy = networkPolicy;
+            this.instanceKey = instanceKey;
             this.ownerID = ownerID;
             this.configurationID = configurationID;
             this.siteKey = siteKey;
             this.interactionID = interactionID;
             this.jarKey = jarKey;
+            this.hosts = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(hosts));
         }
 
         JSONObject publicState() {
@@ -156,7 +182,10 @@ final class BridgeProviderOwnerRegistry {
                     && configurationID.equals(other.configurationID)
                     && siteKey.equals(other.siteKey)
                     && interactionID.equals(other.interactionID)
-                    && jarKey.equals(other.jarKey);
+                    && jarKey.equals(other.jarKey)
+                    && hosts.equals(other.hosts)
+                    && networkPolicy.equals(other.networkPolicy)
+                    && instanceKey.equals(other.instanceKey);
         }
     }
 }

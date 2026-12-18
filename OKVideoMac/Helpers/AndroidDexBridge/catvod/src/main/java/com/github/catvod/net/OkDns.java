@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
+import java.util.function.Supplier;
 
 import okhttp3.Dns;
 import okhttp3.HttpUrl;
@@ -22,15 +23,26 @@ import okhttp3.dnsoverhttps.DnsOverHttps;
 public class OkDns implements Dns {
 
     private volatile Map<String, String> map;
-    private DnsOverHttps doh;
+    private volatile DnsOverHttps doh;
+    private volatile Supplier<Doh> supplier;
 
     public OkDns() {
         this.map = Collections.emptyMap();
     }
 
-    public void setDoh(Doh item) {
-        if (item.getUrl().isEmpty()) return;
-        this.doh = new DnsOverHttps.Builder().client(new OkHttpClient()).url(HttpUrl.get(item.getUrl())).bootstrapDnsHosts(item.getHosts()).build();
+    public synchronized void setDoh(Doh item) {
+        HttpUrl url = item == null ? null : HttpUrl.parse(item.getUrl());
+        this.doh = url == null ? null : new DnsOverHttps.Builder().client(new OkHttpClient()).url(url).bootstrapDnsHosts(item.getHosts()).build();
+        this.supplier = null;
+    }
+
+    public synchronized void setDoh(Supplier<Doh> supplier) {
+        this.supplier = supplier;
+    }
+
+    private synchronized void initDoh(Supplier<Doh> supplier) {
+        if (supplier != this.supplier) return;
+        setDoh(supplier.get());
     }
 
     public synchronized void clear() {
@@ -63,6 +75,9 @@ public class OkDns implements Dns {
     @NonNull
     @Override
     public List<InetAddress> lookup(@NonNull String hostname) throws UnknownHostException {
-        return (doh != null ? doh : Dns.SYSTEM).lookup(get(hostname));
+        Supplier<Doh> pending = supplier;
+        if (pending != null) initDoh(pending);
+        Dns selected = doh;
+        return (selected != null ? selected : Dns.SYSTEM).lookup(get(hostname));
     }
 }

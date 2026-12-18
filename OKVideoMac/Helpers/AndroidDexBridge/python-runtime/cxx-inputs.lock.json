@@ -1,0 +1,11 @@
+{
+  "ndk": "29.0.14206865",
+  "target": "aarch64-linux-android24",
+  "page_size": 16384,
+  "inputs": {
+    "sysroot/usr/lib/aarch64-linux-android/libc++_static.a": "e5743581dcb88324662ada5adae6036d8ad3568e834eb0f59d5f4e329764d6ab",
+    "sysroot/usr/lib/aarch64-linux-android/libc++abi.a": "44ecebe37ac8fe7495d35374aee70273fefc11cacc28fc95a087eaab65a207ae",
+    "lib/clang/21/lib/linux/aarch64/libunwind.a": "c52c8462134a1610e93d873e9d992f4804027d0c73115b2ea4c21b0aed5cbe65",
+    "lib/clang/21/lib/linux/libclang_rt.builtins-aarch64-android.a": "670aa9076a57337dc8b12f4249464bb6b4e19784ae9462cd431710850d3e5ee2"
+  }
+}

@@ -28,6 +28,11 @@ final class MediaRelay {
 
     static void write(BufferedOutputStream output, byte[] headers, InputStream body,
                       long expectedBytes, boolean headersOnly, Observer observer) throws IOException {
+        write(output, headers, body, expectedBytes, headersOnly, observer, true);
+    }
+
+    static void write(BufferedOutputStream output, byte[] headers, InputStream body,
+                      long expectedBytes, boolean headersOnly, Observer observer, boolean chunked) throws IOException {
         long started = System.nanoTime(), bytes = 0, reads = 0, maxRead = 0;
         String termination = "complete";
         // Own the body before writing headers: an abandoned request must close
@@ -54,10 +59,12 @@ final class MediaRelay {
                     }
                     if (count == -1) break;
                     if (count == 0) continue;
-                    output.write(Integer.toHexString(count).getBytes(StandardCharsets.US_ASCII));
-                    output.write('\r'); output.write('\n');
+                    if (chunked) {
+                        output.write(Integer.toHexString(count).getBytes(StandardCharsets.US_ASCII));
+                        output.write('\r'); output.write('\n');
+                    }
                     output.write(buffer, 0, count);
-                    output.write('\r'); output.write('\n');
+                    if (chunked) { output.write('\r'); output.write('\n'); }
                     // A provider may return a small decrypted block and then
                     // block for seconds. Deliver it and detect a closed player
                     // before requesting the next block from that old stream.
@@ -65,7 +72,7 @@ final class MediaRelay {
                     if (bytes == 0) observer.firstByte(System.nanoTime() - started);
                     bytes += count;
                 }
-                output.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                if (chunked) output.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                 output.flush();
             }
         } catch (Failure error) {

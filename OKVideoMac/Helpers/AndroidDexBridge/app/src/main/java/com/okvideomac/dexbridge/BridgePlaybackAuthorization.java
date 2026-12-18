@@ -8,6 +8,28 @@ import java.util.concurrent.CancellationException;
 
 /** Keeps a legacy asynchronous login inside the original playback worker. */
 final class BridgePlaybackAuthorization {
+    static final class EmptyPlaybackAddress extends Exception {
+        EmptyPlaybackAddress() { super("No playback URL returned"); }
+    }
+
+    // Classify an explicitly empty URL only after provider messages and owned login UI have been handled.
+    static boolean hasEmptyAddress(Object value) {
+        if (!(value instanceof JSONObject)) return false;
+        JSONObject result = (JSONObject) value;
+        Object url = result.opt("url");
+        if (!DexSpiderRegistry.providerMessage(result).isEmpty()
+                || !result.optString("message", "").trim().isEmpty()
+                || !result.optBoolean("success", true) || result.optInt("code", 0) >= 400
+                || result.optInt("parse", 0) != 0 || result.optInt("jx", 0) != 0) return false;
+        if (url instanceof String) return ((String) url).trim().isEmpty();
+        if (url instanceof org.json.JSONArray) return ((org.json.JSONArray) url).length() == 0;
+        if (url instanceof JSONObject) {
+            org.json.JSONArray values = ((JSONObject) url).optJSONArray("values");
+            return values != null && values.length() == 0;
+        }
+        return false;
+    }
+
     static Object invoke(Context context, JSONObject payload, Callable<Object> provider) throws Exception {
         if (!"play".equals(payload.optString("method"))
                 || !payload.optBoolean("monitorsAuthorization", false)) return provider.call();
@@ -20,6 +42,7 @@ final class BridgePlaybackAuthorization {
             failure = error;
         }
         if (BridgeServer.isTerminalPlaybackResult(payload, initial)) return initial;
+        BridgeConfigurationWebView.openResult(context, id, initial);
 
         // Some providers post a login Dialog and immediately return an error
         // instead of blocking playerContent. Do not destroy that UI before the
@@ -47,6 +70,7 @@ final class BridgePlaybackAuthorization {
         }
         if (!state.optBoolean("uiObserved", false)) {
             if (failure != null) throw failure;
+            if (hasEmptyAddress(initial)) throw new EmptyPlaybackAddress();
             if (DexSpiderRegistry.providerMessage(initial).isEmpty()) {
                 throw new IllegalStateException("Provider returned no playable media or authorization interface");
             }
@@ -69,6 +93,7 @@ final class BridgePlaybackAuthorization {
                 if (hiddenSince == 0L) hiddenSince = SystemClock.uptimeMillis();
             } else hiddenSince = 0L;
             if (state.optBoolean("userConfirmed", false)
+                    || state.optBoolean("webLoginCompleted", false)
                     || (hiddenSince != 0L && SystemClock.uptimeMillis() - hiddenSince >= 750L)) {
                 requireCurrent(id);
                 BridgeInteractionRegistry.endPlaybackAuthorization(id);

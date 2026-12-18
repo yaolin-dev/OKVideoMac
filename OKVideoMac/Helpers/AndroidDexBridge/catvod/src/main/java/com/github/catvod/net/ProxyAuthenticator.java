@@ -14,13 +14,17 @@ public class ProxyAuthenticator extends Authenticator {
 
     @Override
     protected PasswordAuthentication getPasswordAuthentication() {
+        String protocol = getRequestingProtocol();
+        if (protocol == null || !protocol.regionMatches(true, 0, "SOCKS", 0, 5)) return null;
         String userInfo = findUserInfo(getRequestingHost());
-        if (userInfo == null || !userInfo.contains(":")) return null;
+        if (userInfo == null) return null;
         int index = userInfo.indexOf(':');
-        return new PasswordAuthentication(userInfo.substring(0, index), userInfo.substring(index + 1).toCharArray());
+        return index < 0 ? new PasswordAuthentication(userInfo, new char[0])
+                : new PasswordAuthentication(userInfo.substring(0, index), userInfo.substring(index + 1).toCharArray());
     }
 
     private String findUserInfo(String proxyHost) {
-        return selector.getProxy().stream().map(item -> item.getUserInfo(proxyHost)).filter(Objects::nonNull).findFirst().orElse(null);
+        if (proxyHost == null) return null;
+        return selector.getProxy().stream().map(item -> item.getUserInfo(proxyHost, "socks", getRequestingPort())).filter(Objects::nonNull).findFirst().orElse(null);
     }
 }

@@ -37,13 +37,13 @@ public final class HistoryRecoveryProtocolTest extends TestCase {
             @Override public String homeContent(boolean filter) { homes.incrementAndGet(); return ""; }
             @Override public void destroy() { destroys.incrementAndGet(); }
         })) {
-            long epoch = ProviderMediaEpoch.current(fixture.jar);
+            long epoch = ProviderMediaEpoch.current(fixture.artifactKey);
             JSONObject response = post(fixture.payload);
             assertTrue(response.toString(), response.getBoolean("ok"));
             assertEquals("132883", response.getJSONObject("result").getJSONArray("list").getJSONObject(0).getString("vod_id"));
             assertEquals(2, details.get()); assertEquals(1, homes.get());
             assertEquals(1, FreshSpider.constructions.get()); assertEquals(0, destroys.get());
-            assertEquals(epoch, ProviderMediaEpoch.current(fixture.jar));
+            assertEquals(epoch, ProviderMediaEpoch.current(fixture.artifactKey));
             assertSame(fixture.other, fixture.spiders.get(fixture.otherKey));
             assertTrue(post(fixture.payload).getBoolean("ok"));
             assertEquals(1, FreshSpider.constructions.get());
@@ -112,7 +112,7 @@ public final class HistoryRecoveryProtocolTest extends TestCase {
         final JSONObject payload;
         final Map<String, Spider> spiders;
         final Map<String, DexClassLoader> loaders;
-        final String key, otherKey;
+        final String key, otherKey, artifactKey;
         final Spider other = new Spider() {};
         @SuppressWarnings("unchecked") Fixture(Spider initial) throws Exception {
             FreshSpider.constructions.set(0);
@@ -127,10 +127,11 @@ public final class HistoryRecoveryProtocolTest extends TestCase {
             spiders = (Map<String, Spider>) field.get(registry);
             field = DexSpiderRegistry.class.getDeclaredField("loaders"); field.setAccessible(true);
             loaders = (Map<String, DexClassLoader>) field.get(registry);
+            artifactKey = payload.getString("configurationID") + "|" + jar;
             key = DexSpiderRegistry.spiderKey(payload, "history");
             otherKey = DexSpiderRegistry.spiderKey(payload, "unrelated");
             spiders.put(key, initial); spiders.put(otherKey, other);
-            loaders.put(jar, new DexClassLoader(context.getApplicationInfo().sourceDir,
+            loaders.put(artifactKey, new DexClassLoader(context.getApplicationInfo().sourceDir,
                     context.getCodeCacheDir().getPath(), null, context.getClassLoader()) {
                 @Override public Class<?> loadClass(String name) throws ClassNotFoundException {
                     if (name.equals("com.github.catvod.spider.WoGG")) return FreshSpider.class;
@@ -138,6 +139,6 @@ public final class HistoryRecoveryProtocolTest extends TestCase {
                 }
             });
         }
-        @Override public void close() { spiders.remove(key); spiders.remove(otherKey); loaders.remove(jar); }
+        @Override public void close() { spiders.remove(key); spiders.remove(otherKey); loaders.remove(artifactKey); }
     }
 }

@@ -4,25 +4,28 @@ plugins {
 
 android {
     namespace = "com.github.catvod.crawler"
-    compileSdk = 35
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 37
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
     }
 }
 
 dependencies {
+    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs_nio:2.1.5"
     api "androidx.annotation:annotation:1.9.1"
     api "org.brotli:dec:0.1.2"
-    api "com.squareup.okhttp3:okhttp:5.1.0"
-    api "com.squareup.okhttp3:okhttp-dnsoverhttps:5.1.0"
-    api "com.squareup.okhttp3:logging-interceptor:5.1.0"
+    api "com.squareup.okhttp3:okhttp:5.5.1"
+    api "com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1"
+    api "com.squareup.okhttp3:logging-interceptor:5.5.1"
     api "com.google.code.gson:gson:2.13.1"
     api "com.google.guava:guava:33.4.8-android"
     api "com.googlecode.juniversalchardet:juniversalchardet:1.0.3"

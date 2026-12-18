@@ -15,8 +15,11 @@ public final class MatrixFixture extends Spider {
 
     @Override
     public void init(Context context, String extend) {
-        if (context == null) {
-            throw new IllegalStateException("Matrix fixture received no Context");
+        if (!(context instanceof android.app.Application) || context != context.getApplicationContext()) {
+            throw new IllegalStateException("Spider.init requires the host Application context");
+        }
+        if (siteKey == null || siteKey.isEmpty() || net == null || local == null) {
+            throw new IllegalStateException("Provider services must be assigned before Spider.init");
         }
         runtimeAPI = String.valueOf(android.os.Build.VERSION.SDK_INT);
     }

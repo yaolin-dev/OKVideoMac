@@ -130,13 +130,16 @@ final class BridgeInteractionRegistry {
             interaction.uiSignature = signature;
             interaction.revision++;
         }
+        if (surfaceDelegated && interaction.firstUIAt == 0) {
+            interaction.firstUIAt = System.currentTimeMillis();
+        }
         if (interaction.observesOptionalUI && surfaceDelegated) {
             interaction.expectsProviderUI = true;
         }
         interaction.lastUI = ui == null ? emptyUI() : ui;
         interaction.updatedAt = System.currentTimeMillis();
         if (!interaction.terminal()) {
-            if (interaction.userConfirmed && !interaction.invocationReturned) {
+            if ((interaction.userConfirmed || interaction.webLoginCompleted) && !interaction.invocationReturned) {
                 interaction.uiVisible = visible;
                 interaction.transition(
                         "awaitingProviderReturnAfterConfirmation",
@@ -146,10 +149,10 @@ final class BridgeInteractionRegistry {
                 if (interaction.observesOptionalUI && surfaceRequestScoped) {
                     interaction.expectsProviderUI = true;
                 }
+                if (!interaction.sawUI) interaction.firstUIAt = System.currentTimeMillis();
                 interaction.sawUI = true;
                 interaction.uiVisible = true;
-                interaction.phase = "awaitingUser";
-                interaction.outcome = "stay";
+                interaction.transition("awaitingUser", "stay");
             } else if (surfaceDelegated && interaction.expectsProviderUI) {
                 // A delegated/browser/full-screen lifecycle pauses the
                 // translucent ActionActivity and hides every request-owned
@@ -168,7 +171,7 @@ final class BridgeInteractionRegistry {
                 interaction.phase = "reattaching";
                 interaction.outcome = "stay";
             } else if (interaction.invocationReturned
-                    && interaction.expectsProviderUI) {
+                    && (interaction.expectsProviderUI || interaction.awaitingOptionalUI)) {
                 // Legacy Spider.action() commonly posts an Android Dialog and
                 // returns immediately. A hidden surface may only be a Dialog
                 // rebuild, Activity handoff, browser transition or temporary
@@ -214,6 +217,10 @@ final class BridgeInteractionRegistry {
         interaction.invocationReturned = true;
         interaction.invocationReturnedAt = System.currentTimeMillis();
         interaction.returnState = "returned";
+        if (interaction.configurationSelection && interaction.firstUIAt == 0 && interaction.uiDeadlineNanos == 0
+                && (interaction.requiresConfigurationUI || interaction.expectsProviderUI || interaction.awaitingOptionalUI)) {
+            interaction.uiDeadlineNanos = System.nanoTime() + 15_000_000_000L;
+        }
         if (completedWithProviderResult
                 && "playback".equals(interaction.declaredKind)) {
             // playerContent is the authoritative playback result. Once it
@@ -225,6 +232,9 @@ final class BridgeInteractionRegistry {
             interaction.transition("completed", "completed");
         } else if (interaction.userConfirmed) {
             interaction.completionSource = "userConfirmed";
+            interaction.transition("completed", "completed");
+        } else if (interaction.webLoginCompleted) {
+            interaction.completionSource = "providerWebCookies";
             interaction.transition("completed", "completed");
         } else if (interaction.expectsProviderUI
                 && interaction.lastUI != null
@@ -249,7 +259,10 @@ final class BridgeInteractionRegistry {
         } else if (interaction.expectsProviderUI
                 && interaction.uiVisible) {
             interaction.transition("awaitingUser", "stay");
+        } else if (interaction.awaitingOptionalUI) {
+            interaction.transition("awaitingProviderUI", "stay");
         } else {
+            interaction.completionSource = "providerReturn";
             // A normal return from the provider worker is the provider-owned
             // completion event. UI visibility is presentation state only and
             // must never manufacture (or delay) a successful outcome.
@@ -261,6 +274,16 @@ final class BridgeInteractionRegistry {
         } catch (Throwable ignored) {
         }
         return returned;
+    }
+
+    static synchronized void providerWebCompleted(String id) {
+        Interaction interaction = INTERACTIONS.get(id);
+        if (interaction == null || !id.equals(latestID) || interaction.terminal()
+                || BridgeProviderOwnerRegistry.binding(id) == null) return;
+        interaction.webLoginCompleted = true;
+        interaction.completionSource = "providerWebCookies";
+        interaction.transition(interaction.invocationReturned ? "completed" : "awaitingProviderReturnAfterConfirmation",
+                interaction.invocationReturned ? "completed" : "stay");
     }
 
     static synchronized JSONObject confirmCompleted(String requestedID) {
@@ -324,6 +347,96 @@ final class BridgeInteractionRegistry {
         }
     }
 
+    // Only foreground configuration selections opt in. No provider names,
+    // labels, domains or logged messages participate in completion decisions.
+    static synchronized void configureUICompletion(String id, boolean configurationSelection) {
+        Interaction value = INTERACTIONS.get(id);
+        if (value == null || !id.equals(latestID) || value.terminal() || !configurationSelection) return;
+        value.configurationSelection = true;
+        value.requiresConfigurationUI = "authorization".equals(value.kind)
+                || "nativeSetting".equals(value.kind) || "webSetting".equals(value.kind);
+        if (value.requiresConfigurationUI) expectProviderUI(id);
+    }
+
+    static synchronized void hostReady(String id) {
+        Interaction value = INTERACTIONS.get(id);
+        if (value != null && id.equals(latestID) && !value.terminal() && value.hostReadyAt == 0) {
+            value.hostReadyAt = System.currentTimeMillis();
+        }
+    }
+
+    static synchronized void prepareUIResult(String id, Object result) {
+        Interaction value = INTERACTIONS.get(id);
+        if (value == null || !id.equals(latestID) || value.terminal() || !value.configurationSelection) return;
+        value.awaitingOptionalUI = "configuration".equals(value.kind) && inconclusiveResult(result);
+    }
+
+    private static boolean inconclusiveResult(Object result) {
+        if (result == null || result == JSONObject.NULL) return true;
+        if (result instanceof JSONObject) {
+            JSONObject object = (JSONObject) result;
+            for (String key : new String[]{"msg", "message", "error", "errMsg"}) {
+                Object message = object.opt(key);
+                if (message instanceof String && !((String) message).trim().isEmpty()) return false;
+            }
+            // Legacy detail-backed settings can return a named placeholder
+            // record, not just {}. A title/locator alone is not media or a
+            // completion acknowledgement. Preserve actual playable results.
+            if (hasContent(object.opt("url")) || hasContent(object.opt("vod_play_url"))) return false;
+            JSONArray list = object.optJSONArray("list");
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject item = list.optJSONObject(i);
+                    if (item != null && hasContent(item.opt("vod_play_url"))) return false;
+                }
+            }
+            return true;
+        }
+        if (result instanceof JSONArray) return ((JSONArray) result).length() == 0;
+        if (!(result instanceof String)) return false;
+        String text = ((String) result).trim();
+        if (text.isEmpty() || "null".equals(text)) return true;
+        try {
+            if (text.startsWith("{")) return inconclusiveResult(new JSONObject(text));
+            if (text.startsWith("[")) return inconclusiveResult(new JSONArray(text));
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private static boolean hasContent(Object value) {
+        if (!(value instanceof String)) return false;
+        String text = ((String) value).trim();
+        return !text.isEmpty() && !"null".equalsIgnoreCase(text);
+    }
+
+    // Called after observing the current surface: a dialog present at the
+    // deadline wins. The monotonic deadline never extends when polled.
+    static synchronized JSONObject settleUIResult(String id, long nowNanos) {
+        Interaction value = INTERACTIONS.get(id);
+        if (value == null) return missing(id);
+        if (id.equals(latestID) && !value.terminal() && value.invocationReturned
+                && value.firstUIAt == 0 && value.uiDeadlineNanos != 0 && nowNanos >= value.uiDeadlineNanos
+                && !value.lastUI.optBoolean("surfaceDelegated", false)) {
+            if (value.requiresConfigurationUI || value.expectsProviderUI) {
+                // The initial 15 s is a slow-start notice, not a failed login.
+                // Keep the same invocation and owner alive for delayed native UI.
+                if (nowNanos - value.uiDeadlineNanos < 45_000_000_000L) {
+                    if (!value.uiStartupSlow) { value.uiStartupSlow = true; value.revision++; }
+                    return value.jsonWithUI();
+                }
+                value.failure = "未能打开设置窗口：插件方法已返回，但在 60 秒内没有提供界面。请重试。";
+                value.failureKind = "configurationUIUnavailable";
+                value.transition("failed", "failed");
+            } else {
+                // A silent legacy command may have worked, but there is no
+                // authority to call it success or claim that login occurred.
+                value.completionSource = "unconfirmedReturn";
+                value.transition("completed", "completed");
+            }
+        }
+        return value.jsonWithUI();
+    }
+
     static synchronized void providerRequestedFinish(String id) {
         Interaction interaction = INTERACTIONS.get(id);
         if (interaction != null && id.equals(latestID) && !interaction.terminal()) {
@@ -353,11 +466,16 @@ final class BridgeInteractionRegistry {
     }
 
     static synchronized JSONObject failed(String requestedID, String reason) {
+        return failed(requestedID, reason, "");
+    }
+
+    static synchronized JSONObject failed(String requestedID, String reason, String kind) {
         String id = resolve(requestedID);
         Interaction interaction = INTERACTIONS.get(id);
         if (interaction == null) return missing(id);
         if (id.equals(latestID) && !interaction.terminal()) {
             interaction.failure = clean(reason);
+            interaction.failureKind = kind;
             interaction.returnState = "failed";
             interaction.invocationReturned = true;
             interaction.invocationReturnedAt = System.currentTimeMillis();
@@ -685,11 +803,19 @@ final class BridgeInteractionRegistry {
         boolean uiVisible;
         boolean expectsProviderUI;
         boolean observesOptionalUI;
+        boolean configurationSelection;
+        boolean requiresConfigurationUI;
+        boolean awaitingOptionalUI;
+        boolean uiStartupSlow;
+        long uiDeadlineNanos;
+        long hostReadyAt;
+        long firstUIAt;
         boolean providerRequestedFinish;
         boolean playbackAwaitingAuthorization;
         List<String> webLinks = new ArrayList<>();
         boolean invocationReturned;
         boolean userConfirmed;
+        boolean webLoginCompleted;
         boolean playbackResultReady;
         long invocationReturnedAt;
         String returnState = "pending";
@@ -715,6 +841,9 @@ final class BridgeInteractionRegistry {
                                 + " outcome=" + outcome
                                 + " workerReturned=" + invocationReturned
                                 + " userConfirmed=" + userConfirmed
+                                + " elapsedMS=" + (System.currentTimeMillis() - createdAt)
+                                + " firstUIAfterMS=" + (firstUIAt == 0 ? -1 : firstUIAt - createdAt)
+                                + " completionSource=" + completionSource
                 );
             }
             updatedAt = System.currentTimeMillis();
@@ -890,7 +1019,13 @@ final class BridgeInteractionRegistry {
                 value.put("updatedAt", updatedAt);
                 value.put("terminal", terminal());
                 value.put("workerReturned", invocationReturned);
+                value.put("uiStartupSlow", uiStartupSlow && firstUIAt == 0 && !terminal());
+                value.put("hostReadyAfterMS", hostReadyAt == 0 ? -1 : hostReadyAt - createdAt);
+                value.put("workerReturnedAfterMS", invocationReturnedAt == 0 ? -1 : invocationReturnedAt - createdAt);
+                value.put("firstUIAfterMS", firstUIAt == 0 ? -1 : firstUIAt - createdAt);
+                value.put("awaitingOptionalUI", awaitingOptionalUI && !sawUI && !terminal());
                 value.put("userConfirmed", userConfirmed);
+                value.put("webLoginCompleted", webLoginCompleted);
                 value.put("returnState", returnState);
                 value.put("channels", channels());
                 value.put("expectsProviderUI", expectsProviderUI);

@@ -11,8 +11,14 @@ import okio.ByteString;
 /** Immutable, media-request-only routing. Never changes Android's global proxy. */
 final class MediaRequestNetworkPolicy extends ProxySelector {
     private final JsonObject settings;
+    final SourceNetworkContext source;
 
-    private MediaRequestNetworkPolicy(JsonObject settings) { this.settings = settings; }
+    private MediaRequestNetworkPolicy(JsonObject settings) { this(settings, null); }
+    private MediaRequestNetworkPolicy(JsonObject settings, SourceNetworkContext source) {
+        this.settings = settings; this.source = source;
+    }
+    MediaRequestNetworkPolicy withSource(SourceNetworkContext source) { return new MediaRequestNetworkPolicy(settings, source); }
+
 
     static MediaRequestNetworkPolicy direct() { return new MediaRequestNetworkPolicy(new JsonObject()); }
 
@@ -29,6 +35,15 @@ final class MediaRequestNetworkPolicy extends ProxySelector {
     }
 
     OkHttpClient client(OkHttpClient base) {
+        if (source != null) {
+            OkHttpClient.Builder builder = source.client(base).newBuilder();
+            builder.interceptors().add(1, chain -> {
+                okhttp3.Request request = chain.request();
+                return chain.proceed(request.newBuilder().tag(com.github.catvod.net.HostRedirectPolicy.class,
+                    new com.github.catvod.net.HostRedirectPolicy(request.url(), "follow", 20, source.policyHeaderNames, true, this)).build());
+            });
+            return builder.build();
+        }
         return base.newBuilder().proxy(null).proxySelector(this).build();
     }
 
@@ -98,7 +113,8 @@ final class MediaRequestNetworkPolicy extends ProxySelector {
     }
     @Override public void connectFailed(URI uri, SocketAddress address, IOException error) { }
     @Override public boolean equals(Object value) {
-        return value instanceof MediaRequestNetworkPolicy && settings.equals(((MediaRequestNetworkPolicy) value).settings);
+        return value instanceof MediaRequestNetworkPolicy && settings.equals(((MediaRequestNetworkPolicy) value).settings)
+                && source == ((MediaRequestNetworkPolicy) value).source;
     }
-    @Override public int hashCode() { return settings.hashCode(); }
+    @Override public int hashCode() { return 31 * settings.hashCode() + System.identityHashCode(source); }
 }

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "fongmiTV": "5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+  "ndk": "29.0.14206865",
+  "cmake": "3.22.1",
+  "inputs": [
+    {
+      "repository": "FongMi/quickjs-wrapper",
+      "commit": "7fb3bb181d28f66d7057d171ff9f537b5a77f6c9",
+      "sha256": "4124f63c40b8e87c78b60cc6c9c5083001c8281c9f052a904ff724595f24b707"
+    },
+    {
+      "repository": "FongMi/quickjs",
+      "commit": "0b213e90cc56a950856abed2ee7dc85aaa160e7b",
+      "sha256": "1edce6b0c0a1e1ad24c3259844a67736d704c4022f73822815f26b582dfe4e8b"
+    },
+    {
+      "repository": "FongMi/chicory",
+      "commit": "6bc7cf8bb6c1a8284d8346c32ea32a15c526d096",
+      "sha256": "c85d7f3ddf1898d5672488162108059762398800dda3c8d5922740aa7e4cbb92"
+    }
+  ]
+}

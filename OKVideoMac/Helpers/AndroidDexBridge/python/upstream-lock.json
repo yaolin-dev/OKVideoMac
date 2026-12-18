@@ -1,0 +1,78 @@
+{
+  "repository": "FongMi/TV",
+  "commit": "5bf18d6ae8b0ccd9b753ef98f932838de2eb7254",
+  "license": "GPL-3.0-only",
+  "source_archive_sha256": "4028ece2311483746c5ac8affb67faf9e14156be41d88cebf2aedeb74df21c00",
+  "files": [
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/CacheException.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/CacheException.java",
+      "sha256": "a92d3cc5e45af7e68f7100b893d36edc5fb1b4e466c46a4f54f8b409881f8e3b"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/Loader.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/Loader.java",
+      "sha256": "e9e7ffdbad837772832db5554743e47433bf4b546549d4564a8355596c106e2e"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/Platform.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/Platform.java",
+      "sha256": "618825e19236f468f7d1b6f6dae1d270fb9228f27a018a190dd203d9520c4036"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/ProxyBody.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/ProxyBody.java",
+      "sha256": "be6fb455116ffe35ebf31b6be5e1aba3d35bb75200030e1f39ddc15e72d746ec"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/RuntimeEntry.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/RuntimeEntry.java",
+      "sha256": "7ac4c63c80d6e8206440bf97eb122d55b01cf610efc9cd6d44c0b69f81cb6551"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/Spider.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/Spider.java",
+      "sha256": "c16c6df7e2fbdf4da6815a2e2da187d272aede3a10f0ff153ddfbf088df56816"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/StreamReader.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/StreamReader.java",
+      "sha256": "7e84a86dd51aefce465e3b1403330b5ffd86ed9171631475c2260d37f902ecf8"
+    },
+    {
+      "upstream_path": "chaquo/src/main/java/com/fongmi/chaquo/Streams.java",
+      "local_path": "src/main/java/com/fongmi/chaquo/Streams.java",
+      "sha256": "d09721329bf2ee3a63e2f6fa766e266eae159e5f21292032312a361ff18e46b5"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/app.py",
+      "local_path": "src/main/python/app.py",
+      "sha256": "b0105af62ac38f33dad3f79e3b3208058914596cd509734c49a33a6894210b7a"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/base/spider.py",
+      "local_path": "src/main/python/base/spider.py",
+      "sha256": "11d6a8223cfa519e37ba2e616b1b185ffd8d7c40bf820a161d36a728f95af715"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/runtime/dialog.py",
+      "local_path": "src/main/python/runtime/dialog.py",
+      "sha256": "323e47f6e51010c75df9a79c778cb7f1847e2ae633e165a0ae52920c29ff9b72"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/runtime/format.py",
+      "local_path": "src/main/python/runtime/format.py",
+      "sha256": "ae3be77724baffce371de91295d84e9df3c8fa1ed29fa79588c2944f2b75924c"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/runtime/loader.py",
+      "local_path": "src/main/python/runtime/loader.py",
+      "sha256": "c27e3cd40527b32e001e83b3115b68cc00a0f13d23c39081d10c505a8c4bb07f"
+    },
+    {
+      "upstream_path": "chaquo/src/main/python/runtime/net.py",
+      "local_path": "src/main/python/runtime/net.py",
+      "sha256": "90c568f4e33158ca54d5a370b7808b39ee5019e83fc3794eef5138dc1dd27f21"
+    }
+  ]
+}
