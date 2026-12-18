@@ -40,11 +40,28 @@ def main():
         report['javaVersion'] = version.strip()
         report['sourceCommit'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         sdk = Path(os.environ['ANDROID_HOME'])
-        if not (sdk / 'platforms/android-35/android.jar').is_file() or not (sdk / 'build-tools/34.0.0/source.properties').is_file():
-            raise RuntimeError('Android SDK platform 35 and AGP 8.7 build-tools 34.0.0 are required')
-        source = copy_tracked(args.work_dir / 'Source', 'OKVideoMac/Helpers/AndroidDexBridge')
+        for component in ('platforms/android-37.0/android.jar', 'build-tools/37.0.0/apksigner',
+                          'ndk/29.0.14206865/source.properties', 'cmake/3.22.1/bin/cmake'):
+            if not (sdk / component).is_file():
+                raise RuntimeError(f'Missing Android SDK component: {component}')
+        build_python = os.environ.get('OKVIDEO_PYTHON_BUILD_EXECUTABLE', 'python3.10')
+        subprocess.run([build_python, '-c', 'import sys; sys.exit(sys.version_info[:2] != (3, 10))'],
+                       check=True, timeout=15)
+        patchelf = os.environ.get('OKVIDEO_PATCHELF', 'patchelf')
+        tool_version = subprocess.check_output([patchelf, '--version'], text=True, timeout=15).strip()
+        if tool_version != 'patchelf 0.19.3':
+            raise RuntimeError('Expected PatchELF 0.19.3')
+        checkout = copy_tracked(args.work_dir / 'Source')
+        source = checkout / 'OKVideoMac/Helpers/AndroidDexBridge'
+        scripts = checkout / 'OKVideoMac/macOS/OKVideoMac/Scripts'
+        prepare = [sys.executable, str(source / 'scripts/prepare-python-runtime.py')]
+        if command(prepare, args.output / 'python-inputs.log', 600):
+            raise RuntimeError('Python input verification failed; see python-inputs.log')
+        report['pythonInputsVerified'] = True
         argv = ['bash', str(source / 'gradlew'), '--project-dir', str(source), '--no-daemon', '--console=plain',
                 '--no-build-cache', '--rerun-tasks', ':app:assembleRelease', ':app:testReleaseUnitTest']
+        if os.environ.get('OKVIDEOMAC_SOURCE_RELEASE_OFFLINE') == '1':
+            argv.insert(2, '--offline')
         report['command'] = argv
         code = command(argv, args.output / 'gradle.log', 1200)
         report['exitCode'] = code
@@ -72,7 +89,11 @@ def main():
         with zipfile.ZipFile(apk) as archive:
             if not {'AndroidManifest.xml', 'classes.dex'} <= set(archive.namelist()):
                 raise RuntimeError('Unsigned bridge APK is incomplete')
-        apksigner = sdk / 'build-tools/34.0.0/apksigner'
+        for runtime in ('quickjs', 'python'):
+            verify = [sys.executable, str(scripts / f'verify-android-{runtime}.py'), str(apk)]
+            if command(verify, args.output / f'{runtime}-apk.log', 180):
+                raise RuntimeError(f'Android {runtime} verification failed')
+        apksigner = sdk / 'build-tools/37.0.0/apksigner'
         verification = subprocess.run([str(apksigner), 'verify', str(apk)], capture_output=True, text=True, timeout=30)
         if verification.returncode == 0:
             raise RuntimeError('CI bridge unexpectedly contains an Android signing certificate')
