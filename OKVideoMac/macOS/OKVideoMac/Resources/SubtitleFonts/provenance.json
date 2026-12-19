@@ -5,5 +5,18 @@
   "source": "https://github.com/notofonts/noto-cjk/tree/Sans2.004",
   "file": "Fonts/NotoSansCJKsc-Regular.otf",
   "sha256": "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b",
-  "modified": false
+  "modified": false,
+  "extension": {
+    "family": "OKVideo Han Extension",
+    "license": "OFL-1.1",
+    "licenseFile": "Plangothic-OFL.txt",
+    "source": "https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/releases/download/V2.9.5795/PlangothicP1-Regular.ttf",
+    "sourceSHA256": "550b5d0775b15405946b18f4843df439a51e69508d7e6778d94c1f7a53dc5ad6",
+    "modified": true,
+    "recipe": "Scripts/build-subtitle-extension.py",
+    "fontTools": "4.60.1",
+    "file": "Fonts/OKVideoHanExtension-Regular.ttf",
+    "codePoints": 59289,
+    "sha256": "f7b3b61bcc2c753ca35a605c5e8bf445b4bdb15955856429bed82da328c8e713"
+  }
 }

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Render Chinese ASS fixtures using the exact packaged libass (no network)."""
-import argparse, hashlib, json, subprocess, tempfile
+import argparse
+import hashlib
+import json
+import subprocess
+import tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -14,7 +18,9 @@ def main():
     frameworks = args.app.resolve()/'Contents/Frameworks'
     fonts = args.app.resolve()/'Contents/Resources/SubtitleFonts/Fonts'
     font = fonts/'NotoSansCJKsc-Regular.otf'
-    assert font.is_file()
+    extension = fonts/'OKVideoHanExtension-Regular.ttf'
+    if not font.is_file() or not extension.is_file():
+        raise RuntimeError('Both bundled Chinese subtitle fonts are required')
     results = []
     with tempfile.TemporaryDirectory(prefix='OKVideoSubtitleGlyphs-') as temporary:
         binary = Path(temporary)/'font-smoke'
@@ -27,17 +33,30 @@ def main():
                  ('missing-font','DeliberatelyMissingFont194','auto','common'),
                  ('no-system-fonts','Noto Sans CJK SC','none','common'),
                  ('embedded-font','Noto Sans CJK SC','embedded','common'),
-                 ('rare-glyph','Noto Sans CJK SC','none','rare')]
+                 ('rare-glyph','Noto Sans CJK SC','none','rare'),
+                 ('rare-auto','Noto Sans CJK SC','auto','rare'),
+                 ('rare-missing-font','DeliberatelyMissingFont194','none','rare'),
+                 ('rare-embedded','Noto Sans CJK SC','embedded-with-fallback','rare'),
+                 ('rare-styled','Noto Sans CJK SC','none','styled'),
+                 ('han-extensions','Noto Sans CJK SC','none','extensions')]
         for name, family, provider, sample in cases:
             ppm = args.output/(name+'.ppm')
             run = subprocess.run([str(binary),family,provider,str(ppm),str(fonts),str(font),sample], text=True, capture_output=True, check=True)
             (args.output/(name+'.log')).write_text(run.stderr)
             result = json.loads(run.stdout)
-            assert result['imageLayers'] > 0, name
-            if sample == 'common': assert result['fallbackFailures'] == 0, name
-            result.update(name=name, sample=sample, status='passed' if sample=='common' else 'coverage-observation')
+            if result['imageLayers'] <= 0 or result['fallbackFailures']:
+                raise RuntimeError(f'{name}: missing image layers or unresolved glyphs')
+            selected = [line for line in run.stderr.splitlines() if 'fontselect:' in line]
+            used_extension = any('OKVideoHanExtension-Regular' in line for line in selected)
+            if used_extension != (sample != 'common'):
+                raise RuntimeError(f'{name}: unexpected supplemental font selection')
+            result.update(name=name, sample=sample, usedExtension=used_extension, status='passed')
             results.append(result)
             subprocess.run(['sips','-s','format','png',str(ppm),'--out',str(ppm.with_suffix('.png'))], check=True, capture_output=True)
-    (args.output/'summary.json').write_text(json.dumps(dict(status='passed',tests=results,libassSHA256=hashlib.sha256((frameworks/'libass.9.dylib').read_bytes()).hexdigest(),fontSHA256=hashlib.sha256(font.read_bytes()).hexdigest()),ensure_ascii=False,indent=2)+'\n')
-    print('PASS: six Chinese rendering scenarios; rare glyph coverage recorded separately')
+    report = dict(status='passed', tests=results,
+                  libassSHA256=hashlib.sha256((frameworks/'libass.9.dylib').read_bytes()).hexdigest(),
+                  fontSHA256=hashlib.sha256(font.read_bytes()).hexdigest(),
+                  extensionSHA256=hashlib.sha256(extension.read_bytes()).hexdigest())
+    (args.output/'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n')
+    print(f'PASS: {len(results)} Chinese rendering scenarios including rare glyph fallback')
 if __name__ == '__main__': main()

@@ -559,11 +559,20 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-dash-playback.py" \
 PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-hls-recovery.py" "$FRAMEWORKS"
 
 # Subtitle assets are release inputs, not optional machine-installed fonts.
-SUBTITLE_FONT="$APP/Contents/Resources/SubtitleFonts/Fonts/NotoSansCJKsc-Regular.otf"
-if [[ ! -f "$SUBTITLE_FONT" ]] || [[ "$(shasum -a 256 "$SUBTITLE_FONT" | awk '{print $1}')" != "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b" ]]; then
-  echo "Subtitle fallback font is missing or differs from the locked asset." >&2
-  exit 1
-fi
-[[ -s "$APP/Contents/Resources/SubtitleFonts/NotoSansCJK-OFL.txt" ]] || exit 1
+SUBTITLE_ROOT="$APP/Contents/Resources/SubtitleFonts"
+cmp "$SCRIPT_DIR/../Resources/SubtitleFonts/provenance.json" "$SUBTITLE_ROOT/provenance.json"
+for license in NotoSansCJK-OFL.txt Plangothic-OFL.txt; do
+  cmp "$SUBTITLE_ROOT/$license" "$LEGAL_ROOT/THIRD_PARTY_LICENSES/$license"
+done
+python3 - "$SUBTITLE_ROOT" <<'CHECK_FONTS'
+import hashlib, json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+lock = json.loads((root / "provenance.json").read_text())
+for entry in (lock, lock["extension"]):
+    path = root / entry["file"]
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+        sys.exit("Missing or modified subtitle font: " + path.name)
+CHECK_FONTS
 PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/verify-subtitle-runtime.py" --library "$FRAMEWORKS/libmpv.dylib" --fonts "$APP/Contents/Resources/SubtitleFonts/Fonts"
 echo "Bundle verification passed: $APP"

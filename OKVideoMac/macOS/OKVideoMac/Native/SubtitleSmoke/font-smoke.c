@@ -20,7 +20,8 @@ int main(int argc, char **argv) {
     return 2;
   ASS_Library *lib = ass_library_init();
   ass_set_message_cb(lib, log_cb, NULL);
-  int embedded = !strcmp(argv[2], "embedded");
+  int with_fallback = !strcmp(argv[2], "embedded-with-fallback");
+  int embedded = !strcmp(argv[2], "embedded") || with_fallback;
   if (embedded) {
     FILE *font = fopen(argv[5], "rb");
     if (!font)
@@ -34,7 +35,8 @@ int main(int argc, char **argv) {
     fclose(font);
     ass_add_font(lib, "fixture.otf", data, size);
     free(data);
-  } else
+  }
+  if (!embedded || with_fallback)
     ass_set_fonts_dir(lib, argv[4]);
   ASS_Renderer *ren = ass_renderer_init(lib);
   ass_set_frame_size(ren, 1280, 360);
@@ -43,6 +45,15 @@ int main(int argc, char **argv) {
   ass_set_fonts(
       ren, !strcmp(argv[2], "none") ? argv[5] : NULL, "Noto Sans CJK SC",
       isolated ? ASS_FONTPROVIDER_NONE : ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
+  const char *sample = "中";
+  if (!strcmp(argv[6], "rare"))
+    sample = "𠀀";
+  else if (!strcmp(argv[6], "extensions"))
+    sample = "䶶鿰𠀀𠀁𪛟𪜀𫝀𫠠𬺰𮯰";
+  else if (!strcmp(argv[6], "styled"))
+    sample = "{\\b1}𠀀{\\b0}{\\i1}𠀁{\\i0}";
+  else if (strcmp(argv[6], "common"))
+    return 2;
   char script[8192];
   snprintf(
       script, sizeof(script),
@@ -57,7 +68,7 @@ int main(int argc, char **argv) {
       "0,0:00:00.00,0:00:10.00,Default,,0,0,0,,"
       "简体中文字幕测试；繁體中文字幕測試\\NEnglish 123 · "
       "标点：，。！？\\N扩展汉字：𠮷 %s 龘\n",
-      argv[1], !strcmp(argv[6], "rare") ? "𠀀" : "中");
+      argv[1], sample);
   ASS_Track *track = ass_read_memory(lib, script, strlen(script), NULL);
   if (!track)
     return 3;

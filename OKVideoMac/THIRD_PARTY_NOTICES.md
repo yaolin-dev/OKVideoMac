@@ -98,10 +98,12 @@ Copyright notices and the MIT, BSD-2-Clause and Zlib component licenses are
 reproduced in THIRD_PARTY_LICENSES/Sparkle-LICENSE.txt. The five embedded
 framework/helper executables are included in the exact packaged inventory.
 
-## Subtitle compatibility (Build 194)
+## Subtitle compatibility
 
 - uchardet 0.0.8: https://www.freedesktop.org/wiki/Software/uchardet/. Statically linked into the public GPL player for text subtitle charset detection. Original MPL 1.1 / GPL 2.0-or-later / LGPL 2.1-or-later notices are retained; this combination uses the GPL alternative. The pinned source archive is included with the corresponding source release. See `THIRD_PARTY_LICENSES/uchardet-LICENSE.txt` and `ThirdParty/native-lock.json`.
 - Noto Sans CJK SC Regular 2.004, unmodified: https://github.com/notofonts/noto-cjk/tree/Sans2.004. SIL Open Font License 1.1; see `THIRD_PARTY_LICENSES/NotoSansCJK-OFL.txt`. The exact font and checksum are in `Resources/SubtitleFonts`. No system font installation is performed.
+- OKVideo Han Extension is an OFL-1.1 subset of [Plangothic P1 V2.9.5795](https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/releases/tag/V2.9.5795). Copyright (c) 2024 by Fitzgerald P. Köeingsegg. See `THIRD_PARTY_LICENSES/Plangothic-OFL.txt`. The subset contains only additional Han characters. Its names and weight were adapted for private libass fallback. The original Noto font remains unchanged.
+  To reproduce the supplement, use FontTools 4.60.1 and run `python3 Scripts/build-subtitle-extension.py /path/to/PlangothicP1-Regular.ttf` from the macOS app project. The input URL and both checksums are in `Resources/SubtitleFonts/provenance.json`.
 
 ## Bundled Python runtime (Bridge 0.3.56 / Build 157)
 
