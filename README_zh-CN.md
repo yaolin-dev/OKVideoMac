@@ -11,6 +11,8 @@
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-000000?logo=apple&logoColor=white)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
+当前发布候选为 **0.9.6（Build 248）**。详见[发布说明](Docs/RELEASE_NOTES_0.9.6.md)。
+
 ## 下载
 
 ### [下载最新稳定版本 →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)

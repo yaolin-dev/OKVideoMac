@@ -11,6 +11,8 @@ selected TVBox/CatVod/CatPaw-style providers, and libmpv playback.**
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-000000?logo=apple&logoColor=white)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
+The current release candidate is **0.9.6 (Build 248)**. See the [release notes](Docs/RELEASE_NOTES_0.9.6.md).
+
 ## Download
 
 ### [Download the latest stable release →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)

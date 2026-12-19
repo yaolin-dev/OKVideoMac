@@ -38,6 +38,11 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 
 ## 当前版本
 
+- 当前发布候选：0.9.6（Build 248）
+- 目标 tag：`v0.9.6`。
+- 候选 source release index：`OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`。
+- [候选变更及限制](../Docs/RELEASE_NOTES_0.9.6.md) · [发布检查](../Docs/RELEASE_READINESS_0.9.6.md)
+
 - 当前稳定版本：0.9.5（Build 247）
 - Tag：`v0.9.5`，固定构建提交 `72b6f25ae29540631beecd521bbe4c9849f6ea26`。
 - source release index：`OKVideoMac-0.9.5-build247-SOURCE_RELEASE_INDEX.json`。
