@@ -8,6 +8,26 @@ import OKVideoPersistence
 
 @MainActor
 final class HistoryNativeRepairTests: XCTestCase {
+    func testDeletionRetiresOnlyOwnersCapturedBeforeReplay() {
+        let record = HistoryRecord(configurationID: UUID(), siteKey: "s", videoID: "v", title: "Demo", sourceKey: "line")
+        let old = UUID(), replay = UUID()
+        func write(_ session: UUID) -> PlaybackHistoryWrite {
+            PlaybackHistoryWrite(record: record, incognito: false, requestID: nil, replacedRecord: nil, sessionID: session)
+        }
+        var owners = HistorySessionOwnership()
+        owners.register(write(old), history: [])
+        let deletion = owners.deletion(for: [record], session: old, pending: nil, queued: nil, requested: nil)
+        XCTAssertTrue(owners.permits(old))
+        owners.register(write(replay), history: [])
+        XCTAssertTrue(owners.commit(deletion, deleted: [record.id]).isEmpty)
+        XCTAssertFalse(owners.permits(old))
+        XCTAssertTrue(owners.permits(replay))
+        owners.register(write(old), history: [])
+        let next = owners.deletion(for: [record], session: replay, pending: nil, queued: nil, requested: nil)
+        XCTAssertEqual(next.sessions, [replay])
+        XCTAssertEqual(owners.commit(next, deleted: [record.id]), [record.id])
+    }
+
     func testContentRowSeparatorsRenderWithoutEmptyViewportGrid() async throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let rows = (0..<3).map { NativeLibraryRow(id: "\($0)", title: "影片 \($0)", subtitle: "来源 · 第34集", posterURL: nil, date: Date()) }

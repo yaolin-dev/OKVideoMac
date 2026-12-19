@@ -3977,116 +3977,6 @@ struct HistoryPlaybackChoice: Identifiable, Equatable {
     }
 }
 
-/// Keeps only explicitly reusable media. A live URL/TTL is not proof that a
-/// mutable provider proxy still returns the original file.
-struct HistoryPlaybackSessionCache {
-    static let defaultLifetime: TimeInterval = 2 * 60 * 60
-    static let defaultCapacity = 24
-
-    private struct Entry {
-        var playback: ActivePlaybackContext
-        var lastUsedAt: Date
-    }
-
-    private var entries: [HistoryRecord.ID: Entry] = [:]
-    let lifetime: TimeInterval
-    let capacity: Int
-
-    init(
-        lifetime: TimeInterval = defaultLifetime,
-        capacity: Int = defaultCapacity
-    ) {
-        self.lifetime = max(0, lifetime)
-        self.capacity = max(1, capacity)
-    }
-
-    var count: Int { entries.count }
-
-    mutating func store(
-        _ playback: ActivePlaybackContext,
-        for recordIDs: Set<HistoryRecord.ID>,
-        now: Date = Date()
-    ) {
-        prune(now: now)
-        guard Self.canReuse(playback, now: now) else {
-            remove(recordIDs)
-            return
-        }
-        for recordID in recordIDs {
-            entries[recordID] = Entry(
-                playback: playback,
-                lastUsedAt: now
-            )
-        }
-        while entries.count > capacity,
-              let oldest = entries.min(by: {
-                  $0.value.lastUsedAt < $1.value.lastUsedAt
-              })?.key {
-            entries.removeValue(forKey: oldest)
-        }
-    }
-
-    mutating func playback(
-        for recordID: HistoryRecord.ID,
-        now: Date = Date()
-    ) -> ActivePlaybackContext? {
-        prune(now: now)
-        guard var entry = entries[recordID] else { return nil }
-        guard Self.canReuse(entry.playback, now: now) else {
-            entries.removeValue(forKey: recordID)
-            return nil
-        }
-        entry.lastUsedAt = now
-        entries[recordID] = entry
-        return entry.playback
-    }
-
-    mutating func remove(_ recordID: HistoryRecord.ID) {
-        entries.removeValue(forKey: recordID)
-    }
-
-    mutating func remove(_ recordIDs: Set<HistoryRecord.ID>) {
-        for recordID in recordIDs {
-            entries.removeValue(forKey: recordID)
-        }
-    }
-
-    mutating func removeAll() {
-        entries.removeAll()
-    }
-
-    static func canReuse(_ playback: ActivePlaybackContext, now: Date = Date()) -> Bool {
-        if let session = playback.playbackResult?.mediaSession {
-            return session.historyReusePolicy == .immutableResource
-                && session.resourceReference.stability == .providerStable
-                && session.resourceReference.configurationIdentity == playback.configurationID.uuidString.lowercased()
-                && session.resourceReference.siteIdentity == playback.detail.summary.siteKey
-                && session.resourceReference.sourceIdentity == playback.source.stableIdentity
-                && session.resourceReference.episodeIdentity == playback.episode.stableIdentity
-                && playback.providerResourceReference == session.resourceReference
-                && (session.expiresAt.map { $0 > now } ?? false)
-                && (session.resourceReference.expiresAt.map { $0 > now } ?? true)
-                && session.mediaURL == playback.media.url.absoluteString
-        }
-        return playback.providerResourceReference == nil
-            && PlaybackPersistencePolicy.sanitizedMediaReference(playback.media.url.absoluteString) != nil
-    }
-
-    private mutating func prune(now: Date) {
-        entries = entries.filter {
-            now.timeIntervalSince($0.value.lastUsedAt) <= lifetime
-        }
-    }
-}
-
-private struct PlaybackHistoryWrite {
-    let record: HistoryRecord
-    let incognito: Bool
-    let requestID: UUID?
-    let replacedRecord: HistoryRecord?
-    let sessionID: UUID
-}
-
 enum PlaybackConfigurationOwnershipPolicy {
     static func capturedConfigurationID(
         requested: UUID?,
@@ -6564,8 +6454,7 @@ final class AppState: ObservableObject {
     private var favoriteOpenGeneration = UUID()
     private var historyRevision: UInt64 = 0
     private var lastHistoryPublishedAt = Date.distantPast
-    private var suppressedHistorySessions = Set<UUID>()
-    private var historySessionOwners: [HistoryRecord.ID: UUID] = [:]
+    private var historySessions = HistorySessionOwnership()
     private var lastHistoryPersistenceErrorAt = Date.distantPast
     private var lastHistorySaveAt = Date.distantPast
     private var historyProgressCheckpoint = PlayerHistoryProgressCheckpoint()
@@ -18020,37 +17909,18 @@ final class AppState: ObservableObject {
     @discardableResult
     func deleteHistory(records: [HistoryRecord]) async -> Bool {
         guard let environment, !records.isEmpty else { return false }
-        let ids = Set(records.map(\.id))
-        var sessions = Set(ids.compactMap { historySessionOwners[$0] })
-        if let pending = pendingPlayback {
-            let id = HistoryRecord(configurationID: pending.configurationID, siteKey: pending.detail.summary.siteKey,
-                videoID: pending.detail.summary.videoID, title: pending.detail.summary.title, sourceKey: pending.source.id).id
-            if ids.contains(id) { sessions.insert(playbackSessionID) }
-        }
-        if let write = playbackHistoryWrite(position: playerSnapshot.position, duration: playerSnapshot.duration),
-           ids.contains(write.record.id) || write.replacedRecord.map({ ids.contains($0.id) }) == true {
-            sessions.insert(write.sessionID)
-        }
-        if let pendingHistoryWrite, ids.contains(pendingHistoryWrite.record.id) {
-            sessions.insert(pendingHistoryWrite.sessionID)
-        }
-        if let requested = historyPlaybackRequestedItem, ids.contains(requested.id) {
-            sessions.insert(playbackSessionID)
-        }
+        // Capture prior owners before taking the playback checkpoint, which can claim a row.
+        var deletion = historySessions.deletion(for: records, session: playbackSessionID,
+            pending: pendingPlayback, queued: pendingHistoryWrite, requested: historyPlaybackRequestedItem)
+        deletion.includeCurrent(playbackHistoryWrite(position: playerSnapshot.position, duration: playerSnapshot.duration))
         do {
-            // SQLite commits deletion, completion markers, and write suppression
-            // together without an actor suspension inside the transaction.
-            let deleted = try await environment.database.deleteWatchedHistory(records, suppressing: sessions)
-            suppressedHistorySessions.formUnion(sessions)
-            let affectedIDs = deleted.filter { id in
-                historySessionOwners[id].map { sessions.contains($0) } ?? true
-            }
-            for id in affectedIDs { historySessionOwners.removeValue(forKey: id) }
+            let deleted = try await environment.database.deleteWatchedHistory(records, suppressing: deletion.sessions)
+            let affectedIDs = historySessions.commit(deletion, deleted: deleted)
             historyRevision &+= 1
             history.removeAll { affectedIDs.contains($0.id) }
             historyPlaybackSessionCache.remove(affectedIDs)
-            if pendingHistoryWrite.map({ sessions.contains($0.sessionID) }) == true { pendingHistoryWrite = nil }
-            if let requested = historyPlaybackRequestedItem, ids.contains(requested.id) {
+            if pendingHistoryWrite.map({ deletion.sessions.contains($0.sessionID) }) == true { pendingHistoryWrite = nil }
+            if let requested = historyPlaybackRequestedItem, deletion.ids.contains(requested.id) {
                 historyPlaybackTask?.cancel()
                 historyPlaybackTask = nil
                 historyPlaybackPreparationID = UUID()
@@ -25226,7 +25096,7 @@ final class AppState: ObservableObject {
     ) -> PlaybackHistoryWrite? {
         guard let playback = activePlayback,
               playback.requestID == activePlayerRequestID,
-              !suppressedHistorySessions.contains(playbackSessionID),
+              historySessions.permits(playbackSessionID),
               ownedRequestID == nil || ownedRequestID == playback.requestID else { return nil }
         // A moving window is not a resumable VOD timestamp. Keep the history
         // identity, but reopening the item starts at live as in FongMi.
@@ -25300,18 +25170,12 @@ final class AppState: ObservableObject {
             replacedRecord: playback.replacedHistoryRecord,
             sessionID: playbackSessionID
         )
-        if !write.incognito {
-            historySessionOwners[write.record.id] = write.sessionID
-            if let original = write.replacedRecord, original.id != record.id,
-               !history.contains(where: { $0.id == original.id && $0.watchedAt > original.watchedAt }) {
-                historySessionOwners[original.id] = write.sessionID
-            }
-        }
+        historySessions.register(write, history: history)
         return write
     }
 
     private func publishHistoryWrite(_ write: PlaybackHistoryWrite) {
-        guard !write.incognito, !suppressedHistorySessions.contains(write.sessionID),
+        guard !write.incognito, historySessions.permits(write.sessionID),
               write.record.configurationID == activeConfigurationRecord?.id else { return }
         let record = write.record.sanitizedForPersistence()
         if let index = history.firstIndex(where: { $0.id == record.id }) {
@@ -25333,10 +25197,10 @@ final class AppState: ObservableObject {
         _ write: PlaybackHistoryWrite, reloadHistoryAfterSaving: Bool
     ) async throws {
         guard let environment, !write.incognito,
-              !suppressedHistorySessions.contains(write.sessionID) else { return }
+              historySessions.permits(write.sessionID) else { return }
         let saved = try await environment.database.saveWatchedHistory(
             write.record, replacing: write.replacedRecord, sessionID: write.sessionID)
-        guard saved, !suppressedHistorySessions.contains(write.sessionID) else { return }
+        guard saved, historySessions.permits(write.sessionID) else { return }
         if activePlayerRequestID == write.requestID, activePlayback?.replacedHistoryRecord != nil {
             activePlayback?.replacedHistoryRecord = nil
         }
