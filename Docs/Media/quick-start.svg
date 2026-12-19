@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="284" viewBox="0 0 1080 284" role="img" aria-labelledby="title desc">
+  <title id="title">M3U · OKVideoMac</title>
+  <desc id="desc">导入列表，选择海岸频道，然后播放。Import a playlist, select Coast and play.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#112943"/><stop offset="1" stop-color="#081322"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#79acdb"/><stop offset=".6" stop-color="#ffcc9f"/><stop offset="1" stop-color="#ff986a"/>
+    </linearGradient>
+    <clipPath id="screen"><rect x="727" y="24" width="318" height="176" rx="12"/></clipPath>
+  </defs>
+  <rect width="1080" height="284" rx="20" fill="url(#bg)"/>
+  <g stroke="#65d7c9" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="3">
+    <path d="M276 112h61l-10-10m10 10-10 10M638 112h61l-10-10m10 10-10 10"/>
+  </g>
+  <path fill="#d6eafa" d="M117 39h67l35 36v97q0 13-13 13h-89q-13 0-13-13V52q0-13 13-13"/>
+  <path fill="#93c3e9" d="M184 39v24q0 12 12 12h23"/>
+  <rect x="83" y="88" width="117" height="42" rx="10" fill="#67e0c8"/>
+  <path d="M129 149h65m-65 13h39" stroke="#6289a3" stroke-linecap="round" stroke-width="5"/>
+  <rect x="369" y="24" width="238" height="176" rx="13" fill="#233854"/>
+  <g stroke-linecap="round" stroke-width="7">
+    <path d="M438 59h116M438 165h87" stroke="#8ea5c1"/>
+    <path d="M400 59h9M400 165h9" stroke="#6784a2"/>
+  </g>
+  <rect x="380" y="87" width="216" height="50" rx="8" fill="#67e0c8"/>
+  <path d="M398 100l18 12-18 12z" fill="#112943"/>
+  <g clip-path="url(#screen)">
+    <rect x="727" y="24" width="318" height="176" fill="url(#sky)"/>
+    <circle cx="947" cy="89" r="28" fill="#fff1bf"/>
+    <path fill="#7884a2" d="M727 78l50-13 29 15 38-19 39 40 19 6 31 23H727"/>
+    <path fill="#296485" d="M727 64l66 34 26 3 42 17 57 13H727"/>
+    <path fill="#4598a6" d="M727 126h318v74H727z"/>
+    <path fill="#a4d2cc" d="M727 136l135-1-78 7 98 4-155 12m318 19-197-3 197-12"/>
+    <path fill="#ffdd99" d="M912 128h74l-38 4 33 3-65 4 48 2-38 4 34 4h-40l10-9-16-6 21-1"/>
+    <path fill="#13374c" d="M727 118l67 11 26 23 55 8 31 21 65 19H727m318-110-18 23-46 23 64 6"/>
+    <circle cx="886" cy="112" r="31" fill="#0b203a" fill-opacity=".74" stroke="#fff" stroke-width="2"/>
+    <path fill="white" d="M878 96l24 16-24 16z"/>
+  </g>
+  <g text-anchor="middle" font-family="Helvetica Neue,Arial,PingFang SC,sans-serif" font-weight="600" font-size="22">
+    <text x="142" y="117" fill="#112943" font-size="24">M3U</text>
+    <text x="500" y="120" fill="#112943">海岸 · Coast</text>
+    <g fill="#eaf5ff">
+      <text x="156" y="248">1　导入 · Import</text>
+      <text x="488" y="248">2　选台 · Select</text>
+      <text x="886" y="248">3　播放 · Play</text>
+    </g>
+  </g>
+</svg>
