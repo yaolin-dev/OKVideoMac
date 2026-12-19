@@ -920,6 +920,31 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
         try state.setSettingsConfigurationsForTesting([configuration])
         return (root, state, configuration)
     }
+    func testExportAppliesRetentionEvenWithoutRunningStartupCleanup() async throws {
+        let (root, state, configuration) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteStore(databaseURL: root.appendingPathComponent("test.sqlite"))
+        let expired = Date().addingTimeInterval(-Double(state.historyRetentionDays + 2) * 86_400)
+        let current = Date()
+        for (video, time) in [("expired", expired), ("recent", current)] {
+            let record = HistoryRecord(configurationID: configuration.id, siteKey: "example",
+                                       videoID: video, title: video, watchedAt: time)
+            try await db.saveHistory(record, incognito: false)
+            let identity = PlaybackSkipRuleIdentity(configurationID: configuration.id, siteKey: "example",
+                contentID: video, lineID: "line", episodeID: "1")
+            try await db.savePlaybackCompletionMarker(PlaybackCompletionMarker(
+                identity: identity, historyRecordID: record.id, position: 90, duration: 100, completedAt: time))
+        }
+        let url = root.appendingPathComponent("retention.okvideobackup")
+        _ = try await state.exportPortableBackup(to: url)
+        let payload = try PortableBackupCodec.decode(Data(contentsOf: url)).payload
+        XCTAssertEqual(payload.history.map(\.videoID), ["recent"])
+        XCTAssertEqual(payload.playbackCompletionMarkers.map(\.identity.contentID), ["recent"])
+        let original = try await db.history()
+        XCTAssertEqual(original.count, 2, "Export should not mutate the live database")
+        XCTAssertEqual(state.backupHistoryCount(original), payload.history.count)
+    }
+
     func testExportRemainsOwnedAcrossNavigationAndRejectsConcurrentInspection() async throws {
         let (root, state, configuration) = try await fixture()
         defer { try? FileManager.default.removeItem(at: root) }

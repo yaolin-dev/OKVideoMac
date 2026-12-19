@@ -19814,14 +19814,16 @@ final class OKVideoMacTests: XCTestCase {
     }
 
     @MainActor
-    func testVisibleHistoryIsScopedToActiveConfigurationAcrossSites() {
+    func testVisibleHistoryIsScopedToActiveConfigurationAcrossSites() async throws {
+        let environment = try AppEnvironment.live()
+        let state = AppState(environment: environment)
         let first = UUID()
         let second = UUID()
         let firstRecord = HistoryRecord(
             configurationID: first,
             siteKey: "shared-site-key",
             videoID: "first",
-            title: "First"
+            title: "First", watchedAt: Date(timeIntervalSince1970: 10)
         )
         let secondRecord = HistoryRecord(
             configurationID: second,
@@ -19833,7 +19835,7 @@ final class OKVideoMacTests: XCTestCase {
             configurationID: first,
             siteKey: "another-site-key",
             videoID: "another-site",
-            title: "Another Site"
+            title: "Another Site", watchedAt: Date(timeIntervalSince1970: 20)
         )
         let legacyRecord = HistoryRecord(
             siteKey: "shared-site-key",
@@ -19841,24 +19843,22 @@ final class OKVideoMacTests: XCTestCase {
             title: "Legacy"
         )
 
-        XCTAssertEqual(
-            AppState.historyRecords(
-                [
-                    secondRecord,
-                    legacyRecord,
-                    anotherSiteRecord,
-                    firstRecord
-                ],
-                for: first
-            ),
-            [anotherSiteRecord, firstRecord]
-        )
-        XCTAssertTrue(
-            AppState.historyRecords(
-                [firstRecord, secondRecord],
-                for: nil
-            ).isEmpty
-        )
+        for row in [secondRecord, legacyRecord, anotherSiteRecord, firstRecord] {
+            try await environment.database.saveHistory(row, incognito: false)
+        }
+        let raw = Data(#"{"sites":[{"key":"shared-site-key","name":"Example","type":1,"api":"https://example.invalid"}]}"#.utf8)
+        for id in [first, second] {
+            try state.setSettingsConfigurationsForTesting([
+                StoredConfiguration(id: id, name: "Fixture", sourceKind: .pasted, rawData: raw, isActive: true)
+            ])
+            await state.refreshHistoryPresentation()
+            let expected = id == first ? [anotherSiteRecord, firstRecord] : [secondRecord]
+            XCTAssertEqual(state.history.map(\.id), expected.map(\.id))
+        }
+        try state.setSettingsConfigurationsForTesting([])
+        await state.refreshHistoryPresentation()
+        XCTAssertTrue(state.history.isEmpty)
+        XCTAssertEqual(state.backupHistoryCount([firstRecord, secondRecord]), 0)
     }
 
     @MainActor

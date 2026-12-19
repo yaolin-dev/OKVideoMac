@@ -96,6 +96,15 @@ extension SQLiteStore: PlaybackSkipRuleRepository {
         try persistPlaybackCompletionMarkers(markers)
     }
 
+    func deleteExpiredPlaybackCompletionMarkers(olderThan cutoff: Date) throws {
+        // Several episodes can share one history row. Older builds may also
+        // have removed the row already, leaving only the completion timestamp.
+        var markers = try allPlaybackCompletionMarkers()
+        let count = markers.count
+        markers.removeAll { $0.completedAt < cutoff }
+        if markers.count != count { try persistPlaybackCompletionMarkers(markers) }
+    }
+
     private func allPlaybackSkipRules() throws -> [PlaybackSkipRule] {
         guard let value = try setting(
             forKey: Self.playbackSkipRuleSettingKey

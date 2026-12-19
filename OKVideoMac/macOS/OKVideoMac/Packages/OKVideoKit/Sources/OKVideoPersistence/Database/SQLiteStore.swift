@@ -12,7 +12,8 @@ public actor SQLiteStore:
     public static let currentSchemaVersion = 13
 
     var suppressedHistorySessions = Set<UUID>()
-    private var watchedSessionRecords: [UUID: [String: HistoryRecord]] = [:]
+    // Only an actual relink can change the key between selection and deletion.
+    private var historyRelinks: [UUID: (original: HistoryRecord, replacement: HistoryRecord)] = [:]
     private let connection: SQLiteConnection
     public let databaseURL: URL
     public nonisolated let importedIdentityAcceptanceEnabled: Bool
@@ -902,32 +903,61 @@ public actor SQLiteStore:
         }
     }
 
+    private func storedWatchTime(_ record: HistoryRecord) throws -> Double? {
+        var result: Double?
+        try connection.query("""
+            SELECT watched_at FROM history
+            WHERE configuration_id = ? AND site_key = ? AND video_id = ? AND source_key = ?
+            """, bindings: [
+                .text(record.configurationID?.uuidString.lowercased() ?? ""),
+                .text(record.siteKey), .text(record.videoID),
+                .text(HistoryRecord.normalizedSourceKey(record.sourceKey))
+            ]) { result = sqlite3_column_double($0, 0) }
+        return result
+    }
+
     /// The database actor is the serialization boundary for playback and deletion.
     /// Suppression lasts for a logical viewing session, including quality switches.
     public func saveWatchedHistory(_ record: HistoryRecord, replacing original: HistoryRecord?,
                                    sessionID: UUID) throws -> Bool {
         guard !suppressedHistorySessions.contains(sessionID) else { return false }
+        var relinked: HistoryRecord?
         let saved = try connection.transaction {
             let changed = try writeHistory(record, onlyWhenNewer: true) > 0
-            if changed, let original, original.id != record.id {
+            if changed, let original, original.id != record.id,
+               try (storedWatchTime(original) ?? -.infinity) <= original.watchedAt.timeIntervalSince1970 {
                 _ = try deleteHistory(configurationID: original.configurationID,
                     siteKey: original.siteKey, videoID: original.videoID, sourceKey: original.sourceKey)
+                relinked = original
             }
             return changed
         }
         if saved {
-            watchedSessionRecords[sessionID, default: [:]][record.id] = record
-            if let original { watchedSessionRecords[sessionID, default: [:]][original.id] = original }
+            if let relinked {
+                historyRelinks[sessionID] = (relinked, record)
+            } else if historyRelinks[sessionID]?.replacement.id == record.id {
+                historyRelinks[sessionID]?.replacement = record
+            }
         }
         return saved
     }
 
-    public func deleteWatchedHistory(_ records: [HistoryRecord], suppressing sessions: Set<UUID>) throws {
+    @discardableResult
+    public func deleteWatchedHistory(_ records: [HistoryRecord], suppressing sessions: Set<UUID>) throws -> Set<String> {
         var targets = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for session in sessions {
-            for (id, record) in watchedSessionRecords[session] ?? [:] { targets[id] = record }
-        }
         try connection.transaction {
+            // A replay, import or unrelated writer can reclaim either key.
+            // Only follow the link while the old row is absent and the new
+            // row is still the checkpoint committed by this session.
+            for session in sessions {
+                guard let link = historyRelinks[session],
+                      targets[link.original.id] != nil || targets[link.replacement.id] != nil,
+                      try storedWatchTime(link.original) == nil,
+                      try storedWatchTime(link.replacement) == link.replacement.watchedAt.timeIntervalSince1970
+                else { continue }
+                targets[link.original.id] = link.original
+                targets[link.replacement.id] = link.replacement
+            }
             for record in targets.values {
                 _ = try deleteHistory(configurationID: record.configurationID,
                     siteKey: record.siteKey, videoID: record.videoID, sourceKey: record.sourceKey)
@@ -935,6 +965,8 @@ public actor SQLiteStore:
             try deletePlaybackCompletionMarkers(historyRecordIDs: Set(targets.keys))
         }
         suppressedHistorySessions.formUnion(sessions)
+        for session in sessions { historyRelinks.removeValue(forKey: session) }
+        return Set(targets.keys)
     }
 
     public func savePlaybackCompletionMarker(_ marker: PlaybackCompletionMarker,
@@ -1019,7 +1051,47 @@ public actor SQLiteStore:
     }
 
     public func history() throws -> [HistoryRecord] {
+        try readHistory(configurationID: nil)
+    }
+
+    public func history(configurationID: UUID, merging checkpoints: [HistoryRecord] = []) throws -> [HistoryRecord] {
+        var rows = try readHistory(configurationID: configurationID)
+        Self.mergeHistoryCheckpoints(checkpoints, into: &rows, configurationID: configurationID)
+        return rows
+    }
+
+    // The SQL query already fixes configuration_id. Match the remaining key
+    // columns directly, avoiding repeated UUID formatting and delimiter collisions.
+    private struct HistoryKey: Hashable {
+        let site: String
+        let video: String
+        let source: String
+
+        init(_ row: HistoryRecord) {
+            site = row.siteKey
+            video = row.videoID
+            source = row.sourceKey
+        }
+    }
+
+    static func mergeHistoryCheckpoints(_ checkpoints: [HistoryRecord], into rows: inout [HistoryRecord],
+                                        configurationID: UUID) {
+        guard !rows.isEmpty, !checkpoints.isEmpty else { return }
+        // The database owns membership and order. An in-memory checkpoint
+        // can update a persisted row, but cannot resurrect a deleted one.
+        var indices = [HistoryKey: Int](minimumCapacity: rows.count)
+        for index in rows.indices { indices[HistoryKey(rows[index])] = index }
+        for item in checkpoints where item.configurationID == configurationID {
+            if let index = indices[HistoryKey(item)], rows[index].watchedAt < item.watchedAt {
+                rows[index] = item
+            }
+        }
+    }
+
+    private func readHistory(configurationID: UUID?) throws -> [HistoryRecord] {
         var values: [HistoryRecord] = []
+        let scope = configurationID == nil ? "" : "WHERE configuration_id = ?"
+        let bindings: [SQLiteBinding] = configurationID.map { [.text($0.uuidString.lowercased())] } ?? []
         try connection.query(
             """
             SELECT configuration_id, site_key, video_id, source_key,
@@ -1027,8 +1099,10 @@ public actor SQLiteStore:
                    episode_name, episode_reference, media_reference,
                    position, duration, watched_at, playback_reference
             FROM history
+            \(scope)
             ORDER BY watched_at DESC
-            """
+            """,
+            bindings: bindings
         ) { statement in
             let record = HistoryRecord(
                 configurationID: self.connection.text(statement, 0)
@@ -1091,11 +1165,24 @@ public actor SQLiteStore:
 
     @discardableResult
     public func deleteHistory(olderThan cutoff: Date) throws -> Int {
-        try connection.execute(
-            "DELETE FROM history WHERE watched_at < ?",
-            bindings: [.double(cutoff.timeIntervalSince1970)]
-        )
-        return connection.lastChangedRowCount()
+        try connection.transaction {
+            try connection.execute(
+                "DELETE FROM history WHERE watched_at < ?",
+                bindings: [.double(cutoff.timeIntervalSince1970)]
+            )
+            let removedRows = connection.lastChangedRowCount()
+            try deleteExpiredPlaybackCompletionMarkers(olderThan: cutoff)
+            return removedRows
+        }
+    }
+
+    public func historyForBackup(configurationID: UUID, since cutoff: Date) throws
+        -> (history: [HistoryRecord], markers: [PlaybackCompletionMarker]) {
+        // Exports can run days after the last startup cleanup.
+        let records = try history(configurationID: configurationID).filter { $0.watchedAt >= cutoff }
+        let markers = try playbackCompletionMarkers(configurationID: configurationID)
+            .filter { $0.completedAt >= cutoff }
+        return (records, markers)
     }
 
     /// Save the pair atomically; a queued obsolete selection must not overwrite

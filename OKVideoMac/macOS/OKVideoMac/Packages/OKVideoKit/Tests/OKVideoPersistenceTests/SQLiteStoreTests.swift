@@ -3,6 +3,61 @@ import OKVideoCore
 @testable import OKVideoPersistence
 
 final class SQLiteStoreTests: XCTestCase {
+    func testRelinkDeletionDoesNotFollowAnIndependentlyReplayedRecord() async throws {
+        for deleteReplacement in [true, false] {
+            let store = try makeStore()
+            let first = UUID(), second = UUID()
+            let original = HistoryRecord(configurationID: UUID(), siteKey: "fixture", videoID: "movie",
+                title: "Movie", sourceKey: "A", watchedAt: Date(timeIntervalSince1970: 100))
+            var replacement = original
+            replacement.sourceKey = "B"
+            replacement.watchedAt = Date(timeIntervalSince1970: 200)
+            var replay = original
+            replay.position = 77
+            replay.watchedAt = Date(timeIntervalSince1970: 300)
+            try await store.saveHistory(original, incognito: false)
+            _ = try await store.saveWatchedHistory(replacement, replacing: original, sessionID: first)
+            _ = try await store.saveWatchedHistory(replay, replacing: nil, sessionID: second)
+            let target = deleteReplacement ? replacement : replay
+            let retained = deleteReplacement ? replay : replacement
+            try await store.deleteWatchedHistory([target], suppressing: [deleteReplacement ? first : second])
+            let after = try await store.history()
+            XCTAssertEqual(after.map(\.id), [retained.id])
+            XCTAssertEqual(after.first?.position, retained.position)
+        }
+    }
+
+    func testLateRelinkAndDeletionPreserveMoreRecentOriginal() async throws {
+        let store = try makeStore(), session = UUID()
+        let original = HistoryRecord(configurationID: UUID(), siteKey: "fixture", videoID: "old",
+            title: "Movie", watchedAt: Date(timeIntervalSince1970: 100))
+        var replacement = original
+        replacement.videoID = "replacement"
+        replacement.watchedAt = Date(timeIntervalSince1970: 200)
+        var replay = original
+        replay.position = 77
+        replay.watchedAt = Date(timeIntervalSince1970: 300)
+        try await store.saveHistory(replay, incognito: false)
+        _ = try await store.saveWatchedHistory(replacement, replacing: original, sessionID: session)
+        try await store.deleteWatchedHistory([replacement], suppressing: [session])
+        let rows = try await store.history()
+        XCTAssertEqual(rows, [replay])
+    }
+
+    func testDeletingMissingOriginalStillSuppressesItsActiveReplacement() async throws {
+        let store = try makeStore(), session = UUID()
+        let original = HistoryRecord(configurationID: UUID(), siteKey: "fixture", videoID: "old", title: "Movie")
+        var replacement = original
+        replacement.videoID = "new"
+        try await store.saveHistory(original, incognito: false)
+        _ = try await store.saveWatchedHistory(replacement, replacing: original, sessionID: session)
+        try await store.deleteWatchedHistory([original], suppressing: [session])
+        let late = try await store.saveWatchedHistory(replacement, replacing: nil, sessionID: session)
+        let rows = try await store.history()
+        XCTAssertFalse(late)
+        XCTAssertTrue(rows.isEmpty)
+    }
+
     func testConfigurationActivationAndDeletionPreserveUserData() async throws {
         let store = try makeStore()
         let first = StoredConfiguration(
@@ -307,6 +362,60 @@ final class SQLiteStoreTests: XCTestCase {
         try await store.deleteLiveSource(id: live.id)
         let deletedLiveSources = try await store.liveSources()
         XCTAssertTrue(deletedLiveSources.isEmpty)
+    }
+
+    func testRetentionExpiresMarkersByEpisodeIncludingOrphansAndPreservesRules() async throws {
+        let store = try makeStore()
+        let id = UUID(), other = UUID()
+        let cutoff = Date(timeIntervalSince1970: 100)
+        let expired = cutoff.addingTimeInterval(-1)
+        let old = HistoryRecord(configurationID: id, siteKey: "site", videoID: "past",
+                                title: "Past", watchedAt: expired)
+        let current = HistoryRecord(configurationID: id, siteKey: "site", videoID: "show",
+                                    title: "Show", watchedAt: cutoff)
+        for row in [old, current] { try await store.saveHistory(row, incognito: false) }
+        func marker(_ config: UUID, _ row: HistoryRecord, _ episode: String, _ at: Date) -> PlaybackCompletionMarker {
+            PlaybackCompletionMarker(identity: PlaybackSkipRuleIdentity(configurationID: config, siteKey: "site",
+                contentID: row.videoID, lineID: "line", episodeID: episode), historyRecordID: row.id,
+                position: 95, duration: 100, completedAt: at)
+        }
+        let past = marker(id, old, "1", expired)
+        let boundary = marker(id, current, "2", cutoff)
+        let recent = marker(id, current, "3", cutoff.addingTimeInterval(1))
+        var orphan = marker(other, old, "1", expired)
+        orphan.historyRecordID = "missing"
+        for value in [past, marker(id, current, "1", expired), boundary, recent, orphan] {
+            try await store.savePlaybackCompletionMarker(value)
+        }
+        try await store.savePlaybackSkipRule(PlaybackSkipRule(identity: past.identity, ending: .enabled(30)))
+        let removed = try await store.deleteHistory(olderThan: cutoff)
+        let remaining = try await store.history()
+        let markers = try await store.playbackCompletionMarkers(configurationID: id)
+        let orphans = try await store.playbackCompletionMarkers(configurationID: other)
+        let rules = try await store.playbackSkipRules(configurationID: id)
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(remaining.map(\.id), [current.id])
+        XCTAssertEqual(markers, [recent, boundary])
+        XCTAssertTrue(orphans.isEmpty)
+        XCTAssertEqual(rules.map(\.identity), [past.identity])
+        try await store.savePlaybackCompletionMarker(orphan)
+        let second = try await store.deleteHistory(olderThan: cutoff)
+        let stale = try await store.playbackCompletionMarkers(configurationID: other)
+        XCTAssertEqual(second, 0)
+        XCTAssertTrue(stale.isEmpty)
+    }
+
+    func testRetentionRollsBackWhenCompletionMarkersCannotBeRead() async throws {
+        let store = try makeStore()
+        let row = HistoryRecord(siteKey: "fixture", videoID: "old", title: "Old", watchedAt: .distantPast)
+        try await store.saveHistory(row, incognito: false)
+        try await store.setSetting(.string("invalid"), forKey: "playback.completionMarkers.v1")
+        do {
+            try await store.deleteHistory(olderThan: Date())
+            XCTFail("Expected malformed metadata to abort cleanup")
+        } catch { }
+        let rows = try await store.history()
+        XCTAssertEqual(rows.map(\.id), [row.id])
     }
 
     func testHistoryUpdateIncognitoAndCleanup() async throws {
@@ -1077,6 +1186,34 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertNil(decoded.providerResourceReference)
         XCTAssertNil(decoded.navigationRecipe)
         XCTAssertEqual(decoded.replayHeaders["User-Agent"], "Fixture")
+    }
+
+    func testScopedHistoryMergesOnlyNewerLiveRowsWithoutReorderingOrResurrecting() async throws {
+        let store = try makeStore()
+        let id = UUID(), other = UUID()
+        func row(_ config: UUID?, _ site: String, _ source: String, _ time: Double) -> HistoryRecord {
+            HistoryRecord(configurationID: config, siteKey: site, videoID: "same", title: "Title",
+                          sourceKey: source, position: time, watchedAt: Date(timeIntervalSince1970: time))
+        }
+        let latest = row(id, "one", "A", 30)
+        let sibling = row(id, "two", "A", 20)
+        let previous = row(id, "one", "B", 10)
+        for value in [row(nil, "one", "A", 60), row(other, "one", "A", 50), latest, sibling, previous] {
+            try await store.saveHistory(value, incognito: false)
+        }
+        var tie = sibling
+        tie.position = 999
+        let live = [row(other, "one", "A", 80), row(id, "one", "B", 40), row(id, "one", "B", 35),
+                    row(id, "removed", "A", 100), tie, row(id, "one", "A", 15)]
+        let merged = try await store.history(configurationID: id, merging: live)
+        XCTAssertEqual(merged.map(\.id), [latest.id, sibling.id, previous.id])
+        XCTAssertEqual(merged.map(\.position), [30, 20, 40])
+        let persisted = try await store.history(configurationID: id)
+        XCTAssertEqual(persisted.map(\.position), [30, 20, 10])
+        let all = try await store.history()
+        XCTAssertEqual(all.count, 5)
+        let empty = try await store.history(configurationID: UUID(), merging: live)
+        XCTAssertTrue(empty.isEmpty)
     }
 
     func testHistoryKeepsSameSiteAndVideoSeparateAcrossConfigurations() async throws {

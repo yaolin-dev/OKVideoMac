@@ -72,6 +72,32 @@ final class HistoryNativeRepairTests: XCTestCase {
         let records = try await environment.database.history()
         XCTAssertEqual(records.first?.position, 3.4)
     }
+    func testIndependentReplayBreaksHistoryDeletionLinkInBothDirections() async throws {
+        for deleteReplacement in [true, false] {
+            let (state, environment, configuration) = try fixture()
+            state.seedHistoryPlaybackForTesting(configuration: configuration, videoID: "a", position: 11, duration: 100)
+            await state.persistPlaybackProgress()
+            let original = try XCTUnwrap(state.history.first)
+            state.seedHistoryPlaybackForTesting(configuration: configuration, videoID: "b", position: 24,
+                                                duration: 100, replacing: original)
+            await state.persistPlaybackProgress()
+            let replacement = try XCTUnwrap(state.history.first)
+            XCTAssertEqual(state.history.count, 1)
+            XCTAssertNotEqual(replacement.id, original.id)
+            state.seedHistoryPlaybackForTesting(configuration: configuration, videoID: "a", position: 77, duration: 100)
+            await state.persistPlaybackProgress()
+            XCTAssertEqual(state.history.count, 2)
+            let removed = await state.deleteHistory(ids: [deleteReplacement ? replacement.id : original.id])
+            XCTAssertTrue(removed)
+            let expected = deleteReplacement ? original.id : replacement.id
+            XCTAssertEqual(state.history.map(\.id), [expected])
+            await state.persistPlaybackProgress()
+            let saved = try await environment.database.history()
+            XCTAssertEqual(saved.map(\.id), [expected])
+            XCTAssertEqual(saved.first?.position, deleteReplacement ? 77 : 24)
+        }
+    }
+
     func testDeletionSuppressesQueuedAndFutureWritesAcrossQualitySwitch() async throws {
         let (state, environment, configuration) = try fixture()
         state.seedHistoryPlaybackForTesting(configuration: configuration, position: 10, duration: 100)

@@ -1,11 +1,113 @@
 import Darwin
 import Foundation
 import OKVideoCore
+import OKVideoPersistence
 import XCTest
 @testable import OKVideoMac
 
+private actor StartupAccount: XtreamCredentialStoring, HTTPClient {
+    enum Status { case missing, offline, rejected, active, suspended }
+    var status: Status
+    private(set) var attempts = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    init(_ status: Status) { self.status = status }
+    func resume() {
+        status = .active
+        let pending = waiters
+        waiters = []
+        pending.forEach { $0.resume() }
+    }
+    func credentials(for providerID: UUID) async throws -> XtreamCredentials? {
+        status == .missing ? nil : XtreamCredentials(username: "fixture", password: "fixture")
+    }
+    func save(_ credentials: XtreamCredentials, for providerID: UUID) async throws { XCTFail("Unexpected save") }
+    func deleteCredentials(for providerID: UUID) async throws { XCTFail("Unexpected deletion") }
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "action" }) == true {
+            return .init(url: request.url, statusCode: 200, headers: [:], body: Data("[]".utf8))
+        }
+        attempts += 1
+        if status == .suspended { await withCheckedContinuation { waiters.append($0) } }
+        if status == .offline { throw URLError(.notConnectedToInternet) }
+        let body = status == .active ? #"{"user_info":{"auth":1,"status":"Active"}}"#
+            : #"{"user_info":{"auth":0,"status":"Disabled"}}"#
+        return .init(url: request.url, statusCode: 200, headers: [:], body: Data(body.utf8))
+    }
+}
+
 @MainActor
 final class AppStartupContextTests: XCTestCase {
+    private func accountFixture(_ account: StartupAccount) async throws -> (AppState, SQLiteStore, UUID) {
+        let environment = try AppEnvironment.live()
+        let db = environment.database
+        let id = UUID()
+        let config = try XtreamProviderConfiguration(providerID: id, displayName: "Synthetic",
+            serverBaseURL: XCTUnwrap(URL(string: "https://example.invalid")))
+        try await db.saveConfiguration(.init(id: id, name: "Synthetic", sourceKind: .xtream,
+            rawData: config.encoded(), isActive: true))
+        try await db.setSetting(.bool(true), forKey: "privacy.incognito")
+        try await db.setSetting(.integer(37), forKey: "history.retentionDays")
+        try await db.saveHistory(.init(configurationID: id, siteKey: config.siteKey, videoID: "1",
+            title: "Synthetic", position: 40), incognito: false)
+        return (AppState(environment: environment, xtreamHTTPClient: account, liveCredentialStore: account), db, id)
+    }
+
+    func testUnavailableAccountKeepsLocalStartupAndAllowsExplicitRetry() async throws {
+        for status in [StartupAccount.Status.offline, .missing, .rejected] {
+            let account = StartupAccount(status)
+            let (state, db, id) = try await accountFixture(account)
+            await state.start()
+            XCTAssertTrue(state.hasCompletedStartup)
+            XCTAssertTrue(state.incognitoMode)
+            XCTAssertEqual(state.historyRetentionDays, 37)
+            XCTAssertEqual(state.history.map(\.position), [40])
+            XCTAssertTrue(state.hasPlayerEventLoopForTesting)
+            XCTAssertFalse(state.isLoading)
+            XCTAssertFalse(state.isSwitchingConfiguration)
+            XCTAssertNil(state.activeConfiguration)
+            XCTAssertNotNil(state.homeLoadErrorMessage)
+            XCTAssertEqual(state.activeConfigurationRecord?.id, id)
+            await state.start()
+            let count = await account.attempts
+            XCTAssertEqual(count, status == .missing ? 0 : 1)
+            await account.resume()
+            await state.activateConfiguration(id)
+            XCTAssertNotNil(state.activeConfiguration)
+            XCTAssertNil(state.homeLoadErrorMessage)
+            XCTAssertTrue(state.hasPlayerEventLoopForTesting)
+            let rows = try await db.history()
+            XCTAssertEqual(rows.map(\.position), [40])
+            await state.shutdown()
+            XCTAssertFalse(state.hasPlayerEventLoopForTesting)
+        }
+    }
+
+    func testSwitchDuringSuspendedAuthenticationDoesNotReactivateOldSource() async throws {
+        let account = StartupAccount(.suspended)
+        let (state, db, _) = try await accountFixture(account)
+        let local = StoredConfiguration(name: "Local", sourceKind: .pasted,
+            rawData: Data(#"{"sites":[{"key":"fixture","name":"Fixture","type":1,"api":"https://example.invalid"}]}"#.utf8))
+        try await db.saveConfiguration(local)
+        let startup = Task { await state.start() }
+        for _ in 0..<500 {
+            if await account.attempts > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let count = await account.attempts
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(state.incognitoMode)
+        XCTAssertTrue(state.hasPlayerEventLoopForTesting)
+        XCTAssertFalse(state.isLoading)
+        await state.activateConfiguration(local.id)
+        await account.resume()
+        await startup.value
+        let active = try await db.activeConfiguration()
+        XCTAssertEqual(active?.id, local.id)
+        XCTAssertEqual(state.activeConfigurationRecord?.id, local.id)
+        XCTAssertEqual(state.activeConfiguration?.sites.first?.key, "fixture")
+        await state.shutdown()
+    }
+
     private func directories() throws -> AppDirectories {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OKVideoMac-StartupContext-\(UUID().uuidString)")

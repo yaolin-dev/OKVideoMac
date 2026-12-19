@@ -36,6 +36,26 @@ struct HomeView: View {
         if !state.hasCompletedStartup && state.activeConfiguration == nil {
             StartupContentPlaceholder()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if state.activeConfiguration == nil, let account = state.activeConfigurationRecord, account.sourceKind == .xtream {
+            VStack(spacing: 18) {
+                if state.isSwitchingConfiguration {
+                    ProgressView(L10n.string("common.loading", fallback: "Loading"))
+                } else {
+                    EmptyStateView(systemImage: "person.crop.circle.badge.exclamationmark",
+                        title: account.name,
+                        message: state.homeLoadErrorMessage ?? L10n.string("xtream.live.credentials-unavailable",
+                            fallback: "This provider is unavailable. Check its account credentials in Settings."))
+                    Button(L10n.string("common.retry", fallback: "Try Again")) {
+                        Task { await state.activateConfiguration(account.id) }
+                    }
+                }
+                Button {
+                    state.selectedSettingsPane = .configurations
+                    state.selectSection(.settings)
+                } label: {
+                    Label(L10n.string("home.open-provider-settings", fallback: "Open Video Provider Settings"), systemImage: "gearshape")
+                }
+            }
         } else if state.activeConfiguration == nil {
             VStack(spacing: 18) {
                 EmptyStateView(

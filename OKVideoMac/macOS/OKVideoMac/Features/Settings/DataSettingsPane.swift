@@ -203,7 +203,7 @@ struct DataSettingsPane: View {
                         color: .blue,
                         title: SettingsL10n.string("settings.backup.history.title", "Related Watch History"),
                         subtitle: SettingsL10n.string("settings.backup.history.detail", "Includes source, episode, playback position, and watch time"),
-                        value: SettingsL10n.string("settings.common.item-count", "%d items", AppState.historyRecords(records, for: state.activeConfigurationRecord?.id).count)
+                        value: SettingsL10n.string("settings.common.item-count", "%d items", state.backupHistoryCount(records))
                     )
                 }
                 SettingsDivider()

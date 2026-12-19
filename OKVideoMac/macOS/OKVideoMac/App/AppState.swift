@@ -5602,6 +5602,7 @@ final class AppState: ObservableObject {
     @Published private(set) var homeFailureDetails: String?
     @Published private(set) var homeLoadErrorIsLocalPluginCache = false
     @Published private(set) var hasCompletedStartup = false
+    private var startupInProgress = false
     private(set) var selectedCategoryID: String? {
         get { homeCategoryPublication.selectedCategoryID }
         set {
@@ -6561,7 +6562,7 @@ final class AppState: ObservableObject {
     private var historyRevision: UInt64 = 0
     private var lastHistoryPublishedAt = Date.distantPast
     private var suppressedHistorySessions = Set<UUID>()
-    private var historySessionRecordIDs: [UUID: Set<String>] = [:]
+    private var historySessionOwners: [HistoryRecord.ID: UUID] = [:]
     private var lastHistoryPersistenceErrorAt = Date.distantPast
     private var lastHistorySaveAt = Date.distantPast
     private var historyProgressCheckpoint = PlayerHistoryProgressCheckpoint()
@@ -6581,6 +6582,7 @@ final class AppState: ObservableObject {
     #if DEBUG || OKVIDEO_PERFORMANCE_TEST
     var playbackDiagnosticRecordsForTesting: [PlaybackDiagnostics.Record] { playbackDiagnostics.snapshot() }
     func startPlaybackEventsForTesting() { startPlayerEventLoop() }
+    var hasPlayerEventLoopForTesting: Bool { playerEventTask != nil }
     var longRecoveryObserveForTesting: (() async -> LongPlaybackFailure)?
     var longRecoveryLoadForTesting: ((LongPlaybackRecoveryAction, NodePlaybackRecoveryCheckpoint) async throws -> Void)?
     func seedLongRecoveryForTesting(provider: SiteProvider, record: StoredConfiguration, position: Double, paused: Bool = false) {
@@ -6855,40 +6857,39 @@ final class AppState: ObservableObject {
     }
 
     func start() async {
-        guard !hasCompletedStartup, let environment else { return }
+        guard !hasCompletedStartup, !startupInProgress, let environment else { return }
+        startupInProgress = true
+        defer {
+            startupInProgress = false
+            if !hasCompletedStartup {
+                isLoading = false
+                hasCompletedStartup = true
+            }
+        }
         startNodeRuntimeStatusMonitoring()
         startNodeProfileRevisionMonitoring()
         startManagedRuntimeStatusMonitoring()
         isLoading = true
-        defer {
-            isLoading = false
-            hasCompletedStartup = true
-        }
         do {
+            startPlayerEventLoop()
+            try await loadSettings()
             configurations = try await environment.database.configurations()
             liveSources = try await environment.database.liveSources()
             activeConfigurationRecord = try await environment.database.activeConfiguration()
-
-            // Restore the last valid configuration and home snapshot before
-            // performing any remote Node bundle work. This keeps startup
-            // useful offline and prevents a misleading "no configuration"
-            // screen while a remote script is downloading.
-            activeXtreamCredentials = try? await xtreamCredentials(
-                for: activeConfigurationRecord
-            )
-            try await validateXtreamAccountIfNeeded(
-                record: activeConfigurationRecord,
-                credentials: activeXtreamCredentials
-            )
-            try loadActiveConfigurationContent()
-            try await loadSettings()
-            await prepareActiveConfigurationHome(
-                reportLoadErrors: false,
-                loadBehavior: .none,
-                entryReason: .applicationRestore
-            )
             try await reloadUserData()
-            startPlayerEventLoop()
+
+            // Restore local catalogues before contacting a Node publisher. An
+            // Xtream account must still authenticate before exposing providers.
+            let account = activeConfigurationRecord.flatMap { $0.sourceKind == .xtream ? $0 : nil }
+            if account == nil {
+                try loadActiveConfigurationContent()
+                await loadSearchSiteScope()
+                await prepareActiveConfigurationHome(
+                    reportLoadErrors: false,
+                    loadBehavior: .none,
+                    entryReason: .applicationRestore
+                )
+            }
 
             // Restore the local browser and its theme before inspecting the
             // optional Android runtime or recovering its maintenance work.
@@ -6897,6 +6898,16 @@ final class AppState: ObservableObject {
             androidRuntimeModeSnapshot = await environment.androidRuntimeModeCoordinator.refresh()
             _ = try? await environment.androidRuntimeManager.refresh()
 
+            if let account {
+                // Keep settings and alternative configurations usable during
+                // a slow login. A later selection owns the activation token.
+                isLoading = false
+                hasCompletedStartup = true
+                guard !isShutdownRequested, !Task.isCancelled,
+                      activeConfigurationRecord == account, requestedConfigurationID == nil else { return }
+                await activateConfiguration(account.id)
+                return
+            }
             if let record = activeConfigurationRecord,
                let sourceURL = activeNodeRuntimeSourceURL {
                 scheduleNodeConfigurationPreparation(
@@ -7609,6 +7620,7 @@ final class AppState: ObservableObject {
             return
         }
         if activeConfigurationRecord?.id == id,
+           activeConfiguration != nil,
            requestedConfigurationID == nil {
             // Re-selecting the already active source is also an explicit
             // acknowledgement of any earlier failed switch attempt.
@@ -7642,6 +7654,7 @@ final class AppState: ObservableObject {
         token: ConfigurationActivationToken
     ) async {
         guard let environment else { return }
+        let restoringAccount = record.sourceKind == .xtream && activeConfigurationRecord == record && activeConfiguration == nil
         var didCommitConfiguration = false
         defer {
             if configurationActivationTracker.owns(token) {
@@ -7654,6 +7667,19 @@ final class AppState: ObservableObject {
         do {
             let prepared = try await prepareConfigurationActivation(record)
             try ensureConfigurationActivationIsCurrent(token)
+
+            if restoringAccount {
+                // The saved selection already belongs to this account. Do not
+                // rewrite it or change the user's selected Live TV source.
+                guard activeConfigurationRecord == record, !isShutdownRequested else { return }
+                activeXtreamCredentials = prepared.xtreamCredentials
+                try loadActiveConfigurationContent()
+                await loadSearchSiteScope()
+                try ensureConfigurationActivationIsCurrent(token)
+                configurationSwitchFeedback = .idle
+                await prepareActiveConfigurationHome(reportLoadErrors: false, entryReason: .applicationRestore)
+                return
+            }
 
             if prepared.record != record {
                 try await environment.database.saveConfiguration(prepared.record)
@@ -7730,6 +7756,10 @@ final class AppState: ObservableObject {
                 return
             }
             let presentation = userFacingError(for: error, title: L10n.string("configuration.switch.failed", fallback: "Configuration Switch Failed"))
+            if restoringAccount, activeConfigurationRecord == record {
+                activeXtreamCredentials = nil
+                homeLoadErrorMessage = presentation.message
+            }
             configurationSwitchFeedback = ConfigurationSwitchFeedbackPolicy.failure(
                 current: configurationSwitchFeedback,
                 token: token,
@@ -15676,7 +15706,7 @@ final class AppState: ObservableObject {
         updateEpisodeVideoEvidence(snapshot, requestID: requestID)
     }
 
-    func seedHistoryPlaybackForTesting(configuration: StoredConfiguration, videoID: String = "video", position: Double, duration: Double, line: PlaySource? = nil) {
+    func seedHistoryPlaybackForTesting(configuration: StoredConfiguration, videoID: String = "video", position: Double, duration: Double, line: PlaySource? = nil, replacing: HistoryRecord? = nil) {
         activeConfigurationRecord = configuration
         let source = line ?? PlaySource(name: "Line", episodes: [.init(name: "Episode 1", url: "https://example.invalid/movie.mp4")])
         let episode = source.episodes[0]
@@ -15685,6 +15715,7 @@ final class AppState: ObservableObject {
         activePlayerRequestID = request; playbackSessionID = request
         activePlayback = ActivePlaybackContext(configurationID: configuration.id, detail: detail, source: source, episode: episode,
             media: ResolvedMedia(url: URL(string: episode.url)!, headers: [:], siteKey: "fixture", sourceName: source.name, episodeName: episode.name), requestID: request)
+        activePlayback?.replacedHistoryRecord = replacing
         playerSnapshot = PlayerSnapshot(status: .playing, position: position, duration: duration)
         historyProgressCheckpoint.reset(owner: request)
         historyProgressCheckpoint.observe(playerSnapshot, owner: request)
@@ -17246,14 +17277,11 @@ final class AppState: ObservableObject {
         guard let database = environment?.database ?? liveReferenceStore, let configuration = activeConfigurationRecord else {
             throw AppError.configuration(L10n.string("configuration.import-enable-first", fallback: "Import and enable a video provider configuration first."))
         }
-        let allHistory = try await database.history()
-        let history = allHistory.filter {
-            $0.configurationID == configuration.id
-        }
+        let (history, playbackCompletionMarkers) = try await database.historyForBackup(
+            configurationID: configuration.id, since: historyExpirationDate
+        )
         let playbackSkipRules = try await database
             .playbackSkipRules(configurationID: configuration.id)
-        let playbackCompletionMarkers = try await database
-            .playbackCompletionMarkers(configurationID: configuration.id)
         let danmakuBindings = try await database
             .danmakuBindings(configurationID: configuration.id)
         let scopedFavorites = try await database.favorites().filter { $0.configurationID == configuration.id }
@@ -17472,14 +17500,11 @@ final class AppState: ObservableObject {
         guard let environment, let configuration = activeConfigurationRecord else {
             return nil
         }
-        let allHistory = try await environment.database.history()
-        let history = allHistory.filter {
-            $0.configurationID == configuration.id
-        }
+        let (history, playbackCompletionMarkers) = try await environment.database.historyForBackup(
+            configurationID: configuration.id, since: historyExpirationDate
+        )
         let playbackSkipRules = try await environment.database
             .playbackSkipRules(configurationID: configuration.id)
-        let playbackCompletionMarkers = try await environment.database
-            .playbackCompletionMarkers(configurationID: configuration.id)
         let danmakuBindings = try await environment.database
             .danmakuBindings(configurationID: configuration.id)
         let scopedFavorites = try await environment.database.favorites().filter { $0.configurationID == configuration.id }
@@ -17966,9 +17991,7 @@ final class AppState: ObservableObject {
     func deleteHistory(records: [HistoryRecord]) async -> Bool {
         guard let environment, !records.isEmpty else { return false }
         let ids = Set(records.map(\.id))
-        var sessions = Set(historySessionRecordIDs.compactMap { session, records in
-            records.isDisjoint(with: ids) ? nil : session
-        })
+        var sessions = Set(ids.compactMap { historySessionOwners[$0] })
         if let pending = pendingPlayback {
             let id = HistoryRecord(configurationID: pending.configurationID, siteKey: pending.detail.summary.siteKey,
                 videoID: pending.detail.summary.videoID, title: pending.detail.summary.title, sourceKey: pending.source.id).id
@@ -17984,12 +18007,15 @@ final class AppState: ObservableObject {
         if let requested = historyPlaybackRequestedItem, ids.contains(requested.id) {
             sessions.insert(playbackSessionID)
         }
-        let affectedIDs = ids.union(sessions.flatMap { historySessionRecordIDs[$0] ?? [] })
         do {
             // SQLite commits deletion, completion markers, and write suppression
             // together without an actor suspension inside the transaction.
-            try await environment.database.deleteWatchedHistory(records, suppressing: sessions)
+            let deleted = try await environment.database.deleteWatchedHistory(records, suppressing: sessions)
             suppressedHistorySessions.formUnion(sessions)
+            let affectedIDs = deleted.filter { id in
+                historySessionOwners[id].map { sessions.contains($0) } ?? true
+            }
+            for id in affectedIDs { historySessionOwners.removeValue(forKey: id) }
             historyRevision &+= 1
             history.removeAll { affectedIDs.contains($0.id) }
             historyPlaybackSessionCache.remove(affectedIDs)
@@ -21517,10 +21543,10 @@ final class AppState: ObservableObject {
     private func xtreamCredentials(
         for record: StoredConfiguration?
     ) async throws -> XtreamCredentials? {
-        guard let environment, let record, record.sourceKind == .xtream else {
+        guard let liveCredentialStore, let record, record.sourceKind == .xtream else {
             return nil
         }
-        return try await environment.xtreamCredentialStore.credentials(
+        return try await liveCredentialStore.credentials(
             for: record.id
         )
     }
@@ -21530,7 +21556,7 @@ final class AppState: ObservableObject {
         credentials: XtreamCredentials?
     ) async throws {
         guard let record, record.sourceKind == .xtream else { return }
-        guard let environment, let credentials else {
+        guard let httpClient = settingsXtreamHTTPClient, let credentials else {
             throw AppError.configuration(
                 L10n.string(
                     "xtream.live.credentials-unavailable",
@@ -21544,7 +21570,7 @@ final class AppState: ObservableObject {
                 serverURL: descriptor.serverBaseURL
             ),
             credentials: credentials,
-            httpClient: environment.xtreamHTTPClient,
+            httpClient: httpClient,
             userAgent: Self.xtreamUserAgent
         ).authenticate()
     }
@@ -22529,7 +22555,7 @@ final class AppState: ObservableObject {
                     provider = (try? XtreamSiteProvider(
                         configuration: activeXtreamConfiguration,
                         credentials: activeXtreamCredentials,
-                        httpClient: environment.xtreamHTTPClient,
+                        httpClient: settingsXtreamHTTPClient ?? environment.xtreamHTTPClient,
                         userAgent: Self.xtreamUserAgent,
                         movieSourceName: L10n.string(
                             "xtream.source.movie",
@@ -22776,46 +22802,44 @@ final class AppState: ObservableObject {
         )
     }
 
-    private func reloadUserData() async throws {
-        guard let environment else { return }
-        await refreshFavoritesPresentation()
-        let expirationDate = Calendar.current.date(
+    private var historyExpirationDate: Date {
+        Calendar.current.date(
             byAdding: .day,
             value: -historyRetentionDays,
             to: Date()
         ) ?? Date.distantPast
-        _ = try await environment.database.deleteHistory(
-            olderThan: expirationDate
-        )
+    }
+
+    private func reloadUserData() async throws {
+        guard let environment else { return }
+        await refreshFavoritesPresentation()
+        do {
+            try await environment.database.deleteHistory(olderThan: historyExpirationDate)
+        } catch {
+            // A corrupt marker should not stop the remaining local startup.
+            show(error, title: L10n.string("history.delete.failed", fallback: "Unable to Delete History"))
+        }
         try await reloadHistory()
     }
 
-    static func historyRecords(
-        _ records: [HistoryRecord],
-        for configurationID: UUID?
-    ) -> [HistoryRecord] {
-        guard let configurationID else { return [] }
-        // A point-on-demand configuration is the user's history source.
-        // Site keys remain part of each record's durable identity and replay
-        // target, but switching the selected homepage site must never hide
-        // history produced by sibling sites in the same configuration.
-        return records.filter { $0.configurationID == configurationID }
+    func backupHistoryCount(_ records: [HistoryRecord]) -> Int {
+        guard let configurationID = activeConfigurationRecord?.id else { return 0 }
+        let cutoff = historyExpirationDate
+        return records.reduce(into: 0) { count, record in
+            if record.configurationID == configurationID && record.watchedAt >= cutoff { count += 1 }
+        }
     }
 
     private func reloadHistory() async throws {
         guard let environment else { return }
-        let configurationID = activeConfigurationRecord?.id
-        let revision = historyRevision
-        let records = try await environment.database.history()
-        guard configurationID == activeConfigurationRecord?.id, revision == historyRevision else { return }
-        // Preserve the current live checkpoint when the periodic disk write is
-        // deliberately behind it. Deleted rows are protected by the revision.
-        var latest = Self.historyRecords(records, for: configurationID)
-        for item in history where item.configurationID == configurationID {
-            if let index = latest.firstIndex(where: { $0.id == item.id }),
-               latest[index].watchedAt < item.watchedAt { latest[index] = item }
+        guard let configurationID = activeConfigurationRecord?.id else {
+            history = []
+            return
         }
-        history = latest
+        let revision = historyRevision
+        let records = try await environment.database.history(configurationID: configurationID, merging: history)
+        guard configurationID == activeConfigurationRecord?.id, revision == historyRevision else { return }
+        history = records
     }
 
     /// Browser-level demand only. No visibility observers or card networking.
@@ -23537,12 +23561,12 @@ final class AppState: ObservableObject {
 
     private func loadSettings() async throws {
         guard let environment else { return }
-        epgPreferences = try await environment.database.epgPreferences()
         if let value = try await environment.database.setting(
             forKey: "privacy.incognito"
         ), case .bool(let enabled) = value {
             incognitoMode = enabled
         }
+        epgPreferences = try await environment.database.epgPreferences()
         if let value = try await environment.database.setting(
             forKey: "history.retentionDays"
         ) {
@@ -23597,7 +23621,6 @@ final class AppState: ObservableObject {
         ), let stored = CloudAccountStatusStore(setting: value) {
             cloudAccountStatusStore = stored
         }
-        await loadSearchSiteScope()
     }
 
     func loadNativeLiveReferences() async throws {
@@ -25248,8 +25271,13 @@ final class AppState: ObservableObject {
             replacedRecord: playback.replacedHistoryRecord,
             sessionID: playbackSessionID
         )
-        historySessionRecordIDs[write.sessionID, default: []].insert(write.record.id)
-        if let original = write.replacedRecord { historySessionRecordIDs[write.sessionID, default: []].insert(original.id) }
+        if !write.incognito {
+            historySessionOwners[write.record.id] = write.sessionID
+            if let original = write.replacedRecord, original.id != record.id,
+               !history.contains(where: { $0.id == original.id && $0.watchedAt > original.watchedAt }) {
+                historySessionOwners[original.id] = write.sessionID
+            }
+        }
         return write
     }
 
@@ -25264,7 +25292,7 @@ final class AppState: ObservableObject {
             history.insert(record, at: 0)
         }
         if let original = write.replacedRecord, original.id != record.id {
-            history.removeAll { $0.id == original.id }
+            history.removeAll { $0.id == original.id && $0.watchedAt <= original.watchedAt }
         }
         historyRevision &+= 1
         lastHistoryPublishedAt = Date()

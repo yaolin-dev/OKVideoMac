@@ -197,6 +197,11 @@ struct ConfigurationView: View {
                 }
                 .disabled(state.isLoading)
                 .help(L10n.string("configuration.activate", fallback: "Use This Provider"))
+            } else if record.sourceKind == .xtream && state.activeConfiguration == nil {
+                Button(L10n.string("common.retry", fallback: "Try Again")) {
+                    Task { await state.activateConfiguration(record.id) }
+                }
+                .disabled(state.isLoading || state.isSwitchingConfiguration)
             } else if record.sourceKind == .remote {
                 if state.refreshingConfigurationID == record.id {
                     ProgressView().controlSize(.small)
