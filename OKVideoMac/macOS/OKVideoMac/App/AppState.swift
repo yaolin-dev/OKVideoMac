@@ -6764,67 +6764,58 @@ final class AppState: ObservableObject {
         isLoading = true
         do {
             startPlayerEventLoop()
-            try await loadSettings()
-            liveSources = try await environment.database.liveSources()
-            configurations = try await environment.database.startupConfigurations(liveSources: liveSources)
-            activeConfigurationRecord = configurations.first(where: \.isActive)
-            try await reloadUserData()
+            let restoration = try await restoreLocalLibrary(environment.database)
+            guard !isShutdownRequested, !Task.isCancelled else { return }
 
-            // Restore local catalogues before contacting a Node publisher. An
-            // Xtream account must still authenticate before exposing providers.
-            let account = activeConfigurationRecord.flatMap { $0.sourceKind == .xtream ? $0 : nil }
-            if account == nil {
-                try loadActiveConfigurationContent()
-                await loadSearchSiteScope()
-                await prepareActiveConfigurationHome(
-                    reportLoadErrors: false,
-                    loadBehavior: .none,
-                    entryReason: .applicationRestore
-                )
-            }
-
-            // Restore the local browser and its theme before inspecting the
-            // optional Android runtime or recovering its maintenance work.
+            // The local browser and theme are ready before runtime maintenance.
             await recoverAndroidMaintenanceIfNeeded()
             guard !isShutdownRequested, !Task.isCancelled else { return }
             androidRuntimeModeSnapshot = await environment.androidRuntimeModeCoordinator.refresh()
             _ = try? await environment.androidRuntimeManager.refresh()
-
-            if let account {
-                // Keep settings and alternative configurations usable during
-                // a slow login. A later selection owns the activation token.
-                isLoading = false
-                hasCompletedStartup = true
-                guard !isShutdownRequested, !Task.isCancelled,
-                      activeConfigurationRecord == account, requestedConfigurationID == nil else { return }
-                await activateConfiguration(account.id)
-                return
-            }
-            if let record = activeConfigurationRecord,
-               let sourceURL = activeNodeRuntimeSourceURL {
-                scheduleNodeConfigurationPreparation(
-                    recordID: record.id,
-                    sourceURL: sourceURL
-                )
-                // The restore pass above already selected the site and
-                // published its cached home. Starting CatPaw must continue
-                // from that state, not run a second destructive preparation.
-                isHomeLoading = selectedSiteKey != nil
-                Task { @MainActor [weak self] in
-                    await self?.loadSelectedSiteHome(
-                        refreshConfigurationIfNeeded: false,
-                        reportErrors: false
-                    )
-                }
-            } else {
-                await prepareActiveConfigurationHome(
-                    reportLoadErrors: false,
-                    entryReason: .applicationRestore
-                )
-            }
+            await continueStartup(restoration)
         } catch {
             isHomeLoading = false
             show(error, title: L10n.string("app.startup.failed", fallback: "Startup Failed"))
+        }
+    }
+
+    private func restoreLocalLibrary(_ database: SQLiteStore) async throws -> AppStartupRestoration {
+        try await loadSettings()
+        let restoration = try await AppStartupRestoration.load(from: database)
+        guard !isShutdownRequested, !Task.isCancelled else { return restoration }
+        liveSources = restoration.liveSources
+        configurations = restoration.configurations
+        activeConfigurationRecord = restoration.active
+        try await reloadUserData()
+        // Never expose an account catalogue before authentication.
+        guard !restoration.requiresAuthentication, !isShutdownRequested, !Task.isCancelled else { return restoration }
+        try loadActiveConfigurationContent()
+        await loadSearchSiteScope()
+        await prepareActiveConfigurationHome(reportLoadErrors: false, loadBehavior: .none, entryReason: .applicationRestore)
+        return restoration
+    }
+
+    private func continueStartup(_ restoration: AppStartupRestoration) async {
+        guard !isShutdownRequested, !Task.isCancelled else { return }
+        switch restoration.continuation(current: activeConfigurationRecord,
+                                        requestedID: requestedConfigurationID,
+                                        nodeSourceURL: activeNodeRuntimeSourceURL) {
+        case .superseded:
+            return
+        case .authenticate(let id):
+            // Leave settings and switching usable while the account authenticates.
+            isLoading = false
+            hasCompletedStartup = true
+            await activateConfiguration(id)
+        case .resumeNode(let id, let url):
+            scheduleNodeConfigurationPreparation(recordID: id, sourceURL: url)
+            // Continue from the cached home, preserving the selected site.
+            isHomeLoading = selectedSiteKey != nil
+            Task { @MainActor [weak self] in
+                await self?.loadSelectedSiteHome(refreshConfigurationIfNeeded: false, reportErrors: false)
+            }
+        case .prepareHome:
+            await prepareActiveConfigurationHome(reportLoadErrors: false, entryReason: .applicationRestore)
         }
     }
 

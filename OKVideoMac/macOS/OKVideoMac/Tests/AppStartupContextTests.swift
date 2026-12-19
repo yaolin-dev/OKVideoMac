@@ -82,6 +82,25 @@ final class AppStartupContextTests: XCTestCase {
         }
     }
 
+    func testStartupRestorationOnlyContinuesForTheOriginalSelection() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/catalog"))
+        var record = StoredConfiguration(name: "Local", sourceKind: .remote, rawData: Data([1]), isActive: true)
+        let local = AppStartupRestoration(liveSources: [], configurations: [record])
+        XCTAssertFalse(local.requiresAuthentication)
+        XCTAssertEqual(local.continuation(current: record, requestedID: nil, nodeSourceURL: nil), .prepareHome)
+        XCTAssertEqual(local.continuation(current: record, requestedID: nil, nodeSourceURL: url), .resumeNode(record.id, url))
+        XCTAssertEqual(local.continuation(current: record, requestedID: UUID(), nodeSourceURL: url), .superseded)
+        record.sourceKind = .xtream
+        let login = AppStartupRestoration(liveSources: [], configurations: [record])
+        XCTAssertTrue(login.requiresAuthentication)
+        XCTAssertEqual(login.continuation(current: record, requestedID: nil, nodeSourceURL: url), .authenticate(record.id))
+        XCTAssertEqual(login.continuation(current: nil, requestedID: nil, nodeSourceURL: nil), .superseded)
+        record.rawData = Data([2])
+        XCTAssertEqual(login.continuation(current: record, requestedID: nil, nodeSourceURL: nil), .superseded)
+        let empty = AppStartupRestoration(liveSources: [], configurations: [])
+        XCTAssertEqual(empty.continuation(current: nil, requestedID: nil, nodeSourceURL: nil), .prepareHome)
+    }
+
     func testSwitchDuringSuspendedAuthenticationDoesNotReactivateOldSource() async throws {
         let account = StartupAccount(.suspended)
         let (state, db, _) = try await accountFixture(account)

@@ -2,6 +2,39 @@ import AppKit
 import Darwin
 import Foundation
 import OKVideoCore
+import OKVideoPersistence
+
+/// Local records can be restored without contacting any publisher. A remote
+/// continuation is valid only while this selection still owns the browser.
+struct AppStartupRestoration {
+    enum Continuation: Equatable {
+        case superseded
+        case authenticate(UUID)
+        case resumeNode(UUID, URL)
+        case prepareHome
+    }
+
+    let liveSources: [StoredLiveSource]
+    let configurations: [StoredConfiguration]
+    var active: StoredConfiguration? { configurations.first(where: \.isActive) }
+    var requiresAuthentication: Bool { active?.sourceKind == .xtream }
+
+    static func load(from database: SQLiteStore) async throws -> Self {
+        let sources = try await database.liveSources()
+        try Task.checkCancellation()
+        let records = try await database.startupConfigurations(liveSources: sources)
+        return Self(liveSources: sources, configurations: records)
+    }
+
+    func continuation(current: StoredConfiguration?, requestedID: UUID?, nodeSourceURL: URL?) -> Continuation {
+        guard requestedID == nil, current == active else { return .superseded }
+        if let current {
+            if requiresAuthentication { return .authenticate(current.id) }
+            if let nodeSourceURL { return .resumeNode(current.id, nodeSourceURL) }
+        }
+        return .prepareHome
+    }
+}
 
 /// Owns the existing business lease before any database/player initialization.
 /// AppEnvironment retains the same lease when the context is consumed.
