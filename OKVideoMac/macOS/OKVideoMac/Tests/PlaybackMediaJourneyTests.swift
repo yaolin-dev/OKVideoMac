@@ -9,6 +9,14 @@ import OKVideoPersistence
 /// Uses the real resolver, AppState, libmpv/render surface and isolated SQLite.
 /// Only the content provider and HTTP server are deterministic local fixtures.
 @MainActor final class PlaybackMediaJourneyTests: XCTestCase {
+    private lazy var visualRoot: URL = {
+        let base = ProcessInfo.processInfo.environment["OKVIDEO_SUBTITLE_VISUAL_OUTPUT"]
+            .map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let root = base.appendingPathComponent("journey-\(UUID())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        return root
+    }()
     private struct Surface: View {
         @ObservedObject var state: AppState
         var body: some View {
@@ -530,6 +538,7 @@ import OKVideoPersistence
             session.close()
             try await wait("Push receiver resolves and the real player decodes after web disposal") {
                 state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.4
+                    && state.playbackDiagnosticRecordsForTesting.last?.events.contains { $0.stage == .firstFrame } == true
             }
             XCTAssertEqual(state.selectedDetail?.summary.siteKey, "push_agent")
             let stages = try XCTUnwrap(state.playbackDiagnosticRecordsForTesting.last).events.map(\.stage)
@@ -544,7 +553,7 @@ import OKVideoPersistence
 
     func testCompactPlayerActualRenderPreviews() async throws {
         let (state, environment, window, base) = try await fixture()
-        let directory = URL(fileURLWithPath: "/private/tmp/OKVideoMac-Compact188-Visuals")
+        let directory = visualRoot.appendingPathComponent("compact")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
             let source = PlaySource(name: "演示线路", episodes: (1...3).map {
@@ -610,6 +619,57 @@ import OKVideoPersistence
             await cleanup(state, environment, window)
         } catch { await cleanup(state, environment, window); throw error }
     }
+    func testVisibleFramesAcrossSeeksAndSustainedPlayback() async throws {
+        func footprint() -> UInt64 {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+            let status = withUnsafeMutablePointer(to: &info) { p in
+                p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return status == KERN_SUCCESS ? info.phys_footprint : 0
+        }
+        let (state, environment, window, base) = try await fixture()
+        do {
+            let (detail, source) = content(base)
+            let seconds = min(180, max(10, Int(ProcessInfo.processInfo.environment["OKVIDEO_SOAK_SECONDS"] ?? "") ?? 75))
+            for round in 0..<6 {
+                await state.startPlayback(detail: detail, source: source, episode: source.episodes[round % 3])
+                func events() -> [PlaybackDiagnostics.Event] { state.playbackDiagnosticRecordsForTesting.last?.events ?? [] }
+                try await wait("Visible frame and separate playback evidence") {
+                    let stages = events().map(\.stage)
+                    return [.fileLoaded, .playbackStarted, .timelineAdvanced, .firstFrame].allSatisfy(stages.contains)
+                }
+                let frame = try XCTUnwrap(events().first { $0.stage == .firstFrame })
+                for (index, target) in [22.0, 70.0, 14.0].enumerated() {
+                    await state.seek(to: target)
+                    try await wait("Confirmed seek followed by a visible frame") {
+                        events().compactMap(\.seekMilliseconds).count == index + 1 && !state.playerSnapshot.isSeeking
+                    }
+                    XCTAssertEqual(state.playerSnapshot.position, target, accuracy: 3)
+                }
+                if round == 5 {
+                    window.orderOut(nil)
+                    try await wait("Occluded surface consumes frame without presenting") {
+                        events().contains { $0.stage == .hiddenVideoFrame }
+                    }
+                    window.makeKeyAndOrderFront(nil)
+                    let before = state.playerSnapshot.position
+                    try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                    XCTAssertGreaterThan(state.playerSnapshot.position - before, Double(seconds) * 0.85)
+                    XCTAssertEqual(events().filter { $0.stage == .firstFrame }.count, 1)
+                }
+                let seeks = events().compactMap(\.seekMilliseconds)
+                let drops = await state.embeddedPlayer?.diagnosticPropertyForTesting("frame-drop-count")
+                await state.closePlayer()
+                XCTAssertNil(state.embeddedPlayer)
+                print("FrameSample round=\(round) frame=\(frame.elapsedMilliseconds) seek=\(seeks) drops=\(drops ?? "unknown") footprint=\(footprint())")
+            }
+            await cleanup(state, environment, window)
+        } catch { await cleanup(state, environment, window); throw error }
+    }
+
     func testPlaySeekPauseCloseResumeAndNextEpisode() async throws {
         let (state, environment, window, base) = try await fixture()
         do {
@@ -663,6 +723,15 @@ import OKVideoPersistence
                 videoID: "mixed-quality", title: "混合画质分集验证", categoryName: "嘟嘟"), playSources: [source])
             let byNumber = Dictionary(uniqueKeysWithValues: zip(MixedSeasonProviderFixture.order, values))
             let host = try XCTUnwrap(window.contentView)
+            // The native start signal may precede the new duration, episode
+            // controls and first visible frame. A seek to zero cannot test EOF.
+            func ready(_ number: Int) -> Bool {
+                guard state.currentPlayerEpisodeID == byNumber[number]?.id,
+                      state.hasCurrentPlaybackStarted, !state.isPlayerEpisodeListPreparing,
+                      state.playerSnapshot.duration > 30, state.playerSnapshot.position > 0.1,
+                      let trace = state.playbackDiagnosticRecordsForTesting.last else { return false }
+                return trace.events.contains { $0.requestID == trace.currentRequestID && $0.stage == .firstFrame }
+            }
             func click(_ name: String) async throws {
                 if name.hasPrefix("transport-") { try await revealForPointerInteraction(window) }
                 let probe = try XCTUnwrap(BrowserKeyboardView.descendants(of: host)
@@ -679,7 +748,7 @@ import OKVideoPersistence
             }
             for number in [8, 10, 11, 12, 21, 23, 25, 27, 29, 31] {
                 await state.startPlayback(detail: detail, source: source, episode: byNumber[number]!)
-                try await wait("E\(number) decodes") { state.hasCurrentPlaybackStarted && state.playerSnapshot.position > 0.2 && !state.isPlayerEpisodeListPreparing }
+                try await wait("E\(number) decodes") { ready(number) && state.playerSnapshot.position > 0.2 }
                 XCTAssertEqual(state.playerPanelEpisodePresentations.compactMap(\.episodeNumber), Array(1...37))
                 XCTAssertEqual(PlayerEpisodePagePolicy.pages(state.playerPanelEpisodePresentations).count, 1)
                 XCTAssertTrue(state.hasNextEpisode)
@@ -689,10 +758,10 @@ import OKVideoPersistence
                 let history = try await environment.database.history()
                 XCTAssertTrue(history.contains { $0.episodeName == byNumber[number]!.name && $0.position >= 11 })
                 await state.startPlayback(detail: detail, source: source, episode: byNumber[number]!)
-                try await wait("E\(number) resumes preserved progress") { state.hasCurrentPlaybackStarted && state.playerSnapshot.position >= 11 }
+                try await wait("E\(number) resumes preserved progress") { ready(number) && state.playerSnapshot.position >= 11 }
                 try await click("transport-next")
                 try await wait("Native next reaches E\(number + 1)") {
-                    state.currentPlayerEpisodeID == byNumber[number + 1]!.id && state.hasCurrentPlaybackStarted
+                    ready(number + 1)
                 }
                 if [8, 12].contains(number) {
                     // The first decoded frame can arrive before the async
@@ -704,13 +773,13 @@ import OKVideoPersistence
                 }
                 try await click("transport-previous")
                 try await wait("Native previous returns to E\(number)") {
-                    state.currentPlayerEpisodeID == byNumber[number]!.id && state.hasCurrentPlaybackStarted
+                    ready(number)
                 }
                 await state.setAutoPlayNextEpisode(true)
                 let duration = try XCTUnwrap(state.playerSnapshot.duration)
                 await state.seek(to: duration)
                 try await wait("Autoplay reaches E\(number + 1)", seconds: 20) {
-                    state.currentPlayerEpisodeID == byNumber[number + 1]!.id && state.hasCurrentPlaybackStarted
+                    ready(number + 1)
                 }
                 // Capture the real production episode picker after continuation.
                 try await click("utility-episodes")
@@ -719,7 +788,7 @@ import OKVideoPersistence
                 let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-                let output = URL(fileURLWithPath: "/private/tmp/OKVideoMac-Episode190-Visuals")
+                let output = visualRoot.appendingPathComponent("episodes")
                 try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
                 try data.write(to: output.appendingPathComponent("episode-\(number + 1)-sorted.png"))
                 let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
@@ -740,7 +809,12 @@ import OKVideoPersistence
             var request = URLRequest(url: URL(string: base + "/control/recover")!); request.httpMethod = "POST"
             _ = try await URLSession.shared.data(for: request)
             await state.retryCurrentPlayback()
-            try await wait("Retry reaches a decoded frame") { state.hasCurrentPlaybackStarted }
+            try await wait("Retry starts and submits a visible frame for the new request") {
+                guard state.hasCurrentPlaybackStarted,
+                      let trace = state.playbackDiagnosticRecordsForTesting.last else { return false }
+                let stages = trace.events.filter { $0.requestID == trace.currentRequestID }.map(\.stage)
+                return stages.contains(.playbackStarted) && stages.contains(.firstFrame)
+            }
             let retryTrace = try XCTUnwrap(state.playbackDiagnosticRecordsForTesting.last)
             XCTAssertTrue(retryTrace.events.contains { $0.stage == .failed })
             XCTAssertTrue(retryTrace.events.contains { $0.stage == .retry && $0.retry == .user })
@@ -825,7 +899,7 @@ import OKVideoPersistence
                     let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                     let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
                     attachment.name = "live-controls-left"; attachment.lifetime = .keepAlways; add(attachment)
-                    try png.write(to: URL(fileURLWithPath: "/private/tmp/OKVideoMac-live-controls-left.png"))
+                    try png.write(to: visualRoot.appendingPathComponent("live-controls.png"))
                 }
             }
             let control = try XCTUnwrap(button())
@@ -865,7 +939,7 @@ import OKVideoPersistence
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: rect))
         host.cacheDisplay(in: rect, to: bitmap)
         let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-        let folder = URL(fileURLWithPath: "/private/tmp/seek165-timeline-frames", isDirectory: true)
+        let folder = visualRoot.appendingPathComponent("timeline", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try data.write(to: folder.appendingPathComponent(name + ".png"))
         var blueMaxX: Int?
@@ -968,7 +1042,7 @@ import OKVideoPersistence
                     XCTAssertEqual(state.playerSnapshot.position, decodedTarget, accuracy: 0.35)
                     let player = try XCTUnwrap(state.embeddedPlayer)
                     let frameTime = state.playerSnapshot.position
-                    let screenshot = URL(fileURLWithPath: "/private/tmp/seek165-format\(index)-\(Int(fraction * 100)).png")
+                    let screenshot = visualRoot.appendingPathComponent("format\(index)-\(Int(fraction * 100)).png")
                     try await player.screenshot(to: screenshot)
                     let fixtures = try XCTUnwrap(ProcessInfo.processInfo.environment["OKVIDEO_JOURNEY_FIXTURES"])
                     let reference = URL(fileURLWithPath: fixtures).appendingPathComponent(index == 2 ? "seek/manifest-stream0.mp4" : "legacy.mp4")

@@ -6,7 +6,8 @@ import OKVideoCore
 @MainActor final class PlaybackDiagnostics {
     enum Stage: String, Codable {
         case requested, resolving, resolved, authorization, loading, fileLoaded
-        case firstFrame, retry, failed, paused, resumed, closed, superseded
+        case playbackStarted, timelineAdvanced, audioOnly, hiddenVideoFrame, firstFrame, firstFrameAfterSeek
+        case retry, failed, paused, resumed, closed, superseded
     }
     enum Failure: String, Codable {
         case timeout, network, authorization, provider, decoding, database, player, cancelled, unknown
@@ -42,6 +43,7 @@ import OKVideoCore
         let requestID: UUID
         let elapsedMilliseconds: Int
         let stageMilliseconds: Int
+        let seekMilliseconds: Int?
         let failure: Failure?
         let retry: Retry?
     }
@@ -97,14 +99,28 @@ import OKVideoCore
         if paused { record(requestID: requestID, stage: .paused) }
         else if previous == true { record(requestID: requestID, stage: .resumed) }
     }
-    func record(requestID: UUID, stage: Stage, failure: Failure? = nil, retry: Retry? = nil) {
+    func observe(_ milestone: PlayerMilestone, requestID: UUID) {
+        switch milestone {
+        case .timelineAdvanced: record(requestID: requestID, stage: .timelineAdvanced)
+        case .audioOnly: record(requestID: requestID, stage: .audioOnly)
+        case .hiddenVideoFrame: record(requestID: requestID, stage: .hiddenVideoFrame)
+        case .firstVisibleVideoFrame: record(requestID: requestID, stage: .firstFrame)
+        case .firstFrameAfterSeek(let elapsed):
+            record(requestID: requestID, stage: .firstFrameAfterSeek, seekMilliseconds: elapsed)
+        }
+    }
+
+    func record(requestID: UUID, stage: Stage, failure: Failure? = nil, retry: Retry? = nil,
+                seekMilliseconds: Int? = nil) {
         guard let index = traces.lastIndex(where: { $0.record.currentRequestID == requestID && !$0.record.finished }) else { return }
         let time = clock()
         if let last = traces[index].record.events.last,
-           last.requestID == requestID, last.stage == stage, last.failure == failure, last.retry == retry { return }
+           stage != .firstFrameAfterSeek, last.requestID == requestID, last.stage == stage,
+           last.failure == failure, last.retry == retry { return }
         let event = Event(stage: stage, requestID: requestID,
             elapsedMilliseconds: milliseconds(time - traces[index].started),
-            stageMilliseconds: milliseconds(time - traces[index].previous), failure: failure, retry: retry)
+            stageMilliseconds: milliseconds(time - traces[index].previous), seekMilliseconds: seekMilliseconds,
+            failure: failure, retry: retry)
         traces[index].previous = time
         traces[index].record.events.append(event)
         if traces[index].record.events.count > maximumEvents {

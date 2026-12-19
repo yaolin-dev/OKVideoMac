@@ -3,6 +3,51 @@ import OKVideoCore
 @testable import OKVideoMac
 
 @MainActor final class PlaybackDiagnosticsTests: XCTestCase {
+    func testTimelineAndHiddenFramesDoNotClaimAVisibleFrame() throws {
+        let observer = PlaybackFrameObserver()
+        let id = UUID()
+        let trace = PlaybackDiagnostics()
+        trace.begin(sessionID: id, requestID: id, kind: .onDemand)
+        observer.reset(id)
+        trace.record(requestID: id, stage: .playbackStarted)
+        trace.observe(.timelineAdvanced, requestID: id)
+        trace.observe(.audioOnly, requestID: id)
+        XCTAssertNil(observer.frameGeneration())
+        XCTAssertFalse(trace.snapshot()[0].events.contains { $0.stage == .firstFrame })
+        observer.setVideo(true)
+        let generation = try XCTUnwrap(observer.frameGeneration())
+        XCTAssertEqual(observer.consume(generation, presented: false), [.milestone(.hiddenVideoFrame, requestID: id)])
+        XCTAssertEqual(observer.consume(generation, presented: true), [.milestone(.firstVisibleVideoFrame, requestID: id)])
+        XCTAssertTrue(observer.consume(generation, presented: true).isEmpty)
+        observer.reset(UUID())
+        observer.setVideo(true)
+        XCTAssertTrue(observer.consume(generation, presented: true).isEmpty)
+    }
+
+    func testSeekFrameRequiresNewUpdateAfterMatchingConfirmation() throws {
+        let observer = PlaybackFrameObserver()
+        let owner = UUID(), old = UUID(), next = UUID()
+        observer.reset(owner)
+        observer.setVideo(true)
+        let stale = try XCTUnwrap(observer.frameGeneration())
+        _ = observer.consume(stale, presented: true)
+        observer.beginSeek(old, now: 1)
+        observer.beginSeek(next, now: 2)
+        observer.confirmSeek(old)
+        XCTAssertNil(observer.frameGeneration())
+        observer.confirmSeek(next)
+        XCTAssertTrue(observer.consume(stale, presented: true).isEmpty)
+        let generation = try XCTUnwrap(observer.frameGeneration())
+        _ = observer.consume(generation, presented: false)
+        XCTAssertEqual(observer.consume(generation, presented: true, now: 2.125),
+                       [.milestone(.firstFrameAfterSeek(milliseconds: 125), requestID: owner)])
+        XCTAssertTrue(observer.consume(generation, presented: true).isEmpty)
+        let trace = PlaybackDiagnostics()
+        trace.begin(sessionID: owner, requestID: owner, kind: .onDemand)
+        for ms in [125, 105] { trace.observe(.firstFrameAfterSeek(milliseconds: ms), requestID: owner) }
+        XCTAssertEqual(trace.snapshot()[0].events.compactMap(\.seekMilliseconds), [125, 105])
+    }
+
     func testNativePauseConfirmationIsIndependentAndRetiredRequestsCannotChangeIt() {
         let trace = PlaybackDiagnostics(), request = UUID(), replacement = UUID()
         trace.begin(sessionID: request, requestID: request, kind: .live)

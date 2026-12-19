@@ -597,6 +597,79 @@ final class PlayerPlaybackStartSignal {
     }
 }
 
+/// Render callbacks and native events run on different queues. A frame update
+/// belongs to the file and confirmed seek that owned it when it was received.
+final class PlaybackFrameObserver {
+    private let lock = NSLock()
+    private var owner: UUID?
+    private var generation: UInt64 = 0
+    private var visible = false
+    private var hidden = false
+    private var hasVideo = false
+    private var seek: (id: UUID, start: TimeInterval, confirmed: Bool)?
+
+    func reset(_ request: UUID? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        owner = request
+        generation &+= 1
+        visible = false
+        hidden = false
+        hasVideo = false
+        seek = nil
+    }
+
+    func setVideo(_ present: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if hasVideo != present { generation &+= 1 }
+        hasVideo = present
+    }
+
+    func beginSeek(_ id: UUID, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        seek = (id, now, false)
+    }
+
+    func confirmSeek(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if seek?.id == id { seek?.confirmed = true }
+    }
+
+    func frameGeneration() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard owner != nil, hasVideo, seek?.confirmed != false,
+              !visible || !hidden || seek != nil else { return nil }
+        return generation
+    }
+
+    func consume(_ ticket: UInt64, presented: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [PlayerEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let owner, hasVideo, generation == ticket else { return [] }
+        if !presented {
+            guard !hidden else { return [] }
+            hidden = true
+            return [.milestone(.hiddenVideoFrame, requestID: owner)]
+        }
+        var events: [PlayerEvent] = []
+        if !visible {
+            visible = true
+            events.append(.milestone(.firstVisibleVideoFrame, requestID: owner))
+        }
+        if let seek, seek.confirmed {
+            let elapsed = Int(max(0, now - seek.start) * 1000)
+            events.append(.milestone(.firstFrameAfterSeek(milliseconds: elapsed), requestID: owner))
+            self.seek = nil
+        }
+        return events
+    }
+}
+
 enum PlayerSeekCompletionPolicy {
     static func recordTimelinePosition(_ position: TimeInterval, now: TimeInterval, snapshot: inout PlayerSnapshot) {
         // A native time event at a failed seek can report the file duration.
@@ -1153,6 +1226,8 @@ final class MPVPlayerClient: PlayerClient {
     private let queueValue: UInt8 = 1
     private let lifecycleLock = NSLock()
     private let playbackStartSignal = PlayerPlaybackStartSignal()
+    private let frameObserver = PlaybackFrameObserver()
+    private var didReportTimeline = false
     private let continuation: AsyncStream<PlayerEvent>.Continuation
     private var client: OpaquePointer?
     private var mediaInfoVisible = false
@@ -1479,6 +1554,8 @@ final class MPVPlayerClient: PlayerClient {
                     self.didEmitEndedForCurrentMedia = false
                     self.didEmitFileLoadedForCurrentMedia = false
                     self.startupTimelinePosition = nil
+                    self.didReportTimeline = false
+                    self.frameObserver.reset()
                     self.diagnosticsGeneration = UUID()
                     self.playbackStartSignal.reset(requestID: requestID, requiresTimelineProgress: media.transportProfile == .tvBox)
                     self.snapshot.nativeFailureCode = nil
@@ -1614,6 +1691,7 @@ final class MPVPlayerClient: PlayerClient {
 
     func stop() async {
         playbackStartSignal.cancel()
+        frameObserver.reset()
         byteSources.cancelAll()
         PlayerExperimentLogger.lifecycle(
             "stop begin",
@@ -1719,6 +1797,7 @@ final class MPVPlayerClient: PlayerClient {
             )
             self.completedUserSeekGeneration = nil
             self.seekActivityOwner.begin(request: requestGeneration, seek: seekGeneration, superseding: superseded)
+            self.frameObserver.beginSeek(transactionID)
             self.byteSources.beginSeek(self.byteSourceURL, generation: seekGeneration)
             self.emitSnapshot()
             do {
@@ -2079,6 +2158,7 @@ final class MPVPlayerClient: PlayerClient {
 
     func shutdown() async {
         playbackStartSignal.cancel()
+        frameObserver.reset()
         byteSources.cancelAll()
         guard beginShutdown() else {
             await waitForShutdownCompletion()
@@ -2189,6 +2269,13 @@ final class MPVPlayerClient: PlayerClient {
             ),
             operation: L10n.string("player.operation.render-frame", fallback: "Render video frame")
         )
+    }
+
+    func pendingVideoGeneration() -> UInt64? { frameObserver.frameGeneration() }
+
+    func observeVideoUpdate(_ generation: UInt64?, presented: Bool) {
+        guard let generation else { return }
+        for event in frameObserver.consume(generation, presented: presented) { continuation.yield(event) }
     }
 
     func reportSwap(_ renderContext: OpaquePointer) {
@@ -2450,6 +2537,9 @@ final class MPVPlayerClient: PlayerClient {
         let swapsAxes = rotation % 180 != 0 && rotation % 90 == 0
         snapshot.videoWidth = swapsAxes ? height : width
         snapshot.videoHeight = swapsAxes ? width : height
+        frameObserver.setVideo(width > 0 && height > 0 &&
+            propertyString("current-tracks/video/albumart", client: client) != "yes" &&
+            propertyString("current-tracks/video/image", client: client) != "yes")
     }
 
     private func refreshMediaInfo(client: OpaquePointer) {
@@ -2874,6 +2964,12 @@ final class MPVPlayerClient: PlayerClient {
                 }
                 completeLoad(.success(()))
                 continuation.yield(.fileLoaded(requestID: currentRequestID))
+                frameObserver.reset(currentRequestID)
+                refreshDisplayDimensions(client: client)
+                if let id = currentRequestID, propertyString("aid", client: client) != "no",
+                   propertyString("vid", client: client) == "no" {
+                    continuation.yield(.milestone(.audioOnly, requestID: id))
+                }
             }
         case NativeEvent.endFile:
             if isReplacingMedia {
@@ -3167,6 +3263,7 @@ final class MPVPlayerClient: PlayerClient {
         snapshot.seekTarget = nil
         snapshot.isPausedForCache = false
         completedUserSeekGeneration = generation
+        if let id = snapshot.seekTransaction?.id { frameObserver.confirmSeek(id) }
         snapshot.status = propertyString("pause", client: client) == "yes" ? .paused : .playing
         logSeekObservation(phase: "seek_position_confirmed")
     }
@@ -3207,6 +3304,11 @@ final class MPVPlayerClient: PlayerClient {
                 logSeekReadState(phase: "confirmed_progress")
             }
             if let previous = startupTimelinePosition {
+                if !didReportTimeline, abs(position - previous) >= 0.05, !snapshot.isSeeking,
+                   !snapshot.isPausedForCache, let id = currentRequestID {
+                    didReportTimeline = true
+                    continuation.yield(.milestone(.timelineAdvanced, requestID: id))
+                }
                 if abs(position - previous) >= 0.05,
                    !snapshot.isSeeking, !snapshot.isPausedForCache,
                    let requestID = playbackStartSignal

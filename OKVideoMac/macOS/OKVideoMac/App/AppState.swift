@@ -23957,6 +23957,9 @@ final class AppState: ObservableObject {
                             reason: .mediaReleased
                         )
                     }
+                case .milestone(let milestone, let requestID):
+                    guard requestID == self.activePlayerRequestID else { continue }
+                    self.playbackDiagnostics.observe(milestone, requestID: requestID)
                 case .playbackStarted(let requestID):
                     guard PlaybackRequestOwnershipPolicy.accepts(
                         requestID: requestID,
@@ -23965,7 +23968,7 @@ final class AppState: ObservableObject {
                         continue
                     }
                     self.hasCurrentPlaybackStarted = true
-                    self.playbackDiagnostics.record(requestID: requestID, stage: .firstFrame)
+                    self.playbackDiagnostics.record(requestID: requestID, stage: .playbackStarted)
                     _ = self.completePlaybackStartupGate(
                         requestID: requestID
                     )

@@ -604,6 +604,7 @@ final class MPVOpenGLView: NSOpenGLView {
     private var isSurfaceReady = false
     var isReadyForPictureInPicture: Bool { isSurfaceReady && !isTornDown }
     private var hasPendingRenderFrame = false
+    private var pendingVideoGeneration: UInt64?
     private var geometryRevision: UInt64 = 0
     private var synchronizedGeometryRevision: UInt64?
     private var presentedGeometryRevision: UInt64?
@@ -928,6 +929,8 @@ final class MPVOpenGLView: NSOpenGLView {
             let rendered = ProcessInfo.processInfo.systemUptime
 #endif
             openGLContext.flushBuffer()
+            player.observeVideoUpdate(pendingVideoGeneration, presented: true)
+            pendingVideoGeneration = nil
 #if DEBUG || OKVIDEO_PERFORMANCE_TEST
             lastPresentedPixelSizeForTesting = NSSize(width: Int(framebufferSize.width), height: Int(framebufferSize.height))
             if collectRenderTimingsForTesting {
@@ -958,7 +961,10 @@ final class MPVOpenGLView: NSOpenGLView {
 #if DEBUG || OKVIDEO_PERFORMANCE_TEST
         renderUpdatesForTesting += 1
 #endif
-        if flags & mpvRenderUpdateFrame != 0 { hasPendingRenderFrame = true }
+        if flags & mpvRenderUpdateFrame != 0 {
+            hasPendingRenderFrame = true
+            pendingVideoGeneration = player.pendingVideoGeneration()
+        }
         guard hasPendingRenderFrame || presentedGeometryRevision != geometryRevision else { return }
         if canPresent {
             needsDisplay = true
@@ -968,6 +974,8 @@ final class MPVOpenGLView: NSOpenGLView {
             // or miniaturized playback cannot block the mpv core.
             do {
                 try player.skipRender(renderContext)
+                player.observeVideoUpdate(pendingVideoGeneration, presented: false)
+                pendingVideoGeneration = nil
                 hasPendingRenderFrame = false
 #if DEBUG || OKVIDEO_PERFORMANCE_TEST
                 skippedFramesForTesting += 1

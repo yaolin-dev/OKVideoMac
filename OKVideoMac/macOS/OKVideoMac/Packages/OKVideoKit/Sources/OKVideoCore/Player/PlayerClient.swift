@@ -152,6 +152,11 @@ public enum PlaybackEndOrigin: Equatable, Sendable {
     }
 }
 
+public enum PlayerMilestone: Equatable, Sendable {
+    case timelineAdvanced, audioOnly, hiddenVideoFrame, firstVisibleVideoFrame
+    case firstFrameAfterSeek(milliseconds: Int)
+}
+
 public enum PlayerEvent: Equatable, Sendable {
     case snapshot(PlayerSnapshot, requestID: UUID?)
     case fileLoaded(requestID: UUID?)
@@ -159,6 +164,7 @@ public enum PlayerEvent: Equatable, Sendable {
     /// identified media instance (replace, stop, failure, or shutdown).
     case mediaReleased(requestID: UUID?)
     case playbackStarted(requestID: UUID?)
+    case milestone(PlayerMilestone, requestID: UUID)
     case ended(requestID: UUID?, origin: PlaybackEndOrigin)
     case error(String, requestID: UUID?)
 }
