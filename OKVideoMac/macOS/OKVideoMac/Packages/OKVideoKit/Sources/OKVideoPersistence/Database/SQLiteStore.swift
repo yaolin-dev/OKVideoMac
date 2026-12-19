@@ -1090,6 +1090,8 @@ public actor SQLiteStore:
 
     private func readHistory(configurationID: UUID?) throws -> [HistoryRecord] {
         var values: [HistoryRecord] = []
+        // The original full read scanned history_watched_at backwards. Its
+        // descending rowid tie-break must also hold on the scoped index.
         let scope = configurationID == nil ? "" : "WHERE configuration_id = ?"
         let bindings: [SQLiteBinding] = configurationID.map { [.text($0.uuidString.lowercased())] } ?? []
         try connection.query(
@@ -1100,7 +1102,7 @@ public actor SQLiteStore:
                    position, duration, watched_at, playback_reference
             FROM history
             \(scope)
-            ORDER BY watched_at DESC
+            ORDER BY watched_at DESC, rowid DESC
             """,
             bindings: bindings
         ) { statement in

@@ -1188,6 +1188,21 @@ final class SQLiteStoreTests: XCTestCase {
         XCTAssertEqual(decoded.replayHeaders["User-Agent"], "Fixture")
     }
 
+    func testScopedHistoryPreservesFullReadOrderForEqualTimestampsAfterReopen() async throws {
+        let store = try makeStore()
+        let config = UUID()
+        let watched = Date(timeIntervalSince1970: 100)
+        for (index, owner) in [config, UUID(), config, config].enumerated() {
+            try await store.saveHistory(HistoryRecord(configurationID: owner, siteKey: "site",
+                videoID: "item-\(index)", title: "Test", watchedAt: watched), incognito: false)
+        }
+        let reopened = try SQLiteStore(databaseURL: await store.databaseURL)
+        let all = try await reopened.history().filter { $0.configurationID == config }
+        let scoped = try await reopened.history(configurationID: config)
+        XCTAssertEqual(all.map(\.videoID), ["item-3", "item-2", "item-0"])
+        XCTAssertEqual(scoped, all)
+    }
+
     func testScopedHistoryMergesOnlyNewerLiveRowsWithoutReorderingOrResurrecting() async throws {
         let store = try makeStore()
         let id = UUID(), other = UUID()
