@@ -15,7 +15,7 @@ final class AppStartupController: ObservableObject {
     let session: AppLaunchSession
     let store: ReportStore?
     let diagnostics: CrashUploadController
-    private let bootstrap: () -> AppState
+    private let bootstrap: @MainActor () async -> AppState
     private var hasStarted = false
     private var bootstrapTask: Task<Void, Never>?
     private var fileOpenTask: Task<Void, Never>?
@@ -26,11 +26,11 @@ final class AppStartupController: ObservableObject {
     var canRunBusinessEvents: Bool { phase == .ready }
 
     init(session: AppLaunchSession, store: ReportStore? = nil,
-         bootstrap: (() -> AppState)? = nil) {
+         bootstrap: (@MainActor () async -> AppState)? = nil) {
         self.session = session
         self.store = store ?? session.crashManager?.store
         self.diagnostics = store.map { CrashUploadController(store: $0, configuration: nil) } ?? session.diagnostics
-        self.bootstrap = bootstrap ?? { session.bootstrapBusiness() }
+        self.bootstrap = bootstrap ?? { await session.bootstrapBusiness() }
         if case .failure = session.startup { phase = .failed }
         else { phase = ((try? self.store?.needsRecoveryPrompt()) ?? false) ? .recovery : .starting }
         diagnostics.start()
@@ -50,7 +50,8 @@ final class AppStartupController: ObservableObject {
 #endif
             guard let self, !Task.isCancelled, self.phase == .starting, !self.hasStarted else { return }
             self.hasStarted = true
-            let business = self.bootstrap()
+            let business = await self.bootstrap()
+            guard !Task.isCancelled, self.phase == .starting else { return }
             self.business = business
             self.phase = .ready
             self.bootstrapTask = nil

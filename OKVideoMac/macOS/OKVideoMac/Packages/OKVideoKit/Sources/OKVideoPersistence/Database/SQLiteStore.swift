@@ -15,10 +15,16 @@ public actor SQLiteStore:
     // Only an actual relink can change the key between selection and deletion.
     private var historyRelinks: [UUID: (original: HistoryRecord, replacement: HistoryRecord)] = [:]
     private let connection: SQLiteConnection
+    var markerIndex: CompletionMarkerIndex?
+
+    func markerDataVersion() throws -> Int? {
+        // Never publish a snapshot of an uncommitted transaction.
+        try connection.inTransaction ? nil : connection.scalarInt("PRAGMA data_version")
+    }
     public let databaseURL: URL
     public nonisolated let importedIdentityAcceptanceEnabled: Bool
 
-    public struct OpenResult {
+    public struct OpenResult: Sendable {
         public let store: SQLiteStore
         public let quarantinedDatabaseDirectory: URL?
 
@@ -423,6 +429,7 @@ public actor SQLiteStore:
                                            resolvedDepotSource: URL? = nil,
                                            depotTrail: [ConfigurationDepotSelection] = []) throws -> Bool {
         try Task.checkCancellation()
+        guard !configuration.isSummary else { throw AppError.configuration("配置内容尚未加载") }
         if let resolvedDepotSource {
             guard configuration.sourceKind == .remote,
                   ["http", "https"].contains(resolvedDepotSource.scheme?.lowercased() ?? ""),
@@ -479,7 +486,7 @@ public actor SQLiteStore:
 
     /// The association is local metadata; exported configuration bytes remain unchanged.
     public func configurationDepotTrail(id: UUID) throws -> [ConfigurationDepotSelection] {
-        guard let record = try readConfigurations().first(where: { $0.id == id }) else { return [] }
+        guard let record = try configuration(id: id) else { return [] }
         let trail = try readDepotTrail(configurationID: id)
         try Self.validateDepotTrail(trail, configuration: record)
         return trail
@@ -591,6 +598,7 @@ public actor SQLiteStore:
     private func writeConfiguration(
         _ configuration: StoredConfiguration
     ) throws {
+        guard !configuration.isSummary else { throw AppError.configuration("配置内容尚未加载") }
         if configuration.isActive {
             try connection.execute("UPDATE configurations SET is_active = 0")
         }
@@ -622,17 +630,49 @@ public actor SQLiteStore:
         )
     }
 
-    private func readConfigurations() throws -> [StoredConfiguration] {
+    /// Active providers, accounts and Live TV references have synchronous consumers.
+    public func startupConfigurations(liveSources: [StoredLiveSource]) throws -> [StoredConfiguration] {
+        // Only a hint for prefetching. Do not decode playlist bytes or treat this as
+        // authorization. Playback still validates the complete document and provider.
+        struct Header: Decodable {
+            let okvideoLiveSource: Int
+            let provider: ProviderLiveReference
+        }
+        let decoder = JSONDecoder()
+        let ids = liveSources.compactMap { source -> UUID? in
+            guard let header = try? decoder.decode(Header.self, from: source.rawData),
+                  header.okvideoLiveSource == 1 else { return nil }
+            return header.provider.configurationID
+        }
+        let liveProviderIDs = Set(ids)
+        var values = try readConfigurations(summaries: true)
+        for i in values.indices where values[i].isSummary && liveProviderIDs.contains(values[i].id) {
+            if let full = try configuration(id: values[i].id) { values[i] = full }
+        }
+        return values
+    }
+
+    public func configuration(id: UUID) throws -> StoredConfiguration? {
+        var result: StoredConfiguration?
+        try connection.query("""
+            SELECT id, name, source_kind, source_value, base_url, raw_data, updated_at, is_active
+            FROM configurations WHERE id = ?
+            """, bindings: [.text(id.uuidString)]) { result = try self.configuration(from: $0) }
+        return result
+    }
+
+    private func readConfigurations(summaries: Bool = false) throws -> [StoredConfiguration] {
+        let payload = summaries ? "CASE WHEN is_active = 1 OR source_kind = 'xtream' THEN raw_data END" : "raw_data"
         var values: [StoredConfiguration] = []
         try connection.query(
             """
             SELECT id, name, source_kind, source_value, base_url,
-                   raw_data, updated_at, is_active
+                   \(payload), updated_at, is_active
             FROM configurations
             ORDER BY is_active DESC, updated_at DESC
             """
         ) { statement in
-            if let value = try self.configuration(from: statement) {
+            if let value = try self.configuration(from: statement, allowSummary: summaries) {
                 values.append(value)
             }
         }
@@ -1167,15 +1207,18 @@ public actor SQLiteStore:
 
     @discardableResult
     public func deleteHistory(olderThan cutoff: Date) throws -> Int {
-        try connection.transaction {
+        let version = try markerDataVersion()
+        let (removed, markers) = try connection.transaction {
             try connection.execute(
                 "DELETE FROM history WHERE watched_at < ?",
                 bindings: [.double(cutoff.timeIntervalSince1970)]
             )
             let removedRows = connection.lastChangedRowCount()
-            try deleteExpiredPlaybackCompletionMarkers(olderThan: cutoff)
-            return removedRows
+            return (removedRows, try deleteExpiredPlaybackCompletionMarkers(olderThan: cutoff))
         }
+        // Startup has already decoded these rows. Reuse them only after COMMIT.
+        markerIndex = CompletionMarkerIndex(markers, version: version)
+        return removed
     }
 
     public func historyForBackup(configurationID: UUID, since cutoff: Date) throws
@@ -1203,6 +1246,7 @@ public actor SQLiteStore:
     }
 
     public func setSetting(_ value: JSONValue?, forKey key: String) throws {
+        if key == Self.playbackCompletionMarkerSettingKey { markerIndex = nil }
         if importedIdentityAcceptanceEnabled && ["live.favoriteChannels", "live.deletedChannels"].contains(key) {
             throw ImportedExecutionError.blocked // owned keys use the admitted reference transaction only
         }
@@ -1778,25 +1822,28 @@ public actor SQLiteStore:
         }
     }
 
-    private func configuration(from statement: OpaquePointer) throws -> StoredConfiguration? {
+    private func configuration(from statement: OpaquePointer, allowSummary: Bool = false) throws -> StoredConfiguration? {
         guard let rawID = connection.text(statement, 0),
               let id = UUID(uuidString: rawID),
               let name = connection.text(statement, 1),
               let rawKind = connection.text(statement, 2),
-              let kind = StoredConfigurationSourceKind(rawValue: rawKind),
-              let rawData = connection.data(statement, 5) else {
+              let kind = StoredConfigurationSourceKind(rawValue: rawKind) else {
             return nil
         }
-        return StoredConfiguration(
+        let rawData = connection.data(statement, 5)
+        guard rawData != nil || allowSummary else { return nil }
+        var value = StoredConfiguration(
             id: id,
             name: name,
             sourceKind: kind,
             sourceValue: connection.text(statement, 3),
             baseURL: connection.text(statement, 4).flatMap(URL.init(string:)),
-            rawData: rawData,
+            rawData: rawData ?? Data(),
             updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 6)),
             isActive: sqlite3_column_int(statement, 7) == 1
         )
+        value.isSummary = rawData == nil
+        return value
     }
 
     private func liveSource(from statement: OpaquePointer) -> StoredLiveSource? {

@@ -6666,18 +6666,18 @@ final class AppState: ObservableObject {
     private var nodeRuntimeUnavailableReason = L10n.string("node.runtime.not-started", fallback: "Node Runtime has not started")
 
     static func bootstrap(startupContext: AppStartupContext? = nil) -> AppState {
-        do {
-            let environment = try AppEnvironment.live(startupContext: startupContext)
-            let warning = environment.recoveredDatabaseDirectory.map {
-                UserFacingError(
-                    title: L10n.string("database.recovered.title", fallback: "Database Recovered"),
-                    message: L10n.string("database.recovered.message", fallback: "The damaged database was preserved at %@ and a new database was created.", $0.path)
-                )
-            }
-            return AppState(environment: environment, startupError: warning)
-        } catch {
-            return initializationFailure(error)
+        do { return bootstrapped(try AppEnvironment.live(startupContext: startupContext)) }
+        catch { return initializationFailure(error) }
+    }
+
+    static func bootstrapped(_ environment: AppEnvironment) -> AppState {
+        let warning = environment.recoveredDatabaseDirectory.map {
+            UserFacingError(
+                title: L10n.string("database.recovered.title", fallback: "Database Recovered"),
+                message: L10n.string("database.recovered.message", fallback: "The damaged database was preserved at %@ and a new database was created.", $0.path)
+            )
         }
+        return AppState(environment: environment, startupError: warning)
     }
 
     static func initializationFailure(_ error: Error) -> AppState {
@@ -6876,9 +6876,9 @@ final class AppState: ObservableObject {
         do {
             startPlayerEventLoop()
             try await loadSettings()
-            configurations = try await environment.database.configurations()
             liveSources = try await environment.database.liveSources()
-            activeConfigurationRecord = try await environment.database.activeConfiguration()
+            configurations = try await environment.database.startupConfigurations(liveSources: liveSources)
+            activeConfigurationRecord = configurations.first(where: \.isActive)
             try await reloadUserData()
 
             // Restore local catalogues before contacting a Node publisher. An
@@ -7652,6 +7652,29 @@ final class AppState: ObservableObject {
         await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
     }
 
+    private func loadedConfiguration(_ record: StoredConfiguration) async throws -> StoredConfiguration {
+        guard record.isSummary else { return record }
+        guard let database = environment?.database,
+              let full = try await database.configuration(id: record.id),
+              full.updatedAt == record.updatedAt, full.sourceKind == record.sourceKind,
+              configurations.contains(record) else {
+            throw AppError.configuration(SettingsL10n.string("settings.providers.inspect.failed", "Unable to read configuration details."))
+        }
+        try Task.checkCancellation()
+        return full
+    }
+
+    func configurationForDetails(_ record: StoredConfiguration) async -> StoredConfiguration? {
+        do {
+            let full = try await loadedConfiguration(record)
+            guard !Task.isCancelled, !isShutdownRequested, configurations.contains(record) else { return nil }
+            return full
+        } catch {
+            if !Task.isCancelled { show(error, title: L10n.string("providers.details", fallback: "Details")) }
+            return nil
+        }
+    }
+
     private func performConfigurationActivation(
         _ record: StoredConfiguration,
         token: ConfigurationActivationToken
@@ -7668,6 +7691,8 @@ final class AppState: ObservableObject {
         }
 
         do {
+            let record = try await loadedConfiguration(record)
+            try ensureConfigurationActivationIsCurrent(token)
             let prepared = try await prepareConfigurationActivation(record)
             try ensureConfigurationActivationIsCurrent(token)
 
@@ -17260,6 +17285,7 @@ final class AppState: ObservableObject {
     }
 
     func exportData(for record: StoredConfiguration, to url: URL) throws {
+        guard !record.isSummary else { throw AppError.configuration(SettingsL10n.string("settings.providers.inspect.failed", "Unable to read configuration details.")) }
         do {
             try record.rawData.write(to: url, options: [.atomic])
             try FileManager.default.setAttributes(
@@ -21534,6 +21560,7 @@ final class AppState: ObservableObject {
     nonisolated static func configurationContent(
         for record: StoredConfiguration
     ) throws -> FongMiConfiguration {
+        guard !record.isSummary else { throw AppError.configuration("配置内容尚未加载") }
         guard record.sourceKind == .xtream else {
             return try ConfigurationParser().parseUsable(record.rawData)
         }
@@ -24783,10 +24810,7 @@ final class AppState: ObservableObject {
             configurationID: configurationID
         )) ?? []
         try execution.checkOwnership()
-        let completionMarkers = (try? await environment.database
-            .playbackCompletionMarkers(
-                configurationID: configurationID
-            )) ?? []
+        let completionMarker = try? await environment.database.playbackCompletionMarker(identity: skipIdentity)
         #if DEBUG || OKVIDEO_PERFORMANCE_TEST
         try await resolvedPlaybackStageForTesting?("rules")
         #endif
@@ -24810,9 +24834,7 @@ final class AppState: ObservableObject {
             title: detail.summary.title,
             sourceKey: source.id
         ).id
-        let wasCompletedByEndingSkip = completionMarkers.contains {
-            $0.identity == skipIdentity
-        }
+        let wasCompletedByEndingSkip = completionMarker != nil
         let recoveryCheckpoint = pendingPlayback?.requestID == sessionID
             ? pendingPlayback?.recoveryCheckpoint : nil
         let hasTimeshift = scopedMedia.timeshift.flatMap { $0.bounds(nowMilliseconds: SourceTimeshiftTimeline.milliseconds(Date()) ?? 0) } != nil

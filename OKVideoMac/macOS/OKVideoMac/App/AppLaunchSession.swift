@@ -50,14 +50,16 @@ final class AppLaunchSession {
         }
     }
 
-    func bootstrapBusiness() -> AppState {
+    func bootstrapBusiness() async -> AppState {
         crashManager?.record(.bootstrap)
         let state: AppState
         switch startup {
-        case .success(let context): state = AppState.bootstrap(startupContext: context)
+        case .success(let context):
+            do { state = AppState.bootstrapped(try await AppEnvironment.liveForStartup(context)) }
+            catch { state = AppState.initializationFailure(error) }
         case .failure(let error): state = AppState.initializationFailure(error)
         }
-        operationObserver?.observe(state)
+        if !Task.isCancelled { operationObserver?.observe(state) }
         return state
     }
 }

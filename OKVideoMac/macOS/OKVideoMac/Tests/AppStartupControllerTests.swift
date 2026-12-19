@@ -77,6 +77,25 @@ final class AppStartupControllerTests: XCTestCase {
         XCTAssertEqual(starts,0);XCTAssertNil(controller.business);XCTAssertTrue(try store.needsRecoveryPrompt())
     }
 
+    func testQuitWhileOpeningDatabaseDoesNotPublishLateState() async throws {
+        let (session, store) = try fixture()
+        var resume: CheckedContinuation<Void, Never>?
+        var returned = false
+        let controller = AppStartupController(session: session, store: store, bootstrap: {
+            await withCheckedContinuation { resume = $0 }
+            returned = true
+            return AppState(environment: nil)
+        })
+        controller.beginIfReady()
+        for _ in 0..<100 where resume == nil { await Task.yield() }
+        controller.requestTermination()
+        try XCTUnwrap(resume).resume()
+        for _ in 0..<100 where !returned { await Task.yield() }
+        XCTAssertTrue(returned)
+        XCTAssertEqual(controller.phase, .terminating)
+        XCTAssertNil(controller.business)
+    }
+
     func testQuitBeforeScheduledBootstrapCancelsBusinessCreation() async throws {
         let (session,store)=try fixture();var starts=0
         let controller=AppStartupController(session:session,store:store,bootstrap:{starts+=1;return AppState(environment:nil)})

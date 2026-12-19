@@ -98,6 +98,12 @@ final class AppStartupContextTests: XCTestCase {
         XCTAssertTrue(state.incognitoMode)
         XCTAssertTrue(state.hasPlayerEventLoopForTesting)
         XCTAssertFalse(state.isLoading)
+        let summary = try XCTUnwrap(state.configurations.first { $0.id == local.id })
+        XCTAssertTrue(summary.isSummary)
+        XCTAssertTrue(summary.rawData.isEmpty)
+        let detail = await state.configurationForDetails(summary)
+        XCTAssertEqual(detail?.rawData, local.rawData)
+        XCTAssertThrowsError(try AppState.configurationContent(for: summary))
         await state.activateConfiguration(local.id)
         await account.resume()
         await startup.value
@@ -165,6 +171,20 @@ final class AppStartupContextTests: XCTestCase {
             bundleIdentifier: "com.okvideomac.startup-tests", processIdentifier: getpid(),
             checkExistingApplication: { _, _ in XCTFail("Test host must skip production process lookup") })
         XCTAssertThrowsError(try ApplicationInstanceLease(lockURL: context.applicationInstanceLease.lockURL))
+    }
+
+    func testBackgroundOpenPreservesLeaseAndRecoversCorruptDatabase() async throws {
+        let dirs = try directories()
+        let startup = try context(dirs)
+        let file = dirs.database.appendingPathComponent("OKVideoMac.sqlite3")
+        try FileManager.default.createDirectory(at: dirs.database, withIntermediateDirectories: true)
+        try Data(repeating: 42, count: 4096).write(to: file)
+        let environment = try await AppEnvironment.liveForStartup(startup)
+        XCTAssertNotNil(environment.recoveredDatabaseDirectory)
+        XCTAssertTrue(environment.applicationInstanceLease === startup.applicationInstanceLease)
+        XCTAssertThrowsError(try ApplicationInstanceLease(lockURL: startup.applicationInstanceLease.lockURL))
+        let rows = try await environment.database.configurations()
+        XCTAssertTrue(rows.isEmpty)
     }
 
     func testEnvironmentConsumesContextExactlyOnceBeforeDatabaseWork() throws {

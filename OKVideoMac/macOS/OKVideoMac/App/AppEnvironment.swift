@@ -34,10 +34,39 @@ struct AppEnvironment {
     @MainActor
     static func live(startupContext: AppStartupContext? = nil) throws -> AppEnvironment {
         let context = try startupContext ?? AppStartupContext.prepare()
+        try claim(context)
+        return try assemble(context, databaseResult: openDatabase(context.directories.database, context.acceptance))
+    }
+
+    @MainActor
+    static func liveForStartup(_ context: AppStartupContext) async throws -> AppEnvironment {
+        try claim(context)
+        let directory = context.directories.database
+        let acceptance = context.acceptance
+        // Keep the lease in context until recovery (including quarantine) is finished.
+        let result = try await Task.detached(priority: .userInitiated) {
+            try openDatabase(directory, acceptance)
+        }.value
+        try Task.checkCancellation()
+        return try assemble(context, databaseResult: result)
+    }
+
+    @MainActor private static func claim(_ context: AppStartupContext) throws {
         try context.claimBusinessBootstrap()
 #if OKVIDEO_CRASH_ACCEPTANCE
         CrashAcceptance.faultIfRequested("business-bootstrap")
 #endif
+    }
+
+    private static func openDatabase(_ directory: URL, _ acceptance: ImportedAcceptanceWorkspace?) throws -> SQLiteStore.OpenResult {
+        if let acceptance {
+            return try .init(store: SQLiteStore(importedAcceptance: acceptance), quarantinedDatabaseDirectory: nil)
+        }
+        return try SQLiteStore.openRecovering(databaseURL: directory.appendingPathComponent("OKVideoMac.sqlite3"))
+    }
+
+    @MainActor
+    private static func assemble(_ context: AppStartupContext, databaseResult: SQLiteStore.OpenResult) throws -> AppEnvironment {
         let acceptance = context.acceptance
         let directories = context.directories
         // Reuse the lease already acquired before SQLite; never reacquire it.
@@ -53,13 +82,6 @@ struct AppEnvironment {
             configuration: imageConfiguration
         )
         TMDBNetworkRuntime.shared.configure(images: imageHTTPClient)
-        let databaseURL = directories.database.appendingPathComponent("OKVideoMac.sqlite3")
-        let databaseResult: SQLiteStore.OpenResult
-        if let acceptance {
-            databaseResult = try .init(store: SQLiteStore(importedAcceptance: acceptance), quarantinedDatabaseDirectory: nil)
-        } else {
-            databaseResult = try SQLiteStore.openRecovering(databaseURL: databaseURL)
-        }
         // Keep frequent audio preferences out of the standard domain observed
         // by browser/detail @AppStorage. Read Build 206's value once on migration.
         let audioDefaults = UserDefaults(suiteName:

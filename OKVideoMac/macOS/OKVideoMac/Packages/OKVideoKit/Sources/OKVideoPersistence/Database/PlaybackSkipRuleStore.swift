@@ -6,7 +6,7 @@ extension SQLiteStore: PlaybackSkipRuleRepository {
         "playback.skipRules.v1"
     }
 
-    private static var playbackCompletionMarkerSettingKey: String {
+    static var playbackCompletionMarkerSettingKey: String {
         "playback.completionMarkers.v1"
     }
 
@@ -66,9 +66,12 @@ extension SQLiteStore: PlaybackSkipRuleRepository {
     public func playbackCompletionMarkers(
         configurationID: UUID
     ) throws -> [PlaybackCompletionMarker] {
-        try allPlaybackCompletionMarkers().filter {
-            $0.identity.configurationID == configurationID
-        }
+        try completionIndex().byConfiguration[configurationID] ?? []
+    }
+
+    public func playbackCompletionMarker(identity: PlaybackSkipRuleIdentity) throws -> PlaybackCompletionMarker? {
+        let index = try completionIndex()
+        return index.byEpisode[identity].map { index.all[$0] }
     }
 
     public func deletePlaybackCompletionMarker(
@@ -96,13 +99,17 @@ extension SQLiteStore: PlaybackSkipRuleRepository {
         try persistPlaybackCompletionMarkers(markers)
     }
 
-    func deleteExpiredPlaybackCompletionMarkers(olderThan cutoff: Date) throws {
+    func deleteExpiredPlaybackCompletionMarkers(olderThan cutoff: Date) throws -> [PlaybackCompletionMarker] {
         // Several episodes can share one history row. Older builds may also
         // have removed the row already, leaving only the completion timestamp.
-        var markers = try allPlaybackCompletionMarkers()
+        var markers = try decodeCompletionMarkers()
         let count = markers.count
         markers.removeAll { $0.completedAt < cutoff }
-        if markers.count != count { try persistPlaybackCompletionMarkers(markers) }
+        if markers.count != count {
+            markers.sort { $0.completedAt > $1.completedAt }
+            try persistPlaybackCompletionMarkers(markers)
+        }
+        return markers
     }
 
     private func allPlaybackSkipRules() throws -> [PlaybackSkipRule] {
@@ -159,7 +166,33 @@ extension SQLiteStore: PlaybackSkipRuleRepository {
         )
     }
 
-    private func allPlaybackCompletionMarkers() throws
+    struct CompletionMarkerIndex {
+        let version: Int?
+        let all: [PlaybackCompletionMarker]
+        let byConfiguration: [UUID: [PlaybackCompletionMarker]]
+        let byEpisode: [PlaybackSkipRuleIdentity: Int]
+
+        init(_ markers: [PlaybackCompletionMarker], version: Int?) {
+            self.version = version
+            all = markers
+            byConfiguration = Dictionary(grouping: markers, by: { $0.identity.configurationID })
+            byEpisode = Dictionary(markers.indices.map { (markers[$0].identity, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    private func completionIndex() throws -> CompletionMarkerIndex {
+        let version = try markerDataVersion()
+        if let version, let markerIndex, markerIndex.version == version { return markerIndex }
+        let index = try CompletionMarkerIndex(decodeCompletionMarkers(), version: version)
+        if version != nil { markerIndex = index }
+        return index
+    }
+
+    private func allPlaybackCompletionMarkers() throws -> [PlaybackCompletionMarker] {
+        try completionIndex().all
+    }
+
+    private func decodeCompletionMarkers() throws
         -> [PlaybackCompletionMarker] {
         guard let value = try setting(
             forKey: Self.playbackCompletionMarkerSettingKey

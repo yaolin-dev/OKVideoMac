@@ -16,6 +16,8 @@ public struct StoredConfiguration: Equatable, Identifiable, Sendable {
     public var sourceValue: String?
     public var baseURL: URL?
     public var rawData: Data
+    /// A startup list can omit the payload. An empty stored blob is still a full record.
+    public internal(set) var isSummary = false
     public var updatedAt: Date
     public var isActive: Bool
 

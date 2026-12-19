@@ -106,6 +106,8 @@ final class SQLiteConnection {
         return value
     }
 
+    var inTransaction: Bool { handle.map { sqlite3_get_autocommit($0) == 0 } ?? false }
+
     func transaction<T>(_ work: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE TRANSACTION")
         do {

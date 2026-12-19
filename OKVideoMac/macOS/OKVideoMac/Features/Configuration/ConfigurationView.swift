@@ -114,6 +114,7 @@ struct ConfigurationView: View {
     let embedded: Bool
     var editSearchScope: (() -> Void)?
     @State private var details: StoredConfiguration?
+    @State private var loadingDetails: StoredConfiguration?
 
     init(embedded: Bool = false, editSearchScope: (() -> Void)? = nil) { self.embedded = embedded; self.editSearchScope = editSearchScope }
 
@@ -126,6 +127,13 @@ struct ConfigurationView: View {
             }
         }
         .navigationTitle(embedded ? L10n.string(.sectionSettings) : L10n.string("configuration.title", fallback: "Video Providers"))
+        .task(id: loadingDetails?.id) {
+            guard let request = loadingDetails else { return }
+            let full = await state.configurationForDetails(request)
+            guard !Task.isCancelled else { return }
+            details = full
+            loadingDetails = nil
+        }
         .sheet(item: $details) { record in
             ProviderDetailsSheet(record: record, isPresented: Binding(
                 get: { details != nil }, set: { if !$0 { details = nil } }
@@ -216,11 +224,11 @@ struct ConfigurationView: View {
                 }
             }
             if !active || record.sourceKind == .remote { Divider().frame(height: 14) }
-            Button { details = record } label: {
+            Button { loadingDetails = record } label: {
                 Image(systemName: "info.circle").font(.system(size: 16))
                     .frame(width: 24, height: 26).contentShape(Rectangle())
             }
-            .disabled(details != nil)
+            .disabled(details != nil || loadingDetails != nil)
             .help(detailLabel)
             .accessibilityLabel(detailLabel)
             .accessibilityIdentifier(active ? "provider-details-active" : "provider-details-other")
@@ -370,7 +378,7 @@ private struct ProviderDetailsSheet: View {
     @State private var fileError: UserFacingError?
 
     private var currentRecord: StoredConfiguration {
-        state.configurations.first(where: { $0.id == record.id }) ?? record
+        state.configurations.first(where: { $0.id == record.id && !$0.isSummary }) ?? record
     }
     private var kind: ConfigurationPresentationKind { .resolve(currentRecord) }
     private var isActive: Bool { state.activeConfigurationRecord?.id == record.id }
