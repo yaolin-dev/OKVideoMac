@@ -2,6 +2,41 @@ import XCTest
 @testable import OKVideoCore
 
 final class MultiSiteSearchTests: XCTestCase {
+    func testTimedOutRuntimeCannotMultiplyAcrossKeywordChangesOrBlockOtherEngines() async throws {
+        let probe = HangingSearchProbe()
+        let slow = (0..<60).map { index -> SiteProvider in
+            UncooperativeSearchFixtureProvider(key: "slow-\(index)", probe: probe)
+        }
+        let fast = SearchFixtureProvider(site: SiteConfiguration(key: "free", name: "Free", type: 1,
+            api: "https://example.invalid"), result: .success([
+                VideoSummary(siteKey: "free", siteName: "Free", videoID: "one", title: "Result")]))
+        let policies = Dictionary(uniqueKeysWithValues: slow.map {
+            ($0.site.key, MultiSiteSearchProviderPolicy(concurrencyGroup: "slow", maximumGroupConcurrency: 20))
+        })
+        let engine = MultiSiteSearch(maximumConcurrency: 20, siteTimeout: 0.05, maximumPagesPerSite: 1)
+        let started = ProcessInfo.processInfo.systemUptime
+        var first: Double?
+        for keyword in ["one", "two", "three"] {
+            var found = false
+            for await event in engine.search(providers: slow + [fast], keyword: keyword, providerPolicies: policies) {
+                if case .snapshot(let snapshot) = event, snapshot.items.contains(where: { $0.siteKey == "free" }) {
+                    found = true
+                    if first == nil { first = ProcessInfo.processInfo.systemUptime - started }
+                }
+            }
+            XCTAssertTrue(found)
+        }
+        let peak = await probe.peak
+        let active = await probe.active
+        XCTAssertLessThanOrEqual(peak, 20)
+        XCTAssertLessThanOrEqual(active, 20)
+        XCTAssertLessThan(try XCTUnwrap(first), 0.45)
+        for _ in 0..<150 where await probe.active > 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+        let remaining = await probe.active
+        print("Synthetic search peak=\(peak) active=\(active) first=\(first ?? -1) drained=\(ProcessInfo.processInfo.systemUptime - started)")
+        XCTAssertEqual(remaining, 0)
+    }
+
     func testDefaultSearchBudgetKeepsCompleteFirstPageResults() {
         XCTAssertEqual(MultiSiteSearch().maximumConcurrency, 20)
         XCTAssertEqual(MultiSiteSearch().siteTimeout, 20)
@@ -1329,13 +1364,20 @@ private struct FallbackCancellableSearchFixtureProvider: SiteProvider {
     }
 }
 
+private actor HangingSearchProbe {
+    var active = 0
+    var peak = 0
+    func start() { active += 1; peak = max(peak, active) }
+    func end() { active -= 1 }
+}
+
 private struct UncooperativeSearchFixtureProvider: SiteProvider {
-    let site = SiteConfiguration(
-        key: "uncooperative",
-        name: "Uncooperative",
-        type: 1,
-        api: "https://example.invalid"
-    )
+    let site: SiteConfiguration
+    let probe: HangingSearchProbe?
+    init(key: String = "uncooperative", probe: HangingSearchProbe? = nil) {
+        self.probe = probe
+        site = SiteConfiguration(key: key, name: "Uncooperative", type: 1, api: "https://example.invalid")
+    }
     let capability: SiteCapability = .standardJSON
 
     func home() async throws -> SiteHome {
@@ -1355,7 +1397,8 @@ private struct UncooperativeSearchFixtureProvider: SiteProvider {
     }
 
     func search(keyword: String, page: Int, quick: Bool) async throws -> VideoPage {
-        await withCheckedContinuation { continuation in
+        await probe?.start()
+        let result: VideoPage = await withCheckedContinuation { continuation in
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
                 continuation.resume(
                     returning: VideoPage(
@@ -1365,6 +1408,8 @@ private struct UncooperativeSearchFixtureProvider: SiteProvider {
                 )
             }
         }
+        await probe?.end()
+        return result
     }
 
     func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult {

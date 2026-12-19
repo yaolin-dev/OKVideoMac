@@ -6027,6 +6027,7 @@ final class AppState: ObservableObject {
     private var preservesDetailRouteOnProviderReplacement = false
     private let catPawSearchMemory = CatPawSearchMemory()
     private let searchPerformance: SearchPerformanceStore
+    private let searchExecutionBudget = SearchExecutionBudget()
     private var activeSearchContext: SearchLaunchContext?
     private var activeSearchScope: SearchSiteScope?
     private var activeXtreamCredentials: XtreamCredentials?
@@ -6074,7 +6075,8 @@ final class AppState: ObservableObject {
         onPage: @escaping @Sendable (SearchPageProgress) async -> Void) -> AsyncStream<MultiSiteSearchEvent> {
         let keys = searchPerformanceKeys(), performance = searchPerformance
         return MultiSiteSearch(maximumConcurrency: 20, maximumPagesPerSite: 1,
-            maximumResultsPerSite: maximumPerSite, maximumRetainedCandidates: maximumRetained)
+            maximumResultsPerSite: maximumPerSite, maximumRetainedCandidates: maximumRetained,
+            executionBudget: searchExecutionBudget)
             .search(providers: choices, keyword: keyword, providerPolicies: Self.aggregateSearchPolicies(choices),
                 onPage: onPage, onAttempt: { observation in
                     if let key = keys[observation.siteKey] { performance.record(observation, key: key) }
@@ -6187,7 +6189,8 @@ final class AppState: ObservableObject {
             guard activeConfigurationRecord?.id == page.configurationID, page.searchGeneration == generation else { throw CancellationError() }
             guard let provider = providers[key], var cursor = page.searchPaging.cursorForLoading(key) else { continue }
             let number = cursor.nextPage
-            let result = await MultiSiteSearch().nextPage(provider: provider, cursor: cursor)
+            let result = await MultiSiteSearch(executionBudget: searchExecutionBudget)
+                .nextPage(provider: provider, cursor: cursor, policy: Self.aggregateSearchPolicies([provider])[key])
             try Task.checkCancellation()
             guard activeConfigurationRecord?.id == page.configurationID, page.searchGeneration == generation else { throw CancellationError() }
             page.searchPaging.lastServed = key
@@ -13918,7 +13921,8 @@ final class AppState: ObservableObject {
                 guard !Task.isCancelled, self.searchSessionGate.accepts(sessionID),
                       let provider = self.providers[key], var cursor = self.searchPaging.cursorForLoading(key) else { break }
                 let requestedPage = cursor.nextPage
-                let result = await MultiSiteSearch().nextPage(provider: provider, cursor: cursor)
+                let result = await MultiSiteSearch(executionBudget: self.searchExecutionBudget)
+                    .nextPage(provider: provider, cursor: cursor, policy: Self.aggregateSearchPolicies([provider])[key])
                 guard !Task.isCancelled, self.searchSessionGate.accepts(sessionID) else { return false }
                 self.searchPaging.lastServed = key
                 switch result {

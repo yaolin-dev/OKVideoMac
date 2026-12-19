@@ -189,6 +189,52 @@ private struct PageSearchFailure: Sendable {
     var category: SearchFailureCategory
     var isRetryable: Bool
     var isPaginationUncertain = false
+    var notStarted = false
+}
+
+/// Shared by successive searches, including user-driven continuation requests.
+/// Cancelling a wait does not free a slot owned by a still-running provider.
+public actor SearchExecutionBudget {
+    private var running: [UUID: String] = [:]
+    private var cancelled: Set<UUID> = []
+    public init() {}
+
+    private func markCancelled(_ id: UUID) {
+        if running[id] != nil { cancelled.insert(id) }
+    }
+
+    fileprivate func execute(provider: SiteProvider, policy: MultiSiteSearchProviderPolicy?,
+                             maximum: Int, keyword: String, page: Int, quick: Bool) async throws -> VideoPage? {
+        let group = policy?.concurrencyGroup.map { "shared:" + $0 } ?? "engine:" + provider.capability.rawValue
+        let limit = policy?.maximumGroupConcurrency ?? max(2, maximum)
+        var waitedForCancellation = false
+        while true {
+            try Task.checkCancellation()
+            let inGroup = running.values.lazy.filter { $0 == group }.count
+            // One spare slot keeps another engine responsive when every
+            // foreground request timed out. Explicit group limits remain hard.
+            let hasSpare = running.count == maximum && !cancelled.isEmpty && inGroup < limit
+            if (running.count < maximum || hasSpare) && inGroup < limit { break }
+            let blockedByCancellation = cancelled.contains { running[$0] == group || running.count >= maximum }
+            if blockedByCancellation && waitedForCancellation { return nil }
+            waitedForCancellation = blockedByCancellation
+            // Give cooperative transports time to unwind before declaring
+            // saturation. The caller's timer also bounds this cancellable wait.
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let id = UUID()
+        running[id] = group
+        defer { running[id] = nil; cancelled.remove(id) }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            if let aggregate = provider as? AggregateSearchProviding {
+                return try await aggregate.aggregateSearch(keyword: keyword, page: page, quick: quick)
+            }
+            return try await provider.search(keyword: keyword, page: page, quick: quick)
+        } onCancel: {
+            Task { await self.markCancelled(id) }
+        }
+    }
 }
 
 private actor FirstPageSearchOutcome {
@@ -501,6 +547,7 @@ private struct SearchCandidatePool: Sendable {
 }
 
 public struct MultiSiteSearch {
+    private let executionBudget: SearchExecutionBudget
     public let maximumConcurrency: Int
     public let siteTimeout: TimeInterval
     public let overallDeadline: TimeInterval
@@ -516,8 +563,10 @@ public struct MultiSiteSearch {
         maximumPagesPerSite: Int = 3,
         maximumResultsPerSite: Int = .max,
         maximumRetainedCandidates: Int = .max,
-        maximumDeepPageSites: Int = 12
+        maximumDeepPageSites: Int = 12,
+        executionBudget: SearchExecutionBudget = SearchExecutionBudget()
     ) {
+        self.executionBudget = executionBudget
         self.maximumConcurrency = max(1, maximumConcurrency)
         self.siteTimeout = max(0.05, siteTimeout)
         self.overallDeadline = max(0.05, overallDeadline)
@@ -606,6 +655,7 @@ public struct MultiSiteSearch {
                                     providerIndex: index,
                                     outcome: await observedInitialPage(
                                         provider: enabled[index],
+                                        policy: providerPolicies[enabled[index].site.key],
                                         keyword: keyword,
                                         quick: quick, enqueuedAt: enqueuedAt, onAttempt: onAttempt
                                     )
@@ -786,6 +836,7 @@ public struct MultiSiteSearch {
                                         providerIndex: index,
                                         outcome: await observedInitialPage(
                                             provider: enabled[index],
+                                            policy: providerPolicies[enabled[index].site.key],
                                             keyword: keyword,
                                             quick: quick, enqueuedAt: enqueuedAt, onAttempt: onAttempt
                                         )
@@ -1030,11 +1081,13 @@ public struct MultiSiteSearch {
         }
     }
 
-    private func observedInitialPage(provider: SiteProvider, keyword: String, quick: Bool,
+    private func observedInitialPage(provider: SiteProvider, policy: MultiSiteSearchProviderPolicy?,
+                                     keyword: String, quick: Bool,
                                      enqueuedAt: TimeInterval,
                                      onAttempt: (@Sendable (SearchAttemptObservation) -> Void)?) async -> PageSearchOutcome {
         let started = ProcessInfo.processInfo.systemUptime
-        let outcome = await initialPageOutcome(provider: provider, keyword: keyword, quick: quick)
+        let outcome = await initialPageOutcome(provider: provider, policy: policy, keyword: keyword, quick: quick)
+        if case .failure(let failure) = outcome, failure.notStarted { return outcome }
         let status: SearchAttemptStatus
         let relevant: Bool
         switch outcome {
@@ -1054,6 +1107,7 @@ public struct MultiSiteSearch {
 
     private func initialPageOutcome(
         provider: SiteProvider,
+        policy: MultiSiteSearchProviderPolicy?,
         keyword: String,
         quick: Bool
     ) async -> PageSearchOutcome {
@@ -1067,6 +1121,7 @@ public struct MultiSiteSearch {
         guard remaining > 0 else { return .deadlineReached }
         let originalOutcome = await searchPageWithTimeout(
             provider: provider,
+            policy: policy,
             keyword: plan.original,
             page: 1,
             quick: quick,
@@ -1087,6 +1142,7 @@ public struct MultiSiteSearch {
         guard fallbackRemaining > 0 else { return originalOutcome }
         let fallbackOutcome = await searchPageWithTimeout(
             provider: provider,
+            policy: policy,
             keyword: fallback,
             page: 1,
             quick: quick,
@@ -1151,6 +1207,7 @@ public struct MultiSiteSearch {
             )
             switch await searchPageWithTimeout(
                 provider: provider,
+                policy: providerPolicies[provider.site.key],
                 keyword: state.keyword,
                 page: state.nextPage,
                 quick: quick,
@@ -1209,12 +1266,13 @@ public struct MultiSiteSearch {
 
     /// Demand-driven continuation uses the same timeout, cancellation, transport
     /// lane and page-one keyword fallback as the initial aggregate search.
-    public func nextPage(provider: SiteProvider, cursor: SearchPageCursor) async -> SearchPageAttempt {
+    public func nextPage(provider: SiteProvider, cursor: SearchPageCursor,
+                         policy: MultiSiteSearchProviderPolicy? = nil) async -> SearchPageAttempt {
         let outcome: PageSearchOutcome
         if cursor.nextPage == 1 {
-            outcome = await initialPageOutcome(provider: provider, keyword: cursor.keyword, quick: false)
+            outcome = await initialPageOutcome(provider: provider, policy: policy, keyword: cursor.keyword, quick: false)
         } else {
-            outcome = await searchPageWithTimeout(provider: provider, keyword: cursor.keyword,
+            outcome = await searchPageWithTimeout(provider: provider, policy: policy, keyword: cursor.keyword,
                 page: cursor.nextPage, quick: false,
                 timeout: Self.effectiveSiteTimeout(base: siteTimeout, capability: provider.capability),
                 deadlineLimited: false)
@@ -1258,6 +1316,7 @@ public struct MultiSiteSearch {
 
     private func searchPageWithTimeout(
         provider: SiteProvider,
+        policy: MultiSiteSearchProviderPolicy?,
         keyword: String,
         page: Int,
         quick: Bool,
@@ -1269,19 +1328,11 @@ public struct MultiSiteSearch {
         let firstOutcome = FirstPageSearchOutcome()
         let providerTask = Task {
             do {
-                let result: VideoPage
-                if let aggregateProvider = provider as? AggregateSearchProviding {
-                    result = try await aggregateProvider.aggregateSearch(
-                        keyword: keyword,
-                        page: page,
-                        quick: quick
-                    )
-                } else {
-                    result = try await provider.search(
-                        keyword: keyword,
-                        page: page,
-                        quick: quick
-                    )
+                guard let result = try await executionBudget.execute(provider: provider, policy: policy,
+                    maximum: maximumConcurrency, keyword: keyword, page: page, quick: quick) else {
+                    await firstOutcome.resolve(.failure(PageSearchFailure(message: "搜索引擎忙，请稍后重试",
+                        category: .timeout, isRetryable: false, notStarted: true)))
+                    return
                 }
                 await firstOutcome.resolve(.page(result, keyword: keyword))
             } catch is CancellationError {
