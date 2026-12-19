@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-20
+
+- Bound outstanding provider requests across successive searches and continuation pages.
+- Restore local configuration and history before remote login, retain the selected source across asynchronous startup, and make history deletion and playback ownership consistent.
+- Open the database off the main thread, defer inactive payloads, and index retained completion markers.
+- Refine native settings navigation, filtering, scrolling, source inspection, backup and live guide controls.
+- Track live-preview disk usage incrementally and separate startup, timeline and visible-frame diagnostics.
+- Bundle 59,289 additional Han code points for offline subtitle fallback, preserving the original Noto font and existing subtitle modes.
+- Add an illustrated three-step live-playback quick start and extend release regression checks.
+
+See [release notes](Docs/RELEASE_NOTES_0.9.6.md) and [release readiness](Docs/RELEASE_READINESS_0.9.6.md).
+
 ## [0.9.5] - 2026-12-18
 
 - Recover interrupted HLS VOD segments with a shared retry limit. Adapted from [#15](https://github.com/yaolin-dev/OKVideoMac/pull/15) by @alamo68.

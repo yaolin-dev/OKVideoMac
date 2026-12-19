@@ -17,6 +17,7 @@
     "SubtitleNativeTests/testEncodingFontReloadAndMediaSwitchUseTheRealPlayer",
     "SubtitleLiveInfoTests/testProgrammeSummaryFitsSmallWindowsWithoutActions",
     "PlaybackMediaJourneyTests/testWebPanHandoffDecodesAfterOriginatingSessionCloses",
-    "PlaybackMediaJourneyTests/testWebPlayerSDKControlsRealPlaybackAndIsolatesConfigurations"
+    "PlaybackMediaJourneyTests/testWebPlayerSDKControlsRealPlaybackAndIsolatesConfigurations",
+    "PlaybackMediaJourneyTests/testVisibleFramesAcrossSeeksAndSustainedPlayback"
   ]
 }

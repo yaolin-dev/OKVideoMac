@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release": "OKVideoMac 0.9.5 (247)",
+  "release": "OKVideoMac 0.9.6 (248)",
   "target": {
     "architecture": "arm64",
     "deployment_target": "12.0",

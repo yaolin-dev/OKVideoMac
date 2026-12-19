@@ -37,13 +37,17 @@ Open the DMG, drag `OKVideoMac.app` to Applications and launch it. You can leave
 
 **When is Android needed?** Some Java/Dex providers require the optional compatibility component. Before you confirm, check **Download Size** and **Required Disk Space** in the installation window. Review installed files under **Android Compatibility** in Settings. See [storage and removal](Docs/ANDROID_MANAGED_UNINSTALL.md).
 
-## New in 0.9.5
+## New in 0.9.6
 
-- Recover interrupted HLS VOD segments with bounded retries and improve seeking.
-- Support verified secondary Node modules and static companion configuration.
-- Update AndroidDexBridge to 0.3.81 (93), including QuickJS and Python build inputs.
+- Bound outstanding provider requests across successive searches and continuation pages.
+- Restore local configuration and history before remote login, retain the selected source across asynchronous startup, and make history deletion and playback ownership consistent.
+- Open the database off the main thread, defer inactive payloads, and index retained completion markers.
+- Refine native settings navigation, filtering, scrolling, source inspection, backup and live guide controls.
+- Track live-preview disk usage incrementally and separate startup, timeline and visible-frame diagnostics.
+- Bundle 59,289 additional Han code points for offline subtitle fallback, preserving the original Noto font and existing subtitle modes.
+- Add an illustrated three-step live-playback quick start and extend release regression checks.
 
-[0.9.5 release notes](Docs/RELEASE_NOTES_0.9.5.md) · [Verification and checksums](Docs/RELEASE_VALIDATION_0.9.5.md) · [Earlier releases and changelog](CHANGELOG.md)
+[0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md) · [Release readiness](Docs/RELEASE_READINESS_0.9.6.md)
 
 ## Why OKVideoMac
 
