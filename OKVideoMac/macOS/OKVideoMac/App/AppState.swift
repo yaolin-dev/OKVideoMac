@@ -5427,6 +5427,7 @@ final class AppState: ObservableObject {
     @Published var backupOperationMessage: String?
     @Published var pendingBackupImport: PortableBackupPreview?
 
+    let providerInspections = ProviderInspectionStore()
     @Published private(set) var configurations: [StoredConfiguration] = []
     @Published private(set) var activeConfigurationRecord: StoredConfiguration?
     @Published private(set) var activeConfiguration: FongMiConfiguration?
@@ -7771,6 +7772,8 @@ final class AppState: ObservableObject {
         guard environment != nil else {
             throw AppError.configuration(L10n.string("app.environment.not-initialized", fallback: "The app environment has not been initialized"))
         }
+        let configuration = try await providerInspections.forActivation(record)
+        try Task.checkCancellation()
         if record.sourceKind == .remote,
            let sourceValue = record.sourceValue,
            let sourceURL = URL(string: sourceValue),
@@ -7780,13 +7783,12 @@ final class AppState: ObservableObject {
             // post-activation work and must never extend the visible switch.
             return PreparedConfigurationActivation(
                 record: record,
-                configuration: try ConfigurationParser().parseUsable(record.rawData),
+                configuration: configuration,
                 nodeRuntimeEndpoint: nil,
                 nodeRuntimeSourceURL: sourceURL,
                 xtreamCredentials: nil
             )
         }
-        let configuration = try Self.configurationContent(for: record)
         let credentials = try await xtreamCredentials(for: record)
         // An explicitly selected Xtream provider must pass the same server
         // account-state gate as Test Connection and Save.
@@ -13969,8 +13971,9 @@ final class AppState: ObservableObject {
     }
 
     var searchScopeSummary: String {
-        let total = searchScopeSiteOptions.filter(\.isSearchable).count
-        let selected = effectiveSearchSiteKeys.count
+        let options = searchScopeSiteOptions
+        let total = options.lazy.filter(\.isSearchable).count
+        let selected = SearchSiteScopePolicy.effectiveSiteKeys(scope: searchSiteScope, options: options).count
         switch searchSiteScope.mode {
         case .all:
             return selected == total
@@ -19912,7 +19915,7 @@ final class AppState: ObservableObject {
         guard let environment, !isAndroidRuntimeBusy else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L10n.string("android.runtime.rebuild.title", fallback: "Repair Android Runtime?")
+        alert.messageText = L10n.string("android.runtime.rebuild.title", fallback: "Rebuild Android Runtime?")
         alert.informativeText =
             L10n.string(
                 "android.runtime.rebuild.message",
@@ -22450,13 +22453,19 @@ final class AppState: ObservableObject {
         try sourceNetworkPreferences.load(id)
     }
 
-    func saveSourceNetworkSelection(_ selection: ConfigurationNetworkSelection,
-                                    record: StoredConfiguration) throws {
+    func activeNetworkConfiguration(for record: StoredConfiguration) throws -> FongMiConfiguration {
         guard let current = activeConfigurationRecord, current.id == record.id,
-              current.rawData == record.rawData, current.baseURL == record.baseURL else {
+              current.rawData == record.rawData, current.baseURL == record.baseURL,
+              let activeConfiguration else {
             throw AppError.configuration("所属配置已改变，请重新打开网络设置")
         }
-        try sourceNetworkPreferences.save(selection, record: current)
+        return activeConfiguration
+    }
+
+    func saveSourceNetworkSelection(_ selection: ConfigurationNetworkSelection,
+                                    record: StoredConfiguration) throws {
+        let configuration = try activeNetworkConfiguration(for: record)
+        try sourceNetworkPreferences.save(selection, record: record, configuration: configuration)
         rebuildProviders(preservingDetailRoute: true)
     }
 

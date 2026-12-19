@@ -84,7 +84,10 @@ final class SourceNetworkPolicyTests: XCTestCase {
         let state = AppState(environment: nil, sourceNetworkPreferences: preferences)
         try state.setSettingsConfigurationsForTesting([record])
         let choice = ConfigurationNetworkSelection(dohURL: "https://dns.invalid/query", useConfiguredProxies: true)
+        let active = try state.activeNetworkConfiguration(for: record)
+        XCTAssertEqual(active, state.activeConfiguration)
         try state.saveSourceNetworkSelection(choice, record: record)
+        XCTAssertThrowsError(try state.saveSourceNetworkSelection(.init(dohURL: "removed"), record: record))
         XCTAssertEqual(try state.sourceNetworkSelection(for: record.id), choice)
         XCTAssertEqual(try preferences.load(record.id), choice)
         XCTAssertEqual(state.activeConfigurationRecord?.rawData, record.rawData)
@@ -95,6 +98,7 @@ final class SourceNetworkPolicyTests: XCTestCase {
         var replaced = original
         replaced.rawData = try JSONEncoder().encode(FongMiConfiguration(sites: [.init(key: "new", name: "New", type: 1, api: "https://fixture.invalid")]))
         try state.setSettingsConfigurationsForTesting([replaced])
+        XCTAssertThrowsError(try state.activeNetworkConfiguration(for: original))
         XCTAssertThrowsError(try state.saveSourceNetworkSelection(.init(), record: original))
         try state.setSettingsConfigurationsForTesting([])
         XCTAssertThrowsError(try state.saveSourceNetworkSelection(.init(), record: original))

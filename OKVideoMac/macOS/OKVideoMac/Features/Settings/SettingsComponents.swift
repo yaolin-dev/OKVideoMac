@@ -5,13 +5,125 @@ import OKVideoPersistence
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Header, fixed controls and scrolling content must share the same leading
+/// edge and width cap, even when the detail pane grows beyond the cards.
+enum SettingsLayout {
+    static let columnWidth: CGFloat = 820
+    static let margin: CGFloat = 20
+    static let textInset: CGFloat = 12
+    static let disclosureDuration: TimeInterval = 0.16
+}
+
+extension View {
+    func settingsRowInset() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, SettingsLayout.textInset)
+    }
+
+    func settingsColumn() -> some View {
+        padding(.horizontal, SettingsLayout.margin)
+            .frame(maxWidth: SettingsLayout.columnWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Delegate tracking, keyboard activation and accessibility to the native
+/// borderless style. Pickers and switches retain their own rendering.
+struct SettingsActionStyle: PrimitiveButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(configuration)
+            .buttonStyle(.borderless)
+            .foregroundStyle(isEnabled
+                ? (configuration.role == .destructive ? Color.red : Color.accentColor)
+                : Color(nsColor: .disabledControlTextColor))
+    }
+}
+
+/// Read the native clip view rather than publishing geometry on every scroll tick.
+/// Each page owns a separate marker, including the three data tabs.
+private struct SettingsScrollMarker: NSViewRepresentable {
+    let position: SettingsScrollPosition
+    let restore: Bool
+
+    func makeNSView(context: Context) -> Marker { Marker(position, restore: restore) }
+    func updateNSView(_ view: Marker, context: Context) {}
+    static func dismantleNSView(_ view: Marker, coordinator: ()) { view.stop() }
+
+    final class Marker: NSView {
+        let position: SettingsScrollPosition
+        private var restore: Bool
+        private weak var clip: NSClipView?
+        private var pending = false
+
+        init(_ position: SettingsScrollPosition, restore: Bool) {
+            self.position = position
+            self.restore = restore
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { stop() } else { schedule() }
+        }
+        override func layout() { super.layout(); schedule() }
+
+        private func schedule() {
+            guard clip == nil, !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                guard self.window != nil, let scroll = self.enclosingScrollView,
+                      let document = scroll.documentView, document.bounds.height > 0,
+                      scroll.contentView.bounds.height > 0 else { return }
+                let clip = scroll.contentView
+                self.clip = clip
+                if self.restore {
+                    self.restore = false
+                    let limit = document.bounds.height - clip.bounds.height
+                    let offset = self.position.restored(limit: limit)
+                    let y = document.isFlipped ? document.bounds.minY + offset : document.bounds.minY + limit - offset
+                    if limit > 0 && abs(clip.bounds.minY - y) > 0.5 {
+                        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+                        scroll.reflectScrolledClipView(clip)
+                    }
+                }
+                clip.postsBoundsChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(self.save),
+                    name: NSView.boundsDidChangeNotification, object: clip)
+                self.save()
+            }
+        }
+        @objc private func save() {
+            guard window != nil, let clip, let document = clip.documentView, clip.bounds.height > 0 else { return }
+            let offset = document.isFlipped ? clip.bounds.minY - document.bounds.minY
+                : document.bounds.maxY - clip.bounds.maxY
+            position.record(offset, limit: document.bounds.height - clip.bounds.height)
+        }
+        func stop() {
+            if let clip {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: clip)
+            }
+            clip = nil
+        }
+    }
+}
+
 struct SettingsPage<Content: View>: View {
     @EnvironmentObject private var navigation: SettingsNavigationState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let title: String
     let subtitle: String
+    let remembersPosition: Bool
     let content: Content
-    init(title: String, subtitle: String, @ViewBuilder content: () -> Content) {
-        self.title = title; self.subtitle = subtitle; self.content = content()
+    init(title: String, subtitle: String, remembersPosition: Bool = true, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.remembersPosition = remembersPosition
+        self.content = content()
     }
     var body: some View {
         ScrollViewReader { proxy in
@@ -19,18 +131,37 @@ struct SettingsPage<Content: View>: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 12).padding(.bottom, 2)
+                        .padding(.horizontal, SettingsLayout.textInset).padding(.bottom, 2)
                     content
                 }
-                .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 20)
-                .frame(maxWidth: 820, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(.top, 4).padding(.bottom, 20)
+                .settingsColumn()
+                .background {
+                    if remembersPosition {
+                        let position = navigation.scrollPosition
+                        SettingsScrollMarker(position: position, restore: navigation.focus == nil)
+                            .id(ObjectIdentifier(position))
+                            .accessibilityHidden(true)
+                    }
+                }
             }
             .task(id: navigation.focus?.id) {
-                guard let focus = navigation.focus else { return }
+                guard remembersPosition, let focus = navigation.focus else { return }
+                // During the disclosure animation the native scroll range still
+                // reflects the collapsed height. Target the final layout only.
+                if focus.isExpansion && !reduceMotion {
+                    do { try await Task.sleep(nanoseconds: UInt64(SettingsLayout.disclosureDuration * 1_000_000_000)) }
+                    catch { return }
+                }
                 await Task.yield()
-                withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(focus.sectionID, anchor: .center) }
-                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                guard !Task.isCancelled, navigation.focus == focus else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    // No anchor asks SwiftUI for just enough movement to reveal the card.
+                    proxy.scrollTo(focus.sectionID, anchor: focus.isExpansion ? nil : .center)
+                }
+                if !focus.isExpansion {
+                    do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                }
                 navigation.finishFocus(focus.id)
             }
         }
@@ -45,7 +176,7 @@ private struct SettingsAnchor: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay(RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.accentColor.opacity(navigation.focus?.sectionID == id ? 0.8 : 0), lineWidth: 2)
+                .stroke(Color.accentColor.opacity(navigation.focus?.sectionID == id && navigation.focus?.isExpansion == false ? 0.8 : 0), lineWidth: 2)
                 .allowsHitTesting(false))
             .id(id)
             .accessibilityIdentifier("settings.section.\(id)")
@@ -58,28 +189,24 @@ extension View {
 
 struct SettingsDisclosure<Content: View>: View {
     @EnvironmentObject private var navigation: SettingsNavigationState
-    @State private var expanded = false
     let id: String
     let title: String
     let content: Content
-    init(_ id: String, title: String, @ViewBuilder content: () -> Content) {
-        self.id = id; self.title = title; self.content = content()
+    init(_ section: SettingsDisclosureID, title: String, @ViewBuilder content: () -> Content) {
+        id = section.rawValue; self.title = title; self.content = content()
     }
     var body: some View {
         SettingsCard {
-            SettingsDisclosureHeader(id: id, title: title, expanded: $expanded)
-            if expanded {
-                SettingsDivider()
-                VStack(alignment: .leading, spacing: 0) { content }
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsDisclosureHeader(id: id, title: title)
+                if navigation.expandedSections.contains(id) {
+                    SettingsDivider()
+                    content
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .settingsAnchor(id)
-        .onAppear { revealSearchResult() }
-        .onChange(of: navigation.focus) { _ in revealSearchResult() }
-    }
-    private func revealSearchResult() {
-        if navigation.focus?.sectionID == id { expanded = true }
     }
 }
 
@@ -89,11 +216,14 @@ struct SettingsDisclosureHeader: View {
     @State private var hovering = false
     let id: String
     let title: String
-    @Binding var expanded: Bool
+    @EnvironmentObject private var navigation: SettingsNavigationState
+    private var expanded: Bool { navigation.expandedSections.contains(id) }
 
     var body: some View {
         Button {
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: SettingsLayout.disclosureDuration)) {
+                navigation.toggleDisclosure(id)
+            }
         } label: {
             HStack(spacing: 12) {
                 Text(title).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
@@ -105,7 +235,7 @@ struct SettingsDisclosureHeader: View {
                     .frame(width: 20, height: 20)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, SettingsLayout.textInset).padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
@@ -175,7 +305,7 @@ struct SettingsSectionTitle: View {
     var body: some View {
         Text(title)
             .font(.system(size: 13, weight: .semibold))
-            .padding(.leading, 12).padding(.top, 8)
+            .padding(.leading, SettingsLayout.textInset).padding(.top, 8)
     }
 }
 
@@ -196,6 +326,23 @@ struct SettingsCard<Content: View>: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .stroke(Color(nsColor: .separatorColor).opacity(0.4), lineWidth: 0.5)
         }
+    }
+}
+
+struct SettingsMoreMenu<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        Menu(content: content) {
+            Image(systemName: "ellipsis.circle").font(.system(size: 16))
+                .foregroundStyle(.tint)
+                .frame(width: 24, height: 26)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(L10n.string("providers.more", fallback: "More Actions"))
+        .accessibilityLabel(L10n.string("providers.more", fallback: "More Actions"))
     }
 }
 
@@ -231,9 +378,9 @@ struct SettingsControlRow<Control: View>: View {
                     .fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 12)
-            control.fixedSize(horizontal: true, vertical: false)
+            control.buttonStyle(SettingsActionStyle()).fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, SettingsLayout.textInset)
         .padding(.vertical, 10)
     }
 }
@@ -264,7 +411,7 @@ struct SettingsInfoRow: View {
                 .help(value)
                 .textSelection(.enabled)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, SettingsLayout.textInset)
         .padding(.vertical, 10)
     }
 }
@@ -286,7 +433,7 @@ struct SettingsRowIcon: View {
 struct SettingsDivider: View {
     var body: some View {
         Divider()
-            .padding(.horizontal, 12)
+            .padding(.horizontal, SettingsLayout.textInset)
     }
 }
 

@@ -8,11 +8,24 @@ struct SettingsView: View {
         HStack(spacing: 0) {
             sidebar.frame(width: L10n.language == .english ? 210 : 176)
             VStack(alignment: .leading, spacing: 0) {
-                Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? navigation.selectedPane.title
-                    : SettingsL10n.string("settings.organized.search.results", "Settings Results"))
-                    .font(.system(size: 20, weight: .semibold))
-                    .padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 8)
+                HStack {
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(navigation.selectedPane.title).font(.system(size: 20, weight: .semibold))
+                        Spacer()
+                        switch navigation.selectedPane.canonical {
+                        case .configurations: ProviderAddButton()
+                        case .liveSources: LiveSourceAddMenu()
+                        default: EmptyView()
+                        }
+                    } else {
+                        Text(SettingsL10n.string("settings.organized.search.results", "Settings Results"))
+                            .font(.system(size: 20, weight: .semibold))
+                        Spacer()
+                    }
+                }
+                .padding(.leading, SettingsLayout.textInset)
+                .padding(.top, 20).padding(.bottom, 8)
+                .settingsColumn()
                 Group {
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         detailContent.id(navigation.selectedPane)
@@ -23,6 +36,11 @@ struct SettingsView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .environmentObject(navigation)
+        .onChange(of: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { empty in
+            // Replacing a pane cancels its highlight task. Do not replay that
+            // old jump if the next search is cleared without selecting a result.
+            if !empty, let focus = navigation.focus { navigation.finishFocus(focus.id) }
+        }
         .frame(minWidth: 640, minHeight: 500)
     }
     private var sidebar: some View {
@@ -70,11 +88,11 @@ struct SettingsView: View {
     }
     private var searchResults: some View {
         SettingsPage(title: SettingsL10n.string("settings.organized.search.results", "Settings Results"),
-                     subtitle: SettingsL10n.string("settings.organized.search.local", "Select a result to open its setting")) {
+                     subtitle: SettingsL10n.string("settings.organized.search.local", "Select a result to open its setting"), remembersPosition: false) {
             let results = SettingsSearchEntry.matching(query)
             if results.isEmpty {
                 Text(SettingsL10n.string("settings.organized.search.empty", "No matching settings. Try “TMDB”, “history”, or “playback”."))
-                    .foregroundStyle(.secondary).padding(.vertical, 32)
+                    .foregroundStyle(.secondary).settingsRowInset().padding(.vertical, 32)
             } else {
                 SettingsCard {
                     ForEach(results) { entry in

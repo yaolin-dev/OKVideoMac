@@ -77,10 +77,10 @@ struct PlaybackSettingsPane: View {
                                 ? L10n.string("player.episode.retry", fallback: "Retry Playback")
                                 : SettingsL10n.string("settings.playback.network.reload", "Reload and Keep Position")) {
                                 Task { await state.retryCurrentPlayback(preserveProgress: true) }
-                            }.disabled(state.playerSnapshot.isSeeking)
+                            }.buttonStyle(SettingsActionStyle()).disabled(state.playerSnapshot.isSeeking)
                         }
                     }
-                }.padding(12)
+                }.settingsRowInset().padding(.vertical, 12)
             }.settingsAnchor("media-network")
 
             SettingsCard {
@@ -88,7 +88,7 @@ struct PlaybackSettingsPane: View {
                     setMode: state.setPlayerWindowMode,
                     restoreDefault: { state.restoreDefaultWindowLayout(.playerWindow) })
             }.settingsAnchor("player-window")
-            SettingsDisclosure("playback-info", title: SettingsL10n.string("settings.organized.playback.information", "Playback Information")) {
+            SettingsDisclosure(.playback, title: SettingsL10n.string("settings.organized.playback.information", "Playback Information")) {
                 SettingsInfoRow(
                     icon: "play.rectangle.fill",
                     color: .pink,
@@ -96,9 +96,6 @@ struct PlaybackSettingsPane: View {
                     subtitle: SettingsL10n.string("settings.playback.backend.detail", "Built-in libmpv playback backend"),
                     value: state.playerStatusDescription
                 )
-
-
-
             }
 
             Group {
@@ -106,7 +103,7 @@ struct PlaybackSettingsPane: View {
                     SettingsL10n.string("settings.playback.controls.note", "Use the floating controls during playback to adjust audio tracks, subtitles, speed, aspect ratio, and delay.")
                 )
                 .font(.system(size: 11)).foregroundColor(.secondary)
-                .padding(.horizontal, 12)
+                .settingsRowInset()
             }
         }
     }
@@ -135,7 +132,7 @@ private struct PlayerWindowSettingsControl: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
                 Button(SettingsL10n.string("settings.common.restore-default", "Restore Default"), action: restoreDefault)
-                    .fixedSize()
+                    .buttonStyle(SettingsActionStyle()).fixedSize()
             }.padding(12)
         }
     }

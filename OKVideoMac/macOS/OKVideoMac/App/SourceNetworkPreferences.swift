@@ -17,7 +17,11 @@ struct SourceNetworkPreferences {
     }
 
     func save(_ selection: ConfigurationNetworkSelection, record: StoredConfiguration) throws {
-        let configuration = try AppState.configurationContent(for: record)
+        try save(selection, record: record, configuration: AppState.configurationContent(for: record))
+    }
+
+    func save(_ selection: ConfigurationNetworkSelection, record: StoredConfiguration,
+              configuration: FongMiConfiguration) throws {
         _ = try ConfigurationNetworkPolicy.resolve(configuration, selection: selection, baseURL: record.baseURL)
         defaults.set(try JSONEncoder().encode(selection), forKey: key(record.id))
     }

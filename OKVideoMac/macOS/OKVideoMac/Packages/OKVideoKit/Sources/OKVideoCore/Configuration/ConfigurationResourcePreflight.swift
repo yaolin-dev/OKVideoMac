@@ -20,13 +20,18 @@ public struct ConfigurationResourcePreflight {
 
     public static func resources(in configuration: FongMiConfiguration, baseURL: URL?) -> [Resource] {
         var result: [Resource] = []
+        var indices: [URL: Int] = [:]
         func add(_ value: String?, field: String) {
             guard let value, !value.hasPrefix("csp_"),
                   let url = URL(string: value, relativeTo: baseURL)?.absoluteURL,
                   ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
                   ["js", "py", "json"].contains(url.pathExtension.lowercased()) else { return }
-            if let index = result.firstIndex(where: { $0.url == url }) { result[index].fields.append(field) }
-            else { result.append(.init(url: url, fields: [field])) }
+            if let index = indices[url] {
+                result[index].fields.append(field)
+            } else {
+                indices[url] = result.count
+                result.append(.init(url: url, fields: [field]))
+            }
         }
         for (index, site) in configuration.sites.enumerated() {
             add(site.api, field: "sites[\(index)].api")

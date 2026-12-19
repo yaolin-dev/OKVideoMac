@@ -8100,6 +8100,40 @@
         }
       }
     },
+    "settings.providers.update.short": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新"
+          }
+        }
+      }
+    },
+    "settings.providers.inspect.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to read configuration details."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取配置详情。"
+          }
+        }
+      }
+    },
     "providers.update": {
       "extractionState": "manual",
       "localizations": {
@@ -25816,13 +25850,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Repair Android Runtime?"
+            "value": "Rebuild Android Runtime?"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "修复 Android Runtime？"
+            "value": "重建 Android 运行环境？"
           }
         }
       }
@@ -30527,13 +30561,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Repair Android Runtime…"
+            "value": "Rebuild…"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "修复 Android Runtime…"
+            "value": "重建…"
           }
         }
       }

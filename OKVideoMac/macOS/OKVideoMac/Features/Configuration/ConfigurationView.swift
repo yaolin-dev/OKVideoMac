@@ -89,14 +89,22 @@ enum ConfigurationPresentationKind: String {
     }
 }
 
-private enum ConfigurationSheet: Identifiable {
-    case add
-    case details(StoredConfiguration)
+struct ProviderAddButton: View {
+    @EnvironmentObject private var state: AppState
+    @State private var adding = false
 
-    var id: String {
-        switch self {
-        case .add: return "add"
-        case .details(let record): return record.id.uuidString
+    var body: some View {
+        Button { adding = true } label: {
+            Label(L10n.string("common.add", fallback: "Add…"), systemImage: "plus")
+        }
+        .buttonStyle(.bordered)
+        .disabled(adding || state.isLoading)
+        .accessibilityIdentifier("provider-add")
+        .help(L10n.string("providers.add.subtitle", fallback: "Use a link, a TVBox configuration file, or an Xtream account."))
+        .sheet(isPresented: $adding) {
+            ProviderAddSheet(isPresented: $adding)
+                .environmentObject(state)
+                .frame(width: 620, height: 570)
         }
     }
 }
@@ -105,8 +113,7 @@ struct ConfigurationView: View {
     @EnvironmentObject private var state: AppState
     let embedded: Bool
     var editSearchScope: (() -> Void)?
-    @State private var sheet: ConfigurationSheet?
-    @State private var pendingDelete: StoredConfiguration?
+    @State private var details: StoredConfiguration?
 
     init(embedded: Bool = false, editSearchScope: (() -> Void)? = nil) { self.embedded = embedded; self.editSearchScope = editSearchScope }
 
@@ -119,83 +126,27 @@ struct ConfigurationView: View {
             }
         }
         .navigationTitle(embedded ? L10n.string(.sectionSettings) : L10n.string("configuration.title", fallback: "Video Providers"))
-        .sheet(item: $sheet) { destination in
-            switch destination {
-            case .add:
-                ProviderAddSheet(isPresented: sheetBinding)
-                    .environmentObject(state)
-                    .frame(width: 620, height: 570)
-            case .details(let record):
-                ProviderDetailsSheet(record: record, isPresented: sheetBinding)
-                    .environmentObject(state)
-                    .frame(width: 620, height: 570)
-            }
+        .sheet(item: $details) { record in
+            ProviderDetailsSheet(record: record, isPresented: Binding(
+                get: { details != nil }, set: { if !$0 { details = nil } }
+            ))
+            .environmentObject(state)
+            .frame(width: 620, height: 570)
         }
-        .alert(item: $pendingDelete) { record in
-            Alert(
-                title: Text(L10n.string("configuration.delete.title", fallback: "Delete “%@”?", record.name)),
-                message: Text(L10n.string("configuration.delete.message", fallback: "Favorites and history will not be deleted with the configuration.")),
-                primaryButton: .destructive(Text(L10n.string("common.delete", fallback: "Delete"))) {
-                    Task { await state.deleteConfiguration(record.id) }
-                },
-                secondaryButton: .cancel()
-            )
-        }
-    }
-
-    private var sheetBinding: Binding<Bool> {
-        Binding(get: { sheet != nil }, set: { if !$0 { sheet = nil } })
     }
 
     @ViewBuilder private var content: some View {
-        SourceSwitchFeedbackView(feedback: state.configurationSwitchFeedback)
-        SettingsCard {
-            SettingsControlRow(
-                icon: "plus", color: .indigo,
-                title: L10n.string("providers.add", fallback: "Add Provider"),
-                subtitle: L10n.string("providers.add.subtitle", fallback: "Use a link, a TVBox configuration file, or an Xtream account.")
-            ) {
-                Button(L10n.string("common.add", fallback: "Add…")) { sheet = .add }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(state.isLoading)
-                    .accessibilityIdentifier("provider-add")
-            }
+        if !embedded {
+            HStack { Spacer(); ProviderAddButton() }
         }
-
+        SourceSwitchFeedbackView(feedback: state.configurationSwitchFeedback)
         if let active = state.activeConfigurationRecord {
             SettingsSectionTitle(L10n.string("configuration.active", fallback: "Active"))
-            SettingsCard {
-                SettingsControlRow(
-                    icon: "checkmark.circle.fill", color: .green,
-                    title: active.name,
-                    subtitle: L10n.string("providers.current.subtitle", fallback: "%@ · Used for the video home page and search", ConfigurationPresentationKind.resolve(active).rawValue)
-                ) {
-                    if active.sourceKind == .remote {
-                        if state.refreshingConfigurationID == active.id {
-                            ProgressView().controlSize(.small)
-                            Button(L10n.string("common.cancel", fallback: "Cancel")) { state.cancelConfigurationRefresh() }
-                                .disabled(state.isCommittingConfigurationRefresh)
-                        } else {
-                            Button(L10n.string("providers.update", fallback: "Update")) {
-                                Task { await state.refreshActiveConfiguration() }
-                            }
-                            .disabled(state.isSwitchingConfiguration)
-                        }
-                    }
-                    Button(L10n.string("providers.details", fallback: "Details")) { sheet = .details(active) }
-                    Menu {
-                        Button(L10n.string("common.export", fallback: "Export")) { exportConfiguration(active, state: state) }
-                        Button(role: .destructive) { pendingDelete = active } label: { Text(L10n.string("common.delete", fallback: "Delete")) }
-                            .disabled(state.isLoading)
-                    } label: { Image(systemName: "ellipsis") }
-                    .menuStyle(.borderlessButton).fixedSize()
-                    .accessibilityLabel(L10n.string("providers.more", fallback: "More Actions"))
-                }
-            }
+            SettingsCard { providerRow(active, active: true) }
         }
 
         if let message = state.configurationRefreshMessage {
-            Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).settingsRowInset()
         }
 
         if let editSearchScope {
@@ -211,50 +162,66 @@ struct ConfigurationView: View {
             }.settingsAnchor("search-scope")
         }
 
+        let others = state.configurations.filter { !$0.isActive }
         SettingsSectionTitle(state.activeConfigurationRecord == nil ? SettingsL10n.string("settings.organized.sources.configurations", "Video Configurations") : SettingsL10n.string("settings.organized.sources.other", "Other Configurations"))
         SettingsCard {
-            if state.configurations.filter({ !$0.isActive }).isEmpty {
+            if others.isEmpty {
                 Text(state.configurations.isEmpty ? L10n.string("providers.empty", fallback: "Add a provider above to start watching.") : SettingsL10n.string("settings.organized.sources.no-other", "No other configurations have been added."))
                     .foregroundColor(.secondary).padding(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                ForEach(Array(state.configurations.filter { !$0.isActive }.enumerated()), id: \.element.id) { index, record in
-                    HStack(spacing: 12) {
-                        SettingsRowIcon(systemImage: record.isActive ? "checkmark.circle.fill" : "doc.text.fill", color: record.isActive ? .green : .indigo)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(record.name).font(.system(size: 13)).lineLimit(2)
-                            Text(ConfigurationPresentationKind.resolve(record).rawValue)
-                                .font(.caption).foregroundColor(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        if record.isActive {
-                            Text(L10n.string("configuration.active", fallback: "Active"))
-                                .font(.caption).foregroundColor(.secondary)
-                        } else {
-                            Button(L10n.string("configuration.activate", fallback: "Use This Provider")) {
-                                Task { await state.activateConfiguration(record.id) }
-                            }
-                            .disabled(state.isLoading)
-                        }
-                        Button(L10n.string("providers.details", fallback: "Details")) { sheet = .details(record) }
-                        Menu {
-                            Button(L10n.string("common.export", fallback: "Export")) { exportConfiguration(record, state: state) }
-                            Button(role: .destructive) { pendingDelete = record } label: {
-                                Text(L10n.string("common.delete", fallback: "Delete"))
-                            }
-                            .disabled(state.isLoading)
-                        } label: { Image(systemName: "ellipsis") }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .accessibilityLabel(L10n.string("providers.more", fallback: "More Actions"))
-                    }
-                    .padding(12)
-                    if index < state.configurations.filter { !$0.isActive }.count - 1 { SettingsDivider() }
+                ForEach(others) { record in
+                    if record.id != others.first?.id { SettingsDivider() }
+                    providerRow(record, active: false)
                 }
             }
         }
         Text(L10n.string("providers.list.help", fallback: "Each provider may contain several sites. Choose a site on the video home page."))
-            .font(.caption).foregroundColor(.secondary)
+            .font(.caption).foregroundColor(.secondary).settingsRowInset()
+    }
+
+    private func providerRow(_ record: StoredConfiguration, active: Bool) -> some View {
+        let kind = ConfigurationPresentationKind.resolve(record).rawValue
+        let detailLabel = L10n.string("providers.details", fallback: "Details") + " · " + record.name
+        return HStack(spacing: 10) {
+            SettingsRowIcon(systemImage: active ? "checkmark" : "doc.text", color: active ? .green : .indigo)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(record.name).lineLimit(2)
+                Text(active ? L10n.string("providers.current.subtitle", fallback: "%@ · Used for the video home page and search", kind) : kind)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            if !active {
+                Button(SettingsL10n.string("settings.common.use", "Use")) {
+                    Task { await state.activateConfiguration(record.id) }
+                }
+                .disabled(state.isLoading)
+                .help(L10n.string("configuration.activate", fallback: "Use This Provider"))
+            } else if record.sourceKind == .remote {
+                if state.refreshingConfigurationID == record.id {
+                    ProgressView().controlSize(.small)
+                    Button(L10n.string("common.cancel", fallback: "Cancel")) { state.cancelConfigurationRefresh() }
+                        .disabled(state.isCommittingConfigurationRefresh)
+                } else {
+                    Button(SettingsL10n.string("settings.providers.update.short", "Update")) {
+                        Task { await state.refreshActiveConfiguration() }
+                    }
+                    .disabled(state.isSwitchingConfiguration)
+                    .help(L10n.string("providers.update", fallback: "Update"))
+                }
+            }
+            if !active || record.sourceKind == .remote { Divider().frame(height: 14) }
+            Button { details = record } label: {
+                Image(systemName: "info.circle").font(.system(size: 16))
+                    .frame(width: 24, height: 26).contentShape(Rectangle())
+            }
+            .disabled(details != nil)
+            .help(detailLabel)
+            .accessibilityLabel(detailLabel)
+            .accessibilityIdentifier(active ? "provider-details-active" : "provider-details-other")
+        }
+        .buttonStyle(SettingsActionStyle())
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 }
 
@@ -323,10 +290,71 @@ private struct ProviderAddSheet: View {
     }
 }
 
+/// One immutable revision for parsing, diagnostics and relative resource resolution.
+/// Compare the bytes as well as the timestamp (a restore can reuse both ID and date).
+struct ProviderRevision: Equatable, Sendable {
+    let id: UUID
+    let updatedAt: Date
+    let baseURL: URL?
+    let data: Data
+
+    init(_ record: StoredConfiguration) {
+        id = record.id
+        updatedAt = record.updatedAt
+        baseURL = record.baseURL
+        data = record.rawData
+    }
+}
+
+/// Serial isolation also coalesces repeated opens while a parse is in progress.
+/// Only local metadata is cached. Reachability and profile state are always live.
+actor ProviderInspectionStore {
+    struct Inspection: Sendable {
+        let id = UUID()
+        let revision: ProviderRevision
+        let result: ConfigurationParseResult
+        let resources: [ConfigurationResourcePreflight.Resource]
+    }
+
+    private var recent: [Inspection] = []
+    private let parse: @Sendable (Data) throws -> ConfigurationParseResult
+
+    init(parse: @escaping @Sendable (Data) throws -> ConfigurationParseResult = {
+        try ConfigurationParser().parseWithDiagnostics($0)
+    }) {
+        self.parse = parse
+    }
+
+    func inspect(_ revision: ProviderRevision) throws -> Inspection {
+        try Task.checkCancellation()
+        if let hit = recent.first(where: { $0.revision == revision }) { return hit }
+        let result = try parse(revision.data)
+        let value = Inspection(revision: revision, result: result,
+            resources: ConfigurationResourcePreflight.resources(in: result.configuration, baseURL: revision.baseURL))
+        recent.removeAll { $0.revision.id == revision.id }
+        recent.insert(value, at: 0)
+        if recent.count > 3 { recent.removeLast() }
+        return value
+    }
+
+    func forActivation(_ record: StoredConfiguration) throws -> FongMiConfiguration {
+        try Task.checkCancellation()
+        if record.sourceKind != .xtream,
+           let hit = recent.first(where: { $0.revision == ProviderRevision(record) }) {
+            try ConfigurationValidator().validateUsable(hit.result.configuration, diagnostics: hit.result.diagnostics)
+            return hit.result.configuration
+        }
+        return try AppState.configurationContent(for: record)
+    }
+}
+
 private struct ProviderDetailsSheet: View {
     @EnvironmentObject private var state: AppState
     let record: StoredConfiguration
     @Binding var isPresented: Bool
+    @State private var inspection: ProviderInspectionStore.Inspection?
+    @State private var failedRevision: ProviderRevision?
+    @State private var confirmingDelete = false
     @State private var editingAccount = false
     @State private var editingNetwork = false
     @State private var depotTrail: [ConfigurationDepotSelection] = []
@@ -362,11 +390,18 @@ private struct ProviderDetailsSheet: View {
                                     title: L10n.string("providers.connection", fallback: "Connection"),
                                     subtitle: sourceDescription) { EmptyView() }
                             }
-                            if kind != .xtream,
-                               let result = try? ConfigurationParser().parseWithDiagnostics(currentRecord.rawData) {
-                                ConfigurationDiagnosticsView(diagnostics: result.diagnostics)
-                                ConfigurationResourceCheckView(configuration: result.configuration, baseURL: currentRecord.baseURL)
-                                    .id(currentRecord.id.uuidString + String(currentRecord.updatedAt.timeIntervalSince1970))
+                            if kind != .xtream {
+                                let revision = ProviderRevision(currentRecord)
+                                if let inspection, inspection.revision == revision {
+                                    ConfigurationDiagnosticsView(diagnostics: inspection.result.diagnostics)
+                                    ConfigurationResourceCheckView(resources: inspection.resources)
+                                        .id(inspection.id)
+                                } else if failedRevision == revision {
+                                    Text(SettingsL10n.string("settings.providers.inspect.failed", "Unable to read configuration details."))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    ProgressView().controlSize(.small)
+                                }
                             }
                             if !depotTrail.isEmpty {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -400,7 +435,7 @@ private struct ProviderDetailsSheet: View {
                                             title: L10n.string("providers.catpaw.import", fallback: "Import CatPaw Settings"),
                                             subtitle: L10n.string("providers.catpaw.import.help", fallback: "Use test0.db.json to replace this provider’s saved site, account, and cloud settings.")) {
                                             Button(L10n.string("common.choose", fallback: "Choose…")) { showingProfileImporter = true }
-                                                .disabled(importingProfile || state.isLoading)
+                                                .disabled(showingProfileImporter || importingProfile || state.isLoading)
                                         }
                                     }
                                 } else {
@@ -421,7 +456,27 @@ private struct ProviderDetailsSheet: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     HStack {
-                        Button(L10n.string("common.export", fallback: "Export")) { exportConfiguration(currentRecord, state: state) }
+                        SettingsMoreMenu {
+                            Button(L10n.string("common.export", fallback: "Export")) {
+                                exportConfiguration(currentRecord, state: state)
+                            }
+                            Divider()
+                            Button(L10n.string("common.delete", fallback: "Delete"), role: .destructive) {
+                                confirmingDelete = true
+                            }.disabled(state.isLoading)
+                        }
+                        .disabled(importingProfile)
+                        .alert(L10n.string("configuration.delete.title", fallback: "Delete “%@”?", currentRecord.name),
+                               isPresented: $confirmingDelete) {
+                            Button(L10n.string("common.cancel", fallback: "Cancel"), role: .cancel) {}
+                            Button(L10n.string("common.delete", fallback: "Delete"), role: .destructive) {
+                                let id = record.id
+                                isPresented = false
+                                Task { await state.deleteConfiguration(id) }
+                            }
+                        } message: {
+                            Text(L10n.string("configuration.delete.message", fallback: "Favorites and history will not be deleted with the configuration."))
+                        }
                         Spacer()
                         Button(L10n.string("common.done", fallback: "Done")) { isPresented = false }
                             .keyboardShortcut(.defaultAction).disabled(importingProfile)
@@ -430,6 +485,19 @@ private struct ProviderDetailsSheet: View {
             }
         }
         .interactiveDismissDisabled(importingProfile)
+        .task(id: ProviderRevision(currentRecord)) {
+            guard kind != .xtream else { return }
+            let revision = ProviderRevision(currentRecord)
+            do {
+                let value = try await state.providerInspections.inspect(revision)
+                try Task.checkCancellation()
+                guard revision == ProviderRevision(currentRecord) else { return }
+                inspection = value
+                failedRevision = nil
+            } catch {
+                if !Task.isCancelled { failedRevision = revision }
+            }
+        }
         .task(id: state.activeConfigurationRecord?.id) {
             supportsProfile = await state.canImportCatPawSettings(for: record.id)
         }
@@ -846,7 +914,7 @@ private struct ConfigurationImportSheet: View {
                             title: selectedFile?.lastPathComponent ?? L10n.string("providers.file.select", fallback: "Choose a TVBox Configuration"),
                             subtitle: L10n.string("providers.file.help", fallback: "JSON or text configuration. CatPaw settings files belong in the existing provider’s details.")) {
                             Button(L10n.string("common.choose", fallback: "Choose…")) { showingFileImporter = true }
-                                .disabled(isSubmitting)
+                                .disabled(showingFileImporter || isSubmitting)
                                 .accessibilityIdentifier("provider-choose-file")
                         }
                     }
@@ -1102,7 +1170,7 @@ private struct ConfigurationImportSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             ConfigurationDiagnosticsView(diagnostics: summary.diagnostics)
             if let configuration = summary.resourceConfiguration {
-                ConfigurationResourceCheckView(configuration: configuration, baseURL: summary.resourceBaseURL, startsAutomatically: true)
+                ImportedResourceCheck(configuration: configuration, baseURL: summary.resourceBaseURL)
                     .id(summary.configurationID)
             }
             ConfigurationDisclosureGroup(L10n.string("providers.compatibility-details", fallback: "Compatibility Details")) {
@@ -1240,17 +1308,34 @@ private struct ConfigurationDiagnosticsView: View {
 }
 
 
-private struct ConfigurationResourceCheckView: View {
+private struct ImportedResourceCheck: View {
     let configuration: FongMiConfiguration
     let baseURL: URL?
+    @State private var resources: [ConfigurationResourcePreflight.Resource]?
+
+    var body: some View {
+        if let resources {
+            ConfigurationResourceCheckView(resources: resources, startsAutomatically: true)
+        } else {
+            ProgressView().controlSize(.small).task {
+                let list = await Self.collect(configuration, baseURL: baseURL)
+                if !Task.isCancelled { resources = list }
+            }
+        }
+    }
+
+    private nonisolated static func collect(_ configuration: FongMiConfiguration, baseURL: URL?) async -> [ConfigurationResourcePreflight.Resource] {
+        ConfigurationResourcePreflight.resources(in: configuration, baseURL: baseURL)
+    }
+}
+
+private struct ConfigurationResourceCheckView: View {
+    let resources: [ConfigurationResourcePreflight.Resource]
     var startsAutomatically = false
     @State private var generation = 0
     @State private var checking = false
     @State private var results: [ConfigurationResourceCheck] = []
     @State private var completed = false
-    private var resources: [ConfigurationResourcePreflight.Resource] {
-        ConfigurationResourcePreflight.resources(in: configuration, baseURL: baseURL)
-    }
     var body: some View {
         if !resources.isEmpty {
             VStack(alignment: .leading, spacing: 8) {

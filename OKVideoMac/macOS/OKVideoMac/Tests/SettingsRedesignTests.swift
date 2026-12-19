@@ -247,6 +247,61 @@ private struct FongMiFlagsFactory: SpiderRuntimeFactory {
 
     }
 
+    func testSearchUsesVisibleControlNamesAndRevealsEveryDisclosure() throws {
+        let routes = [
+            "技术详情": "runtime-details", "匹配说明": "matching-details", "备份范围": "backup-scope",
+            "清理图片缓存": "image-cache", "清除观看历史": "watch-history", "源网络设置…": "providers",
+            "默认 EPG 地址": "epg", "媒体播放使用系统代理": "media-network", "自动检查更新": "updates",
+            "clear image cache": "image-cache", "ＴＥＣＨＮＩＣＡＬ details": "runtime-details"
+        ]
+        for (word, section) in routes {
+            XCTAssertTrue(SettingsSearchEntry.matching(word).contains { $0.sectionID == section }, word)
+        }
+        for entry in SettingsSearchEntry.all {
+            for key in entry.controlKeys {
+                let label = SettingsL10n.string(key, "")
+                XCTAssertFalse(label.isEmpty, key)
+                XCTAssertTrue(SettingsSearchEntry.matching(label).contains { $0.id == entry.id }, key)
+            }
+        }
+        let navigation = SettingsNavigationState()
+        for id in SettingsDisclosureID.allCases {
+            let entry = try XCTUnwrap(SettingsSearchEntry.all.first { $0.sectionID == id.rawValue })
+            navigation.select(entry.pane, sectionID: entry.sectionID, tab: entry.tab)
+            XCTAssertTrue(navigation.expandedSections.contains(entry.sectionID))
+            XCTAssertEqual(navigation.focus?.isExpansion, false)
+            navigation.toggleDisclosure(entry.sectionID)
+            XCTAssertFalse(navigation.expandedSections.contains(entry.sectionID))
+            XCTAssertNil(navigation.focus)
+        }
+    }
+
+    func testPaneScrollMemoryIsLocalAndClampedAfterLayoutChanges() {
+        let navigation = SettingsNavigationState()
+        navigation.select(.configurations)
+        navigation.scrollPosition.record(217, limit: 520)
+        navigation.select(.liveSources)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 400), 0)
+        navigation.scrollPosition.record(418, limit: 400)
+        navigation.select(.configurations)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 620), 217)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 53), 53)
+        navigation.select(.liveSources)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 820), 820)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: -50), 0)
+        navigation.select(.data)
+        navigation.scrollPosition.record(49, limit: 70)
+        navigation.dataTab = .backup
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 70), 0)
+        navigation.toggleDisclosure("backup-scope")
+        XCTAssertEqual(navigation.focus?.isExpansion, true)
+        navigation.dataTab = .privacy
+        XCTAssertNil(navigation.focus)
+        XCTAssertEqual(navigation.scrollPosition.restored(limit: 70), 49)
+        XCTAssertTrue(navigation.expandedSections.contains("backup-scope"))
+        XCTAssertTrue(SettingsNavigationState().expandedSections.isEmpty)
+    }
+
     func testFinishingAnOldSearchHighlightCannotClearNewDestination() {
         let navigation = SettingsNavigationState()
         navigation.select(.details, sectionID: "tmdb-connection")
@@ -262,6 +317,45 @@ private struct FongMiFlagsFactory: SpiderRuntimeFactory {
         let state = AppState(environment: nil)
         let result = await state.clearPosterCache()
         XCTAssertFalse(result)
+    }
+
+    func testEPGEditorKeepsCustomDraftAndOnlyUpdatesSelectedSource() throws {
+        let id = UUID(), other = UUID()
+        let url = "https://example.invalid/provider.xml"
+        var preferences = EPGPreferences(defaultEPGURL: "https://example.invalid/default.xml")
+        preferences.sources[id.uuidString] = EPGSourcePreference(mode: .custom, customEPGURL: url)
+        let edit = SourceEPGEdit(id: id, name: "Test", original: preferences.source(id))
+        XCTAssertFalse(edit.hasChanges(mode: .custom, url: url))
+        XCTAssertTrue(edit.hasChanges(mode: .custom, url: ""))
+        XCTAssertTrue(edit.hasChanges(mode: .automatic, url: url))
+        preferences.sources[other.uuidString] = EPGSourcePreference(mode: .disabled)
+        let changed = edit.applying(mode: .disabled, url: url, to: preferences)
+        XCTAssertEqual(changed.source(id).mode, .disabled)
+        XCTAssertEqual(changed.source(id).customEPGURL, url)
+        XCTAssertEqual(changed.source(other), preferences.source(other))
+        XCTAssertEqual(changed.defaultEPGURL, preferences.defaultEPGURL)
+        XCTAssertEqual(preferences.source(id).mode, .custom)
+        let automatic = SourceEPGEdit(id: id, name: "Test", original: .init())
+        XCTAssertFalse(automatic.hasChanges(mode: .automatic, url: url))
+        XCTAssertThrowsError(try automatic.applying(mode: .custom, url: "invalid", to: preferences).validated())
+    }
+
+    func testLiveSettingsClassifiesChangedSourceWithoutLoadingChannels() async throws {
+        let live = LiveConfiguration(name: "Sample", url: "opaque:test", api: "csp_Live")
+        let record = StoredConfiguration(name: "Sample", sourceKind: .pasted,
+            rawData: try JSONEncoder().encode(FongMiConfiguration(lives: [live])))
+        let reference = ProviderLiveReference(configurationID: record.id,
+            configurationRevision: CategoryConfigurationRevision.make(record: record), live: live)
+        let playlist = Data("Group,#genre#\nItem,https://example.invalid/live".utf8)
+        var source = StoredLiveSource(name: "Sample", sourceKind: .pasted,
+            rawData: try LiveSourceDocument.attaching(LiveSourceDefaults(live), to: playlist, provider: reference))
+        let provider = await LiveSettingsSourceInfo.read(source)
+        XCTAssertTrue(provider.isProvider)
+        XCTAssertEqual(provider.data, source.rawData)
+        source.rawData = playlist
+        let plain = await LiveSettingsSourceInfo.read(source)
+        XCTAssertFalse(plain.isProvider)
+        XCTAssertNotEqual(provider.data, plain.data)
     }
 
     func testUnloadedLiveSourceDoesNotClaimAnEmbeddedGuideWasDetected() {
@@ -378,6 +472,7 @@ private struct FongMiFlagsFactory: SpiderRuntimeFactory {
         for (label, width, height, appearance) in [
             ("default", 1020.0, 680.0, NSAppearance.Name.aqua),
             ("narrow", 680.0, 540.0, .aqua),
+            ("wide", 1149.0, 928.0, .aqua),
             ("dark", 980.0, 720.0, .darkAqua)
         ] {
             for pane in SettingsPane.allCases {
@@ -548,6 +643,75 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
     }
 }
 
+
+@MainActor final class SettingsProviderInspectionTests: XCTestCase {
+    private func fixture() -> StoredConfiguration {
+        let data = Data(#"{"sites":[{"key":"a","name":"Example","type":3,"api":"./a.js","ext":"./a.js"}],"lives":[{}]}"#.utf8)
+        return StoredConfiguration(name: "Example", sourceKind: .pasted,
+            baseURL: URL(string: "https://example.invalid/base/"), rawData: data)
+    }
+
+    func testRepeatedDetailsShareOffMainParseAndKeepDiagnosticsAndResources() async throws {
+        let store = ProviderInspectionStore { bytes in
+            XCTAssertFalse(Thread.isMainThread)
+            return try ConfigurationParser().parseWithDiagnostics(bytes)
+        }
+        let record = fixture(), revision = ProviderRevision(record)
+        let first = Task { try await store.inspect(revision) }
+        let next = Task { try await store.inspect(revision) }
+        let a = try await first.value
+        let b = try await next.value
+        XCTAssertEqual(a.id, b.id)
+        XCTAssertEqual(a.result.diagnostics.first?.path, "lives[0]")
+        XCTAssertEqual(a.resources.count, 1)
+        XCTAssertEqual(a.resources.first?.fields, ["sites[0].api", "sites[0].ext"])
+        XCTAssertEqual(a.resources.first?.url.absoluteString, "https://example.invalid/base/a.js")
+        let activation = try await store.forActivation(record)
+        XCTAssertEqual(activation, a.result.configuration)
+    }
+
+    func testCacheChangesWithDataBaseURLDateAndIdentity() async throws {
+        let store = ProviderInspectionStore()
+        var record = fixture()
+        let first = try await store.inspect(ProviderRevision(record))
+        record.baseURL = URL(string: "https://example.invalid/new/")
+        let moved = try await store.inspect(ProviderRevision(record))
+        XCTAssertNotEqual(moved.id, first.id)
+        XCTAssertEqual(moved.resources.first?.url.path, "/new/a.js")
+        record.updatedAt.addTimeInterval(1)
+        let refreshed = try await store.inspect(ProviderRevision(record))
+        XCTAssertNotEqual(moved.id, refreshed.id)
+        record.rawData = Data(#"{"sites":[{"key":"b","name":"Other","type":3,"api":"csp_Example"}]}"#.utf8)
+        let changed = try await store.inspect(ProviderRevision(record))
+        XCTAssertTrue(changed.resources.isEmpty)
+        XCTAssertEqual(changed.result.configuration.sites.first?.key, "b")
+        let other = StoredConfiguration(name: record.name, sourceKind: record.sourceKind,
+            baseURL: record.baseURL, rawData: record.rawData, updatedAt: record.updatedAt)
+        let independent = try await store.inspect(ProviderRevision(other))
+        XCTAssertNotEqual(independent.id, changed.id)
+        for _ in 0..<3 { _ = try await store.inspect(ProviderRevision(fixture())) }
+        let evicted = try await store.inspect(ProviderRevision(other))
+        XCTAssertNotEqual(independent.id, evicted.id)
+    }
+
+    func testInspectionCannotBypassActivationValidationOrReuseInvalidContent() async throws {
+        let store = ProviderInspectionStore()
+        var record = fixture()
+        let initial = try await store.forActivation(record)
+        XCTAssertEqual(initial.sites.first?.key, "a")
+        record.rawData = Data("{}".utf8)
+        _ = try await store.inspect(ProviderRevision(record))
+        do {
+            _ = try await store.forActivation(record)
+            XCTFail("A readable but empty configuration cannot be activated")
+        } catch { XCTAssertTrue(error is AppError) }
+        record.rawData = Data("[".utf8)
+        do {
+            _ = try await store.inspect(ProviderRevision(record))
+            XCTFail("A broken revision must not show earlier diagnostics")
+        } catch { XCTAssertTrue(error is AppError) }
+    }
+}
 
 @MainActor final class SettingsConfigurationRefreshTests: XCTestCase {
     func testDepotRefreshPersistsSelectedChildForFutureRefresh() async throws {
@@ -747,8 +911,10 @@ private actor SettingsSuspendedLiveHTTP: HTTPClient {
     private func fixture() async throws -> (URL, AppState, StoredConfiguration) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SettingsBackup-\(UUID())")
         let db = try SQLiteStore(databaseURL: root.appendingPathComponent("test.sqlite"))
+        // Backup inspection requires at least one usable site, just like activation.
+        let content = #"{"sites":[{"key":"example","name":"Example","type":1,"api":"https://example.invalid/api"}]}"#
         let configuration = StoredConfiguration(name: "Backup fixture", sourceKind: .pasted,
-            rawData: Data(("{}" + String(repeating: " ", count: 1_000_000)).utf8), isActive: true)
+            rawData: Data((content + String(repeating: " ", count: 1_000_000)).utf8), isActive: true)
         try await db.saveConfiguration(configuration)
         let state = AppState(environment: nil, liveReferenceStore: db)
         try state.setSettingsConfigurationsForTesting([configuration])

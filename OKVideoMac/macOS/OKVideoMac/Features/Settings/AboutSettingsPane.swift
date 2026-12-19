@@ -15,13 +15,13 @@ struct AboutSettingsPane: View {
             SettingsCard {
                 SettingsInfoRow(icon: "desktopcomputer", color: .secondary,
                     title: SettingsL10n.string("settings.organized.about.system", "System"), subtitle: state.systemDescription, value: state.architectureDescription)
-            }
-            SettingsDisclosure("credits", title: SettingsL10n.string("settings.organized.about.credits", "Acknowledgements & Scope")) {
-                TMDBAttributionView(expanded: true).padding(16)
+            }.settingsAnchor("app-info")
+            SettingsDisclosure(.credits, title: SettingsL10n.string("settings.organized.about.credits", "Acknowledgements & Scope")) {
+                TMDBAttributionView(expanded: true).settingsRowInset().padding(.vertical, 12)
                 Text(SettingsL10n.string("settings.advanced.security.no-content", "The app does not include media providers, accounts, cookies, resolver URLs, or DRM keys."))
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 16)
+                    .font(.callout).foregroundStyle(.secondary).settingsRowInset()
                 Text(SettingsL10n.string("settings.advanced.security.compatibility", "The minimum supported system is macOS 12.0. DRM, TVBus, and ForceTech are not executed."))
-                    .font(.caption).foregroundStyle(.secondary).padding(16)
+                    .font(.caption).foregroundStyle(.secondary).settingsRowInset().padding(.vertical, 12)
             }
         }
     }
@@ -48,7 +48,7 @@ struct AppUpdateSettingsSection: View {
                     .disabled(!updates.canCheckForUpdates)
             }
             if let error = updates.configurationError {
-                Text(error).font(.caption).foregroundColor(.red).padding(18)
+                Text(error).font(.caption).foregroundColor(.red).settingsRowInset().padding(.vertical, 12)
             }
         }
     }

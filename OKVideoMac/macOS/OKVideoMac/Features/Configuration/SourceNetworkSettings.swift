@@ -26,6 +26,7 @@ struct SourceNetworkSettings: View {
                     }
                 }
                 Toggle("使用此源提供的代理规则", isOn: $selection.useConfiguredProxies)
+                    .toggleStyle(.switch)
                     .disabled(configuration.proxy.isEmpty && !selection.useConfiguredProxies)
                 Text("此源包含 \(configuration.proxy.count) 组代理规则。网络选项只保存在本机，不修改源文件。")
                     .font(.caption).foregroundColor(.secondary)
@@ -52,7 +53,7 @@ struct SourceNetworkSettings: View {
             guard capturedRecord == nil else { return }
             capturedRecord = record
             do {
-                configuration = try AppState.configurationContent(for: record)
+                configuration = try state.activeNetworkConfiguration(for: record)
                 selection = try state.sourceNetworkSelection(for: record.id)
             } catch { message = RuntimeUserFacingMessageMapper.message(for: error) }
         }

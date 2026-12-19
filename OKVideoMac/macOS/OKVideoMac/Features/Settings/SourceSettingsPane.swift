@@ -8,6 +8,7 @@ struct SourceSettingsPane: View {
         SettingsPage(title: SettingsPane.configurations.title,
             subtitle: SettingsL10n.string("settings.organized.sources.subtitle", "Manage configurations and their default search sites")) {
             ConfigurationView(embedded: true, editSearchScope: { editingScope = true })
+                .disabled(editingScope)
                 .settingsAnchor("providers")
         }
         .sheet(isPresented: $editingScope) {
@@ -30,16 +31,15 @@ struct SearchScopeSettingsEditor: View {
     private var draft: SearchSiteScope { .init(mode: mode, selectedSiteKeys: selectedKeys) }
     private var hasChanges: Bool { draft != original }
     private var configurationIsCurrent: Bool { configurationID != nil && configurationID == state.activeConfigurationRecord?.id }
-    private var valid: Bool {
-        mode == .all || !SearchSiteScopePolicy.effectiveSiteKeys(scope: draft, options: state.searchScopeSiteOptions).isEmpty
-    }
     var body: some View {
+        let options = state.searchScopeSiteOptions
+        let valid = mode == .all || !SearchSiteScopePolicy.effectiveSiteKeys(scope: draft, options: options).isEmpty
         VStack(alignment: .leading, spacing: 16) {
             SettingsSheetHeader(title: SettingsL10n.string("settings.search.default-scope.section", "Default Search Scope"),
                 subtitle: state.activeConfigurationRecord?.name ?? SettingsL10n.string("settings.common.not-set", "Not Set"))
             Text(SettingsL10n.string("settings.organized.search.scope.help", "Saved for this configuration only. Changes apply to the next Home or Search request."))
                 .font(.callout).foregroundStyle(.secondary)
-            SearchScopeEditorContent(options: state.searchScopeSiteOptions, mode: $mode,
+            SearchScopeEditorContent(options: options, mode: $mode,
                 selectedKeys: $selectedKeys, filterText: $filterText)
                 .frame(minHeight: 300, maxHeight: .infinity)
                 .disabled(isSaving || !configurationIsCurrent)
@@ -74,7 +74,8 @@ struct SearchScopeSettingsEditor: View {
     }
     private func close() { if hasChanges { discardChanges = true } else { dismiss() } }
     private func save() {
-        guard configurationIsCurrent, valid, !isSaving else { return }
+        guard configurationIsCurrent, !isSaving,
+              mode == .all || !SearchSiteScopePolicy.effectiveSiteKeys(scope: draft, options: state.searchScopeSiteOptions).isEmpty else { return }
         isSaving = true; errorMessage = nil
         let value = draft
         Task {

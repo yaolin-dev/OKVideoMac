@@ -64,6 +64,8 @@ private struct TMDBConnectionSummary: View {
                 Button(runtime.credentialKind == nil
                     ? SettingsL10n.string("settings.organized.tmdb.configure", "Configure…")
                     : SettingsL10n.string("settings.organized.tmdb.manage", "Manage…")) { showingEditor = true }
+                    .buttonStyle(SettingsActionStyle())
+                    .disabled(showingEditor)
             }
             Text(SettingsL10n.string("settings.organized.tmdb.scope", "Automatic selection uses TMDB only when the API and image connections are ready. The current page keeps its layout."))
                 .font(.caption).foregroundStyle(.secondary)
@@ -131,28 +133,32 @@ struct DetailPresentationPicker: View {
 
 struct TMDBRelaxedMatchingSetting: View {
     @AppStorage(TMDBMatchingPreferences.key) private var enabled = false
-    @State private var detailsExpanded = false
+    @EnvironmentObject private var navigation: SettingsNavigationState
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-        HStack {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(L10n.string("tmdb.match.relaxed.title", fallback: "Relaxed Detail Matching"))
-                Text(SettingsL10n.string("settings.organized.tmdb.match.short", "Allows a unique title match when source information is incomplete."))
-                    .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(L10n.string("tmdb.match.relaxed.title", fallback: "Relaxed Detail Matching"))
+                    Text(SettingsL10n.string("settings.organized.tmdb.match.short", "Allows a unique title match when source information is incomplete."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle(L10n.string("tmdb.match.relaxed.title", fallback: "Relaxed Detail Matching"), isOn: $enabled)
+                    .labelsHidden().toggleStyle(.switch).accessibilityIdentifier("tmdb.match.relaxed-setting")
+            }.padding(12)
+            SettingsDivider()
+            let section = SettingsDisclosureID.matching.rawValue
+            VStack(alignment: .leading, spacing: 0) {
+                SettingsDisclosureHeader(id: section,
+                    title: SettingsL10n.string("settings.organized.tmdb.match.help", "Matching Details"))
+                if navigation.expandedSections.contains(section) {
+                    Text(L10n.string("tmdb.match.relaxed.explanation", fallback: "When source information is incomplete, automatically use the only TMDB movie or series with a matching title. Incorrect matches are possible; you can change the match in More. Explicit conflicts still require review."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12).padding(.bottom, 12)
+                }
             }
-            Spacer()
-            Toggle(L10n.string("tmdb.match.relaxed.title", fallback: "Relaxed Detail Matching"), isOn: $enabled)
-                .labelsHidden().toggleStyle(.switch).accessibilityIdentifier("tmdb.match.relaxed-setting")
-        }.padding(12)
-        SettingsDivider()
-        SettingsDisclosureHeader(id: "matching-details",
-            title: SettingsL10n.string("settings.organized.tmdb.match.help", "Matching Details"),
-            expanded: $detailsExpanded)
-        if detailsExpanded {
-            Text(L10n.string("tmdb.match.relaxed.explanation", fallback: "When source information is incomplete, automatically use the only TMDB movie or series with a matching title. Incorrect matches are possible; you can change the match in More. Explicit conflicts still require review."))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12).padding(.bottom, 12)
-        }
+            .accessibilityElement(children: .contain)
+            .settingsAnchor(section)
         }
     }
 }

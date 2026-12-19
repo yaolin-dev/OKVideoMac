@@ -18,7 +18,9 @@ struct DataSettingsPane: View {
         VStack(alignment: .leading, spacing: 0) {
             Picker(SettingsL10n.string("settings.organized.data.sections", "Data Categories"), selection: $navigation.dataTab) {
                 ForEach(SettingsDataTab.allCases) { tab in Text(tab.title).tag(tab) }
-            }.labelsHidden().pickerStyle(.segmented).disabled(state.isBackupBusy).frame(maxWidth: 440).padding(.horizontal, 32).padding(.top, 4).padding(.bottom, 12)
+            }.labelsHidden().pickerStyle(.segmented).disabled(state.isBackupBusy)
+                .frame(maxWidth: 440).padding(.horizontal, SettingsLayout.textInset)
+                .padding(.top, 4).padding(.bottom, 12).settingsColumn()
             switch navigation.dataTab {
             case .privacy: privacySettings
             case .storage: cacheSettings
@@ -109,7 +111,7 @@ struct DataSettingsPane: View {
             historyCard
             if let diagnostics {
                 SettingsSectionTitle(SettingsL10n.string("settings.organized.privacy.diagnostics", "Crash Reports"))
-                SettingsCard { CrashDiagnosticsControls(diagnostics: diagnostics).padding(16).frame(maxWidth: .infinity, alignment: .leading) }
+                SettingsCard { CrashDiagnosticsControls(diagnostics: diagnostics).settingsRowInset().padding(.vertical, 12) }
                     .settingsAnchor("crash-reports")
             }
         }
@@ -141,7 +143,7 @@ struct DataSettingsPane: View {
                     }
                 }
             }.settingsAnchor("image-cache")
-            if let cacheMessage = state.posterCacheOperationMessage { Text(cacheMessage).font(.caption).foregroundStyle(.secondary) }
+            if let cacheMessage = state.posterCacheOperationMessage { Text(cacheMessage).font(.caption).foregroundStyle(.secondary).settingsRowInset() }
 
             SettingsCard {
                 SettingsControlRow(icon: "externaldrive", color: .secondary,
@@ -151,7 +153,7 @@ struct DataSettingsPane: View {
                         navigation.select(.advanced, sectionID: "maintenance")
                     }
                 }
-            }
+            }.settingsAnchor("android-storage")
         }
         .task { await refreshCacheSize() }
     }
@@ -171,9 +173,9 @@ struct DataSettingsPane: View {
                             historyDeletionName = state.activeConfigurationRecord?.name ?? ""
                             pendingHistoryDeletion = records
                         }
-                        .disabled(records.isEmpty)
+                        .foregroundStyle(.red).disabled(records.isEmpty)
                     }
-                }
+                }.settingsAnchor("watch-history")
             }
     }
 
@@ -240,7 +242,7 @@ struct DataSettingsPane: View {
             }.settingsAnchor("backup")
 
             Text(SettingsL10n.string("settings.organized.backup.not-whole-app", "This is a configuration backup, not a complete backup of the application."))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary).settingsRowInset()
 
             if state.isBackupBusy || state.backupOperationMessage != nil {
                 SettingsSectionTitle(SettingsL10n.string("settings.common.status", "Status"))
@@ -260,19 +262,19 @@ struct DataSettingsPane: View {
                         .foregroundColor(.secondary)
                         Spacer()
                     }
-                    .padding(16)
+                    .settingsRowInset().padding(.vertical, 12)
                 }
             }
 
-            SettingsDisclosure("backup-scope", title: SettingsL10n.string("settings.organized.backup.scope", "Included Data & Exclusions")) {
+            SettingsDisclosure(.backup, title: SettingsL10n.string("settings.organized.backup.scope", "Included Data & Exclusions")) {
                 Text(SettingsL10n.string("settings.organized.backup.includes", "Includes this configuration’s history, favorites, skip rules, completion markers, and saved danmaku bindings."))
-                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 16)
+                    .font(.callout).foregroundStyle(.secondary).settingsRowInset().padding(.top, 12)
                 Label(
                     SettingsL10n.string("settings.backup.security.message", "Backups do not export Keychain items, cloud account status, QR codes, temporary playback URLs, or Android virtual machine data. Original configuration text is included and may contain private provider URLs. The file is not encrypted, so store it securely. If cloud authorization is no longer valid after a restore, the player will request it again."),
                     systemImage: "lock.shield.fill"
                 )
                 .foregroundColor(.secondary)
-                .padding(18)
+                .settingsRowInset().padding(.vertical, 12)
             }
         }
     }

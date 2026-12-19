@@ -51,6 +51,8 @@ private struct EPGSettingsSection: View {
                     }
                     Spacer()
                     Button(SettingsL10n.string("settings.organized.common.edit", "Edit…")) { editingURL = true }
+                        .buttonStyle(SettingsActionStyle())
+                        .disabled(editingURL)
                 }
                 if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.red) }
                 if state.isSavingEPGPreferences { ProgressView().controlSize(.small) }
@@ -102,31 +104,72 @@ private struct DefaultEPGEditor: View {
     }
 }
 
+/// Keep a draft independent of the playlist payload and of later list refreshes.
+struct SourceEPGEdit: Identifiable {
+    let id: UUID
+    let name: String
+    let original: EPGSourcePreference
+
+    func hasChanges(mode: EPGSourceMode, url: String) -> Bool {
+        mode != original.mode || (mode == .custom && url != (original.customEPGURL ?? ""))
+    }
+
+    func applying(mode: EPGSourceMode, url: String, to preferences: EPGPreferences) -> EPGPreferences {
+        var next = preferences
+        next.sources[id.uuidString] = EPGSourcePreference(mode: mode, customEPGURL: url)
+        return next
+    }
+}
+
+/// An explicit read of the presentation state in the button's body invalidates
+/// it on the first click, without waiting for the next update of the source list.
+private struct SourceEPGButton: View {
+    @EnvironmentObject private var state: AppState
+    let id: UUID
+    let name: String
+    @State private var edit: SourceEPGEdit?
+
+    var body: some View {
+        Button(SettingsL10n.string("settings.epg.edit", "Programme Guide…")) {
+            edit = SourceEPGEdit(id: id, name: name, original: state.epgPreferences.source(id))
+        }
+        .buttonStyle(SettingsActionStyle())
+        .fixedSize()
+        .disabled(edit != nil || state.isSavingEPGPreferences)
+        .accessibilityIdentifier("settings.live.epg.edit")
+        .sheet(item: $edit) { draft in
+            SourceEPGSettingsSheet(edit: draft).environmentObject(state)
+        }
+    }
+}
+
 private struct SourceEPGSettingsSheet: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
-    let source: StoredLiveSource
+    let edit: SourceEPGEdit
     @State private var discard = false
-    private let original: EPGSourcePreference
     @State private var mode: EPGSourceMode
     @State private var urlDraft: String
     @State private var errorMessage: String?
 
-    init(source: StoredLiveSource, preference: EPGSourcePreference) {
-        self.source = source
-        self.original = preference
-        _mode = State(initialValue: preference.mode)
-        _urlDraft = State(initialValue: preference.customEPGURL ?? "")
+    init(edit: SourceEPGEdit) {
+        self.edit = edit
+        _mode = State(initialValue: edit.original.mode)
+        _urlDraft = State(initialValue: edit.original.customEPGURL ?? "")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(source.name).font(.headline)
+            SettingsSheetHeader(title: SettingsL10n.string("settings.epg.title", "EPG / Programme Guide"),
+                subtitle: edit.name).lineLimit(2)
             Picker(SettingsL10n.string("settings.epg.title", "EPG / Programme Guide"), selection: $mode) {
                 Text(SettingsL10n.string("settings.epg.automatic", "Automatic")).tag(EPGSourceMode.automatic)
                 Text(SettingsL10n.string("settings.epg.custom", "Custom")).tag(EPGSourceMode.custom)
                 Text(SettingsL10n.string("settings.epg.disabled", "Do Not Use EPG")).tag(EPGSourceMode.disabled)
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityIdentifier("settings.live.epg.mode")
             if mode == .custom {
                 TextField(SettingsL10n.string("settings.epg.custom-url", "EPG URL"), text: $urlDraft)
                     .textFieldStyle(.roundedBorder)
@@ -157,12 +200,12 @@ private struct SourceEPGSettingsSheet: View {
         }
     }
     private var hasChanges: Bool {
-        mode != original.mode || (mode == .custom && urlDraft != (original.customEPGURL ?? ""))
+        edit.hasChanges(mode: mode, url: urlDraft)
     }
     private func save() {
-        guard state.liveSources.contains(where: { $0.id == source.id }) else { dismiss(); return }
-        var next = state.epgPreferences
-        next.sources[source.id.uuidString] = EPGSourcePreference(mode: mode, customEPGURL: urlDraft)
+        guard !state.isSavingEPGPreferences, hasChanges else { return }
+        guard state.liveSources.contains(where: { $0.id == edit.id }) else { dismiss(); return }
+        let next = edit.applying(mode: mode, url: urlDraft, to: state.epgPreferences)
         errorMessage = nil
         Task {
             if await state.saveEPGPreferences(next) { dismiss() }
@@ -171,75 +214,23 @@ private struct SourceEPGSettingsSheet: View {
     }
 }
 
-struct LiveSourceSettingsPane: View {
+struct LiveSourceAddMenu: View {
     @EnvironmentObject private var state: AppState
     @State private var showingImport = false
     @State private var showingFileImporter = false
-    @State private var pendingDelete: StoredLiveSource?
-    @State private var epgEditingSource: StoredLiveSource?
 
     var body: some View {
-        SettingsPage(
-            title: SettingsPane.liveSources.title,
-            subtitle: SettingsL10n.string("settings.live.subtitle", "Import, refresh, and maintain live TV channel lists")
-        ) {
-            HStack {
-                SettingsSectionTitle(SettingsL10n.string("settings.live.manage.section", "Source Management"))
-                Spacer()
-                Menu {
-                    Button(SettingsL10n.string("settings.live.add-url.title", "Add from URL or Pasted Content")) { showingImport = true }
-                    Button(SettingsL10n.string("settings.live.import-file.title", "Import Local Live TV File")) { showingFileImporter = true }
-                } label: { Label(SettingsL10n.string("settings.organized.live.add", "Add Live Source"), systemImage: "plus") }
-                    .fixedSize()
-            }.settingsAnchor("live-sources")
-
-            if state.liveSources.isEmpty {
-                SettingsCard {
-                    VStack(spacing: 12) {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 30))
-                            .foregroundColor(.secondary)
-                        Text(SettingsL10n.string("settings.live.empty.title", "No Live TV Sources"))
-                            .font(.headline)
-                        Text(SettingsL10n.string("settings.live.empty.subtitle", "Supports remote URLs, local M3U/M3U8/TXT/JSON files, and pasted content."))
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(28)
-                }
-            } else {
-                SettingsCard {
-                    ForEach(Array(state.liveSources.enumerated()), id: \.element.id) {
-                        index, source in
-                        if index > 0 {
-                            SettingsDivider()
-                        }
-                        sourceRow(source)
-                    }
-                }
-            }
-
-            EPGSettingsSection()
-
-            SettingsSectionTitle(SettingsL10n.string("settings.common.about.section", "About"))
-            SettingsCard {
-                Label(
-                    SettingsL10n.string("settings.live.management.note", "Use the Live TV page to browse and play channels. Add, remove, and update sources here."),
-                    systemImage: "info.circle"
-                )
-                .foregroundColor(.secondary)
-                .padding(18)
-            }
-        }
+        Menu {
+            Button(SettingsL10n.string("settings.live.add-url.title", "Add from URL or Pasted Content")) { showingImport = true }
+            Button(SettingsL10n.string("settings.live.import-file.title", "Import Local Live TV File")) { showingFileImporter = true }
+        } label: { Label(SettingsL10n.string("settings.common.add", "Add…"), systemImage: "plus") }
+        .fixedSize()
+        .disabled(showingImport || showingFileImporter)
+        .help(SettingsL10n.string("settings.organized.live.add", "Add Live Source"))
         .sheet(isPresented: $showingImport) {
             LiveSourceImportSheet(isPresented: $showingImport)
                 .environmentObject(state)
                 .frame(width: 620, height: 500)
-        }
-        .sheet(item: $epgEditingSource) { source in
-            SourceEPGSettingsSheet(source: source, preference: state.epgPreferences.source(source.id))
-                .environmentObject(state)
         }
         .fileImporter(
             isPresented: $showingFileImporter,
@@ -262,6 +253,68 @@ struct LiveSourceSettingsPane: View {
                 )
             }
         }
+    }
+
+    private var liveFileTypes: [UTType] {
+        var types: [UTType] = [.plainText, .json]
+        if let m3u = UTType(filenameExtension: "m3u") {
+            types.append(m3u)
+        }
+        if let m3u8 = UTType(filenameExtension: "m3u8") {
+            types.append(m3u8)
+        }
+        return types
+    }
+}
+
+struct LiveSourceSettingsPane: View {
+    @EnvironmentObject private var state: AppState
+    @State private var pendingDelete: StoredLiveSource?
+
+    var body: some View {
+        SettingsPage(
+            title: SettingsPane.liveSources.title,
+            subtitle: SettingsL10n.string("settings.live.subtitle", "Import, refresh, and maintain live TV channel lists")
+        ) {
+            SettingsSectionTitle(SettingsL10n.string("settings.live.manage.section", "Source Management"))
+                .settingsAnchor("live-sources")
+
+            if state.liveSources.isEmpty {
+                SettingsCard {
+                    VStack(spacing: 12) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 30))
+                            .foregroundColor(.secondary)
+                        Text(SettingsL10n.string("settings.live.empty.title", "No Live TV Sources"))
+                            .font(.headline)
+                        Text(SettingsL10n.string("settings.live.empty.subtitle", "Supports remote URLs, local M3U/M3U8/TXT/JSON files, and pasted content."))
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+                }
+            } else {
+                SettingsCard {
+                    ForEach(state.liveSources) { source in
+                        if source.id != state.liveSources.first?.id { SettingsDivider() }
+                        LiveSettingsSourceRow(source: source) { pendingDelete = source }
+                    }
+                }
+            }
+
+            EPGSettingsSection()
+
+            SettingsSectionTitle(SettingsL10n.string("settings.common.about.section", "About"))
+            SettingsCard {
+                Label(
+                    SettingsL10n.string("settings.live.management.note", "Use the Live TV page to browse and play channels. Add, remove, and update sources here."),
+                    systemImage: "info.circle"
+                )
+                .foregroundColor(.secondary)
+                .settingsRowInset().padding(.vertical, 12)
+            }
+        }
         .alert(item: $pendingDelete) { source in
             Alert(
                 title: Text(SettingsL10n.string("settings.live.delete.title", "Delete “%@”?", source.name)),
@@ -273,8 +326,27 @@ struct LiveSourceSettingsPane: View {
             )
         }
     }
+}
 
-    private func sourceRow(_ source: StoredLiveSource) -> some View {
+/// Checking an envelope may decode a whole cached channel list. Only do that
+/// when the bytes change, never from body or from a menu builder.
+struct LiveSettingsSourceInfo: Sendable {
+    let data: Data
+    let isProvider: Bool
+
+    nonisolated static func read(_ source: StoredLiveSource) async -> Self {
+        Self(data: source.rawData, isProvider: ProviderLiveSourcePolicy.reference(source) != nil)
+    }
+}
+
+private struct LiveSettingsSourceRow: View {
+    @EnvironmentObject private var state: AppState
+    let source: StoredLiveSource
+    let requestDeletion: () -> Void
+    @State private var info: LiveSettingsSourceInfo?
+
+    var body: some View {
+        let isProvider = info?.data == source.rawData ? info?.isProvider : nil
         HStack(spacing: 13) {
             SettingsRowIcon(
                 systemImage: source.sourceKind == .remote
@@ -288,7 +360,7 @@ struct LiveSourceSettingsPane: View {
                 Text(source.name)
                     .font(.system(size: 13))
                     .lineLimit(1)
-                Text(sourceDescription(source))
+                Text(isProvider.map { sourceDescription(source, isProvider: $0) } ?? "…")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -314,33 +386,35 @@ struct LiveSourceSettingsPane: View {
                 }
             }
             Spacer()
-            Button(SettingsL10n.string("settings.epg.edit", "Programme Guide…")) {
-                epgEditingSource = source
+            SourceEPGButton(id: source.id, name: source.name)
+            if state.refreshingLiveSourceIDs.contains(source.id) {
+                AppActivityIndicator(size: .small)
+                Button(SettingsL10n.string("settings.common.cancel", "Cancel")) {
+                    state.cancelLiveSourceRefresh(source.id)
+                }
+                .buttonStyle(SettingsActionStyle())
+                .disabled(state.committingLiveSourceRefreshIDs.contains(source.id))
             }
-            .disabled(state.isSavingEPGPreferences)
-            if ProviderLiveSourcePolicy.canRefresh(source) {
-                if state.refreshingLiveSourceIDs.contains(source.id) {
-                    AppActivityIndicator(size: .small)
-                    Button(SettingsL10n.string("settings.common.cancel", "Cancel")) {
-                        state.cancelLiveSourceRefresh(source.id)
-                    }.disabled(state.committingLiveSourceRefreshIDs.contains(source.id))
-                } else {
-                    Button { Task { await state.refreshLiveSource(source.id) } } label: {
-                        Image(systemName: "arrow.clockwise")
+            SettingsMoreMenu {
+                if (source.sourceKind == .remote || isProvider == true), !state.refreshingLiveSourceIDs.contains(source.id) {
+                    Button(SettingsL10n.string("settings.live.refresh.help", "Refresh Live TV Source")) {
+                        Task { await state.refreshLiveSource(source.id) }
                     }
-                    .buttonStyle(.borderless)
-                    .help(SettingsL10n.string("settings.live.refresh.help", "Refresh Live TV Source"))
+                    Divider()
+                }
+                Button(SettingsL10n.string("settings.live.delete.help", "Delete Live TV Source"), role: .destructive) {
+                    requestDeletion()
                 }
             }
-            Button(role: .destructive) {
-                pendingDelete = source
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .help(SettingsL10n.string("settings.live.delete.help", "Delete Live TV Source"))
+            .disabled(isProvider == nil && source.sourceKind != .remote)
         }
-        .padding(16)
+        .padding(.horizontal, SettingsLayout.textInset)
+        .padding(.vertical, 16)
+        .task(id: source.rawData) {
+            guard info?.data != source.rawData, !Task.isCancelled else { return }
+            let value = await LiveSettingsSourceInfo.read(source)
+            if !Task.isCancelled { info = value }
+        }
     }
 
     @ViewBuilder
@@ -386,8 +460,8 @@ struct LiveSourceSettingsPane: View {
         }
     }
 
-    private func sourceDescription(_ source: StoredLiveSource) -> String {
-        if ProviderLiveSourcePolicy.reference(source) != nil {
+    private func sourceDescription(_ source: StoredLiveSource, isProvider: Bool) -> String {
+        if isProvider {
             return SettingsL10n.string("settings.live.source.dynamic", "Dynamic provider · cached channel list")
         }
         switch source.sourceKind {
@@ -415,16 +489,4 @@ struct LiveSourceSettingsPane: View {
         default: return SettingsL10n.string("settings.organized.epg.summary.automatic", "Programme guide: automatic · source address first")
         }
     }
-
-    private var liveFileTypes: [UTType] {
-        var types: [UTType] = [.plainText, .json]
-        if let m3u = UTType(filenameExtension: "m3u") {
-            types.append(m3u)
-        }
-        if let m3u8 = UTType(filenameExtension: "m3u8") {
-            types.append(m3u8)
-        }
-        return types
-    }
 }
-

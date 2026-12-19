@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct CompatibilitySettingsPane: View {
     @EnvironmentObject private var state: AppState
     @EnvironmentObject private var navigation: SettingsNavigationState
+    @Environment(\.scenePhase) private var scenePhase
     private let diagnostics = AppLaunchSession.current?.diagnostics
     var body: some View {
         SettingsPage(title: SettingsPane.advanced.title,
@@ -47,7 +48,6 @@ struct CompatibilitySettingsPane: View {
                                 }
                             }
                         }
-                        .buttonStyle(.bordered)
                         .disabled(
                             state.isAndroidRuntimeBusy || state.managedRuntimeInstallationState.isBusy
                                 || state.androidRuntimeStatus.isRunning
@@ -101,9 +101,9 @@ struct CompatibilitySettingsPane: View {
                 }
             }.settingsAnchor("runtime")
             Text(SettingsL10n.string("settings.android.scope.note", "This component is only used by video providers that require an Android Java/Dex runtime. Standard API and JavaScript providers do not start it."))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary).settingsRowInset()
 
-            SettingsDisclosure("environment", title: SettingsL10n.string("settings.organized.runtime.environment", "Environment Configuration")) {
+            SettingsDisclosure(.environment, title: SettingsL10n.string("settings.organized.runtime.environment", "Environment Configuration")) {
                 if !needsManagedAttention {
                 SettingsControlRow(
                     icon: managedRuntimeIcon,
@@ -133,7 +133,6 @@ struct CompatibilitySettingsPane: View {
                                 }
                             }
                         }
-                        .buttonStyle(.bordered)
                         .disabled(
                             state.managedRuntimeInstallationState.isBusy
                                 || state.androidRuntimeStatus.isRunning
@@ -174,7 +173,7 @@ struct CompatibilitySettingsPane: View {
                 }
 
             }
-            SettingsDisclosure("maintenance", title: SettingsL10n.string("settings.organized.runtime.maintenance", "Repair & Uninstall")) {
+            SettingsDisclosure(.maintenance, title: SettingsL10n.string("settings.organized.runtime.maintenance", "Repair & Uninstall")) {
                 SettingsControlRow(icon: "wrench", color: .secondary,
                     title: SettingsL10n.string("settings.android.action.repair-bridge", "Repair Bridge"),
                     subtitle: SettingsL10n.string("settings.organized.runtime.bridge.help", "Repair the bridge connection used by Android providers.")) {
@@ -186,9 +185,9 @@ struct CompatibilitySettingsPane: View {
                 SettingsControlRow(icon: "arrow.clockwise", color: .secondary,
                     title: SettingsL10n.string("settings.organized.runtime.rebuild", "Rebuild Android Runtime"),
                     subtitle: SettingsL10n.string("settings.organized.runtime.rebuild.help", "Review the recovery backup and sign-in impact before rebuilding.")) {
-                    Button(SettingsL10n.string("settings.android.action.rebuild-runtime", "Repair Android Runtime…"), role: .destructive) {
+                    Button(SettingsL10n.string("settings.android.action.rebuild-runtime", "Rebuild…"), role: .destructive) {
                         Task { await state.rebuildAndroidRuntime() }
-                    }.disabled(state.isAndroidRuntimeBusy)
+                    }.foregroundStyle(.red).disabled(state.isAndroidRuntimeBusy)
                 }
                 SettingsDivider()
                 VStack(alignment: .leading, spacing: 10) {
@@ -212,10 +211,12 @@ struct CompatibilitySettingsPane: View {
                                 Button(SettingsL10n.string("settings.android.action.uninstall-runtime", "Uninstall OKVideoMac-managed Components…"), role: .destructive) {
                                     Task { await state.uninstallManagedAndroidRuntime() }
                                 }
+                                .foregroundStyle(.red)
                                 .disabled(storage.componentBytes + storage.cacheBytes + storage.backupBytes == 0)
                             }
                             if state.isAndroidRuntimeBusy { AppActivityIndicator(size: .small) }
                         }
+                        .buttonStyle(SettingsActionStyle())
                         .disabled(state.isAndroidRuntimeBusy || state.managedRuntimeInstallationState.isBusy)
                     } else {
                         Text(SettingsL10n.string("settings.android.storage.calculating", "Calculating Android storage…"))
@@ -227,7 +228,7 @@ struct CompatibilitySettingsPane: View {
                     Text(SettingsL10n.string("settings.android.uninstall.keep-user-data", "Uninstall keeps Android sign-in data, user-data backups, private keys, and external SDK files."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(16)
+                .settingsRowInset().padding(.vertical, 12)
 
 
             }.disabled(state.managedRuntimeInstallationState.isBusy)
@@ -251,9 +252,9 @@ struct CompatibilitySettingsPane: View {
                         if let url = state.diagnosticsExportURL {
                             Button(SettingsL10n.string("settings.diagnostics.reveal", "Show in Finder")) {
                                 NSWorkspace.shared.activateFileViewerSelecting([url])
-                            }
+                            }.buttonStyle(SettingsActionStyle())
                         }
-                    }.padding(.horizontal, 16).padding(.bottom, 12)
+                    }.settingsRowInset().padding(.bottom, 12)
                 }
                 SettingsDivider()
                 SettingsControlRow(icon: "checkmark.circle", color: .secondary,
@@ -264,7 +265,7 @@ struct CompatibilitySettingsPane: View {
                         .disabled(state.isAndroidRuntimeBusy || state.isCheckingAndroidRuntime)
                 }
                 if let message = state.androidRuntimeCheckMessage {
-                    Text(message).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.bottom, 12)
+                    Text(message).font(.caption).foregroundStyle(.secondary).settingsRowInset().padding(.bottom, 12)
                 }
                 SettingsDivider()
                 SettingsControlRow(icon: "hand.raised", color: .secondary,
@@ -275,12 +276,17 @@ struct CompatibilitySettingsPane: View {
                     }
                 }
             }.settingsAnchor("diagnostics")
-            SettingsDisclosure("runtime-details", title: SettingsL10n.string("settings.organized.runtime.technical", "Technical Details")) {
-                Text(runtimeIsolationDetail).font(.caption).foregroundStyle(.secondary)
-                Text(externalRuntimeDetail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            SettingsDisclosure(.technical, title: SettingsL10n.string("settings.organized.runtime.technical", "Technical Details")) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(runtimeIsolationDetail)
+                    Text(externalRuntimeDetail).textSelection(.enabled)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .settingsRowInset().padding(.vertical, 12)
             }
         }
-        .task {
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
             await state.refreshAndroidStorage()
             while !Task.isCancelled {
                 await state.refreshAndroidRuntimeStatus(reportCompletion: false)
