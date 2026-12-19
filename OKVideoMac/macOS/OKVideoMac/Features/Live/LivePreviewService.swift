@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import OKVideoCore
@@ -47,53 +48,119 @@ struct LivePreviewBytes: Codable, Sendable {
 }
 
 actor LivePreviewCache {
+    private struct Metadata {
+        var bytes: Int
+        var lastUsed: Date
+    }
     private let directory: URL
     private let limit: Int
+    private var entries: [String: Metadata] = [:]
+    private var totalBytes = 0
+    private var lastScan: Date?
+    private var writesSinceScan = 0
+    private(set) var scanCount = 0
+
     init(directory: URL? = nil, limit: Int = 128 * 1024 * 1024) {
         self.directory = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("com.okvideomac/live-previews-v1", isDirectory: true)
-        self.limit = limit
+        self.limit = max(0, limit)
     }
+
     private func location(_ key: String) -> URL { directory.appendingPathComponent(key + ".json") }
+    private func valid(_ key: String) -> Bool { key.count == 64 && key.allSatisfy(\.isHexDigit) }
+
+    private func update(_ key: String, _ value: Metadata?) {
+        totalBytes -= entries[key]?.bytes ?? 0
+        entries[key] = value
+        totalBytes += value?.bytes ?? 0
+    }
+
     func read(_ key: String) -> LivePreviewBytes? {
-        guard !Task.isCancelled, key.count == 64, key.allSatisfy({ $0.isHexDigit }),
-              let size = try? location(key).resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size < 1_000_000, let data = try? Data(contentsOf: location(key)), data.count < 1_000_000,
+        guard !Task.isCancelled, valid(key) else { return nil }
+        let url = location(key)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            if !FileManager.default.fileExists(atPath: url.path) { update(key, nil) }
+            return nil
+        }
+        guard size < 1_000_000, let data = try? Data(contentsOf: url), data.count < 1_000_000,
               let entry = try? JSONDecoder().decode(LivePreviewBytes.self, from: data) else { return nil }
-        // Modification time represents recent use for disk LRU; captured stays immutable.
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: location(key).path)
+        // Persist recency for the next launch without changing capture time.
+        let now = Date()
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
+        if lastScan != nil { update(key, Metadata(bytes: data.count, lastUsed: now)) }
         return entry
     }
+
     func store(_ entry: LivePreviewBytes, key: String) {
-        guard !Task.isCancelled, key.count == 64, key.allSatisfy({ $0.isHexDigit }), entry.data.count < 700_000 else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        if let data = try? JSONEncoder().encode(entry) { try? data.write(to: location(key), options: .atomic) }
+        guard !Task.isCancelled, valid(key), entry.data.count < 700_000,
+              let data = try? JSONEncoder().encode(entry), data.count < 1_000_000 else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try data.write(to: location(key), options: .atomic)
+        } catch { return }
+
+        let now = Date()
+        if writesSinceScan >= 256 || lastScan.map({ now.timeIntervalSince($0) >= 600 }) ?? true {
+            reconcile(now)
+        }
+        update(key, Metadata(bytes: data.count, lastUsed: now))
+        writesSinceScan += 1
         trim()
     }
+
     func remove(sourceKey: String) {
-        for file in files() {
-            if let data = try? Data(contentsOf: file),
-               let entry = try? JSONDecoder().decode(LivePreviewBytes.self, from: data), entry.sourceKey == sourceKey {
-                try? FileManager.default.removeItem(at: file)
-            }
+        // An explicit removal must include files left by previous launches.
+        struct Header: Decodable { let sourceKey: String }
+        reconcile(Date())
+        let decoder = JSONDecoder()
+        for key in Array(entries.keys) {
+            guard let size = entries[key]?.bytes, size < 1_000_000,
+                  let data = try? Data(contentsOf: location(key)),
+                  let header = try? decoder.decode(Header.self, from: data),
+                  header.sourceKey == sourceKey else { continue }
+            removeFile(key)
         }
     }
-    private func files() -> [URL] {
-        (try? FileManager.default.contentsOfDirectory(at: directory,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
+
+    private func reconcile(_ now: Date) {
+        let path = directory.path
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else {
+            lastScan = nil
+            return
+        }
+        scanCount += 1
+        entries.removeAll(keepingCapacity: true)
+        totalBytes = 0
+        // One metadata read per owned file. Don't follow symlinks or decode images.
+        for name in names where name.hasSuffix(".json") {
+            let key = String(name.dropLast(5))
+            var info = stat()
+            guard valid(key), lstat(path + "/" + name, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG else { continue }
+            let stamp = info.st_mtimespec
+            let used = Date(timeIntervalSince1970: Double(stamp.tv_sec) + Double(stamp.tv_nsec) / 1e9)
+            update(key, Metadata(bytes: Int(info.st_size), lastUsed: used))
+        }
+        writesSinceScan = 0
+        lastScan = now
     }
+
+    private func removeFile(_ key: String) {
+        let url = location(key)
+        // A stale index must never cause recursive removal of a directory.
+        guard unlink(url.path) == 0 || errno == ENOENT else { return }
+        update(key, nil)
+    }
+
     private func trim() {
-        let entries = files().compactMap { file -> (URL, Int, Date)? in
-            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
-            return (file, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
-        }.sorted { $0.2 > $1.2 }
-        var total = 0
-        for (file, size, _) in entries {
-            total += size
-            if total > limit {
-                try? FileManager.default.removeItem(at: file)
-            }
+        guard totalBytes > limit else { return }
+        let oldestFirst = entries.sorted {
+            $0.value.lastUsed == $1.value.lastUsed ? $0.key < $1.key : $0.value.lastUsed < $1.value.lastUsed
+        }
+        for item in oldestFirst {
+            guard totalBytes > limit else { break }
+            removeFile(item.key)
         }
     }
 }

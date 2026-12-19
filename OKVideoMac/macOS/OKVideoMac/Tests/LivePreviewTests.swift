@@ -572,6 +572,52 @@ import OKVideoPersistence
         XCTAssertFalse(LivePreviewPolicy.accepts(captured: now.addingTimeInterval(1), now: now, programmeStart: nil))
         XCTAssertTrue(LivePreviewPolicy.accepts(captured: now.addingTimeInterval(-30), now: now, programmeStart: now.addingTimeInterval(-10)))
     }
+    func testDiskCacheOverwritesWithoutRescansAndPromotesReadsBeforeEviction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entry = LivePreviewBytes(data: Data(repeating: 7, count: 2048), captured: Date(), sourceKey: "A")
+        let bytes = try JSONEncoder().encode(entry).count
+        let store = LivePreviewCache(directory: root, limit: bytes * 2)
+        let a = LivePreviewPolicy.digest(["a"]), b = LivePreviewPolicy.digest(["b"]), c = LivePreviewPolicy.digest(["c"])
+        for _ in 0..<12 { await store.store(entry, key: a) }
+        await store.store(entry, key: b)
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let hit = await store.read(a)
+        XCTAssertEqual(hit?.data, entry.data)
+        try await Task.sleep(nanoseconds: 5_000_000)
+        await store.store(entry, key: c)
+        let oldest = await store.read(b), recent = await store.read(a), newest = await store.read(c)
+        XCTAssertNil(oldest)
+        XCTAssertEqual(recent?.data, entry.data)
+        XCTAssertEqual(newest?.data, entry.data)
+        let scans = await store.scanCount
+        XCTAssertEqual(scans, 1)
+    }
+
+    func testDiskCacheReconcilesExternalWritesAndScopesRemovalAcrossLaunches() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entry = LivePreviewBytes(data: Data(repeating: 1, count: 128), captured: Date(), sourceKey: "A")
+        let bytes = try JSONEncoder().encode(entry).count
+        let a = LivePreviewPolicy.digest(["a"]), b = LivePreviewPolicy.digest(["b"])
+        let store = LivePreviewCache(directory: root, limit: bytes)
+        await store.store(entry, key: a)
+        let other = LivePreviewCache(directory: root)
+        await other.store(.init(data: entry.data, captured: entry.captured, sourceKey: "B"), key: b)
+        let foreign = root.appendingPathComponent("keep.json")
+        try Data(repeating: 1, count: 4096).write(to: foreign)
+        for _ in 0..<256 { await store.store(entry, key: a) }
+        let stale = await store.read(b), scans = await store.scanCount
+        XCTAssertNil(stale)
+        XCTAssertEqual(scans, 2)
+        await other.store(.init(data: entry.data, captured: entry.captured, sourceKey: "B"), key: b)
+        await LivePreviewCache(directory: root).remove(sourceKey: "A")
+        let removed = await store.read(a), kept = await store.read(b)
+        XCTAssertNil(removed)
+        XCTAssertEqual(kept?.sourceKey, "B")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path))
+    }
+
     func testCacheIsBoundedAndSourceRemovalIsScoped() async throws {
         let store = cache(), data = try jpeg()
         let a = LivePreviewPolicy.digest(["a"]), b = LivePreviewPolicy.digest(["b"])
