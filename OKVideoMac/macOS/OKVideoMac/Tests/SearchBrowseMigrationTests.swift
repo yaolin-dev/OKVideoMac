@@ -327,6 +327,24 @@ import OKVideoPersistence
         state.cancelSearch()
     }
 
+    func testSearchBurstPublishesFirstAndLatestAndDiscardsCancelledWork() {
+        var displayed: [Int] = []
+        let publisher = SearchSnapshotPublisher<Int>(interval: 10) { displayed.append($0) }
+        publisher.submit(0)
+        publisher.submit(1, immediately: true)
+        for value in 2...100 { publisher.submit(value) }
+        XCTAssertEqual(displayed, [0, 1])
+        publisher.flush()
+        XCTAssertEqual(displayed, [0, 1, 100])
+        publisher.submit(101)
+        publisher.submit(100)
+        publisher.flush()
+        publisher.submit(102)
+        publisher.cancel()
+        publisher.flush()
+        XCTAssertEqual(displayed, [0, 1, 100])
+    }
+
     func testFirstResultPublishesBeforeSlowTrailingBatch() async throws {
         var displayed: [Int] = []
         let publisher = SearchSnapshotPublisher<Int> { displayed.append($0) }
@@ -425,6 +443,144 @@ import OKVideoPersistence
         }
 
         XCTAssertTrue(scroll.collection.visibleItems().allSatisfy { !String(describing: type(of: $0.view)).contains("Hosting") })
+    }
+
+    func testBackgroundHomeKeepsCategoryFiltersPagesAndAnchorWhenConfigurationOnlyReformats() async throws {
+        let environment = try AppEnvironment.live()
+        let source = try XCTUnwrap(URL(string: "https://fixture.invalid/list.json"))
+        let raw = Data(#"{"sites":[{"key":"source","name":"Source","type":1,"api":"https://fixture.invalid/home"}]}"#.utf8)
+        let record = StoredConfiguration(name: "Fixture", sourceKind: .remote, sourceValue: source.absoluteString,
+            baseURL: source.deletingLastPathComponent(), rawData: raw, updatedAt: Date(timeIntervalSince1970: 100), isActive: true)
+        try await environment.database.saveConfiguration(record)
+        let client = HomeRefreshFixture(body: raw + Data("\n".utf8))
+        let state = AppState(environment: environment, configurationLoader: ConfigurationLoader(httpClient: client))
+        let recorder = SearchAppRequestRecorder()
+        let home = SiteHome(categories: [.init(id: "series", name: "Series", filters: [
+            VideoFilter(id: "genre", name: "Genre", options: [
+                .init(name: "All", value: "all"), .init(name: "Drama", value: "drama")])
+        ])], recommendations: [summary("recommended")])
+        let provider = SearchAppFixture(recorder: recorder, homeResponse: home)
+        state.seedCategoryHomeForTesting(record: record, provider: provider, home: home)
+        let filters = ["genre": "drama"]
+        let first = await state.loadCategory(id: "series", filters: filters)
+        let second = await state.loadCategory(id: "series", page: 2, filters: filters)
+        XCTAssertTrue(first && second)
+        let key = try XCTUnwrap(state.categoryBrowsingKey)
+        let page = try XCTUnwrap(state.categoryPage)
+        XCTAssertEqual(page.pagination.page, 2)
+        let anchor = PosterBrowseAnchor(itemID: try XCTUnwrap(page.items.last?.id), offset: 21, atTop: false)
+        state.recordCategoryViewport(for: key, anchor: anchor, atTop: false, interacted: true)
+        let changed = await state.refreshActiveConfigurationIfNeeded(force: true)
+        guard !changed else { return XCTFail("Formatting unexpectedly replaced the provider") }
+        let refreshed = await state.loadSelectedSiteHome(refreshConfigurationIfNeeded: false, reportErrors: false)
+        XCTAssertTrue(refreshed)
+        XCTAssertNotEqual(state.activeConfigurationRecord?.updatedAt, record.updatedAt)
+        XCTAssertEqual(state.activeConfigurationRecord?.rawData, raw)
+        XCTAssertEqual(state.categoryBrowsingKey, key)
+        XCTAssertEqual(state.homePresentationSelection, .category("series"))
+        XCTAssertEqual(state.selectedCategoryFilters, filters)
+        XCTAssertEqual(state.categoryPage, page)
+        XCTAssertEqual(state.categoryBrowseAnchor, anchor)
+        let count = await recorder.count
+        XCTAssertEqual(count, 2)
+
+        state.scheduleCategoryFilterLoad(id: "series", filters: ["genre": "all"])
+        let staged = try XCTUnwrap(state.categoryBrowsingKey)
+        XCTAssertNotEqual(key, staged)
+        await state.resumeHomeIfNeeded()
+        XCTAssertEqual(state.categoryBrowsingKey, staged)
+        XCTAssertEqual(state.selectedCategoryFilters["genre"], "all")
+        for _ in 0..<100 where state.categoryPage == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(state.categoryPage?.pagination.page, 1)
+        XCTAssertEqual(state.categoryBrowsingKey, staged)
+        let restored = await state.loadCategory(id: "series", filters: filters)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(state.categoryPage, page)
+        XCTAssertEqual(state.categoryBrowseAnchor, anchor)
+    }
+
+    func testIncrementalSearchPreservesUnchangedCardsAndUpdatesSourceMenus() async throws {
+        let defaults = UserDefaults.standard
+        let mergeKey = SearchDisplayPreferences.mergesDuplicateTitlesKey
+        let sortKey = SearchDisplayPreferences.sortOrderKey
+        let oldMerge = defaults.object(forKey: mergeKey), oldSort = defaults.object(forKey: sortKey)
+        defaults.set(true, forKey: mergeKey)
+        defaults.set(SearchResultSortOrder.relevance.rawValue, forKey: sortKey)
+        defer {
+            defaults.set(oldMerge, forKey: mergeKey)
+            defaults.set(oldSort, forKey: sortKey)
+        }
+        let state = AppState(environment: nil)
+        let host = NSHostingView(rootView: SearchView().environmentObject(state))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 850, height: 650),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        let initial = (0..<40).map { summary("film-\($0)") }
+        state.seedSearchResultsForTesting(initial)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let grid = try XCTUnwrap(BrowserKeyboardView.descendants(of: host)
+            .compactMap { $0 as? PosterNativePageCollectionView }.first)
+        func menu(_ index: Int) throws -> NSMenu {
+            try XCTUnwrap(grid.item(at: IndexPath(item: index, section: 0))?.view.menu)
+        }
+        let first = try menu(0)
+        var next = initial
+        next.insert(summary("new"), at: 25)
+        next.append(summary("alternate", site: "other", title: initial[1].title))
+        state.seedSearchResultsForTesting(next)
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(grid.numberOfItems(inSection: 0), 41)
+        XCTAssertTrue(try menu(0) === first)
+        XCTAssertEqual(try menu(1).numberOfItems, 2)
+        state.seedSearchResultsForTesting(Array(initial.prefix(4)))
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(grid.numberOfItems(inSection: 0), 4)
+        XCTAssertTrue(try menu(0) === first)
+        XCTAssertEqual(try menu(1).numberOfItems, 1)
+    }
+
+    func testCardPressUsesOriginalSelectionAndCancelsOnReuseOrDragOut() throws {
+        let card = PosterNativeCardView(frame: NSRect(x: 0, y: 0, width: 120, height: 180))
+        let window = NSWindow(contentRect: card.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = card
+        defer { window.close() }
+        func event(_ kind: NSEvent.EventType, x: CGFloat = 30) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: .init(x: x, y: 20),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        var clicks: [String] = []
+        card.bind(summary: summary("a"), repository: nil, pixels: 128) { clicks.append("a") }
+        card.mouseDown(with: try event(.leftMouseDown))
+        card.bind(summary: summary("b"), repository: nil, pixels: 128) { clicks.append("b") }
+        card.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertEqual(clicks, ["a"])
+        card.mouseDown(with: try event(.leftMouseDown))
+        card.mouseUp(with: try event(.leftMouseUp, x: -5))
+        card.mouseDown(with: try event(.leftMouseDown))
+        card.reset()
+        card.bind(summary: summary("c"), repository: nil, pixels: 128) { clicks.append("c") }
+        card.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertEqual(clicks, ["a"])
+        XCTAssertTrue(card.accessibilityPerformPress())
+        XCTAssertEqual(clicks, ["a", "c"])
+    }
+
+    func testStreamingAtTopAppendsThenAppliesFinalRanking() {
+        let presentation = SearchStablePresentation()
+        let a = summary("a"), b = summary("b"), c = summary("c")
+        let initial = SearchResultAggregator.cluster([a, b])
+        _ = presentation.update(initial, isLoading: true)
+        let incoming = SearchResultAggregator.cluster([c, b, a])
+        let display = presentation.update(incoming, isLoading: true)
+        XCTAssertEqual(display.compactMap(\.primary), [a, b, c])
+        XCTAssertTrue(presentation.hasPendingOrder)
+        XCTAssertEqual(presentation.update(incoming).map(\.id), incoming.map(\.id))
+        XCTAssertFalse(presentation.hasPendingOrder)
     }
 
     func testReadingOrderAndPrimaryStayStableUntilAccepted() {
@@ -554,12 +710,20 @@ private actor SearchAppRequestRecorder {
     func setFailure(_ value: Bool) { fails = value }
 }
 
+private struct HomeRefreshFixture: HTTPClient {
+    let body: Data
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        HTTPResponse(url: request.url, statusCode: 200, headers: [:], body: body)
+    }
+}
+
 private struct SearchAppFixture: SiteProvider {
     let recorder: SearchAppRequestRecorder
     var largeFinalPage = false
     var site = SiteConfiguration(key: "source", name: "Source", type: 1, api: "https://example.invalid")
     let capability: SiteCapability = .standardJSON
-    func home() async throws -> SiteHome { SiteHome(categories: [], recommendations: []) }
+    var homeResponse = SiteHome(categories: [], recommendations: [])
+    func home() async throws -> SiteHome { homeResponse }
     func category(id: String, page: Int, filters: [String: String]) async throws -> VideoPage { try await search(keyword: "film", page: page, quick: false) }
     func detail(id: String) async throws -> VideoDetail { throw AppError.site("unused") }
     func player(flag: String, episodeURL: String) async throws -> SitePlaybackResult { throw AppError.site("unused") }

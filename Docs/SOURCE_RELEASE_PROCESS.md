@@ -160,3 +160,5 @@ test signing keys remain ineligible for publication.
 0.9.5（Build 247）以干净的 Git 提交为输入。正式 DMG 为 `OKVideoMac-0.9.5.dmg`，内部更新验证归档为 `OKVideoMac-0.9.5-macOS-arm64.zip`，索引为 `OKVideoMac-0.9.5-build247-SOURCE_RELEASE_INDEX.json`。签名、公证和装订后的资产及索引已核对。保留 0.9.4（208）的资产和 tag。
 
 0.9.6（Build 248）正式产物为 `OKVideoMac-0.9.6.dmg`、内部 `OKVideoMac-0.9.6-macOS-arm64.zip` 与 `OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`。继续使用既有流程绑定正式发布资产、签名更新清单及对应源码。
+
+0.9.7（Build 249）目标产物为 `OKVideoMac-0.9.7.dmg`、内部验证归档 `OKVideoMac-0.9.7-macOS-arm64.zip` 和 `OKVideoMac-0.9.7-build249-SOURCE_RELEASE_INDEX.json`。

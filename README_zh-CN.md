@@ -37,6 +37,8 @@
 
 **什么时候需要 Android？** 部分 Java/Dex 站点需要可选兼容组件。确认安装前，可在安装窗口查看「预计下载」和「安装所需空间」。安装后可在设置的「Android 兼容模块」查看分类占用，详见[存储与卸载说明](Docs/ANDROID_MANAGED_UNINSTALL.md)。
 
+当前发布候选为 **0.9.7（Build 249）**。[搜索与首页优化](Docs/RELEASE_NOTES_0.9.7.md) · [发布检查](Docs/RELEASE_READINESS_0.9.7.md)
+
 ## 0.9.6 新增与修复
 
 - 跨多次搜索及续页请求限制未结束的 Provider 工作，减少超时请求积压。

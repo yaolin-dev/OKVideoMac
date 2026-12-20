@@ -37,7 +37,7 @@ struct SearchResultsScreen: View {
     @State private var imageRetryRevision: UInt64 = 0
     @EnvironmentObject private var state: AppState
     @State private var projection: [SearchResultCluster] = []
-    @State private var projectionKey: String?
+    @State private var projectedInput: SearchPresentationInput?
     @State private var projectionWorker = SearchPresentationWorker()
     @AppStorage(SearchDisplayPreferences.sortOrderKey) private var sortOrder: SearchResultSortOrder = .relevance
     @AppStorage(SearchDisplayPreferences.mergesDuplicateTitlesKey)
@@ -57,7 +57,7 @@ struct SearchResultsScreen: View {
                     let input = presentationInput
                     let result = await projectionWorker.clusters(input)
                     guard !Task.isCancelled else { return }
-                    projectionKey = input.key
+                    projectedInput = input
                     projection = result
                 }
                 .navigationTitle("")
@@ -197,7 +197,9 @@ struct SearchResultsScreen: View {
     private var searchResults: some View {
         let key = browserKey
         let presentation = snapshot.memory.presentation(for: key)
-        let clusters = presentation.update(presentedClusters)
+        // Wait for the last asynchronous projection before applying the final ranking.
+        let clusters = presentation.update(presentedClusters,
+            isLoading: snapshot.isLoading || projectedInput != presentationInput)
         let summaries = clusters.compactMap(\.primary).map { SearchArtworkPresentation.summary($0, candidate: snapshot.candidate) }
         let sourceOptions = snapshot.memory.orderedSources(snapshot.sites)
         let navigation = [BrowseCategoryNavigationItem(id: "all",
@@ -267,7 +269,7 @@ struct SearchResultsScreen: View {
     }
 
     private var presentedClusters: [SearchResultCluster] {
-        projectionKey == browserKey ? projection : snapshot.memory.presentation(for: browserKey).displayed
+        projectedInput?.key == browserKey ? projection : snapshot.memory.presentation(for: browserKey).displayed
     }
 
     private func openSearchSource(_ summary: VideoSummary) {

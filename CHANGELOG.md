@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-20
+
+- Keep visible posters in place while search results arrive. Apply the selected ranking at completion if the reader is still at the top.
+- Resolve a click against the film under the pointer at mouse-down, even if ranking changes before release. Cancel the click if the film disappears or the pointer leaves the card.
+- Keep loaded artwork on repeated updates and while a different resolution of the same image loads.
+- Restore Home once at startup. Keep a valid category selection during background refresh and preserve filters, loaded pages and scroll position for the same query.
+- Ignore whitespace and object key order in ordinary remote JSON refreshes. Changes to endpoints, parameters and site ordering still take effect.
+
+See [release notes](Docs/RELEASE_NOTES_0.9.7.md) and [release checks](Docs/RELEASE_READINESS_0.9.7.md).
+
 ## [0.9.6] - 2026-12-20
 
 - Bound outstanding provider requests across successive searches and continuation pages.

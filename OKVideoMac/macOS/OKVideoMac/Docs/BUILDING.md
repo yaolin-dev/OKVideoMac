@@ -1,6 +1,6 @@
 # Building OKVideoMac
 
-0.9.6（Build 248）使用既有 arm64 Release 构建和 distribution 流程，Android Bridge 为 0.3.81（93）。见[发布说明](../../../../Docs/RELEASE_NOTES_0.9.6.md)。
+0.9.7（Build 249）使用既有 arm64 Release 构建和 distribution 流程，Android Bridge 为 0.3.81（93）。见[发布说明](../../../../Docs/RELEASE_NOTES_0.9.7.md)。
 
 **2026-11-05：0.9.2 / Build 198 已正式发布。** 签名、公证 Accepted、staple、Gatekeeper、安装、准确提交 CI 及 16 项匿名公开下载均通过。完整结果与 SHA-256 见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.2.md)；下方历史记录保留各自范围。
 

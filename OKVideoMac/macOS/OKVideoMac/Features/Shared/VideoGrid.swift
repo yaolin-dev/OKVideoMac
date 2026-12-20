@@ -599,7 +599,8 @@ struct PosterNativePage: NSViewRepresentable {
                 pendingRestoration = (initialAnchor, interactionRevision)
             }
             let oldIDs = itemIDs
-            let presentationsChanged = self.cardPresentations != cardPresentations
+            let oldCards = self.cardPresentations
+            let presentationsChanged = oldCards != cardPresentations
             self.cardPresentations = cardPresentations
             self.onSelectSource = onSelectSource
             let oldItems = self.items
@@ -619,7 +620,33 @@ struct PosterNativePage: NSViewRepresentable {
             let appending = contentChanged && !oldItems.isEmpty &&
                 !imageSourceChanged && items.count > oldItems.count &&
                 Array(items.prefix(oldItems.count)) == oldItems
-            if appending, let collection {
+            // Search snapshots may insert, evict or reorder results anywhere.
+            // Keep the existing slots mounted. AppKit cancels an in-progress
+            // click when reloadData() recycles even an unchanged card.
+            if let oldCards, let cardPresentations, let collection,
+               !oldItems.isEmpty, !imageSourceChanged,
+               oldCards.count == oldItems.count, cardPresentations.count == items.count {
+                if oldItems.count != items.count {
+                    let range = min(oldItems.count, items.count)..<max(oldItems.count, items.count)
+                    let paths = Set(range.map { IndexPath(item: $0, section: 0) })
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0
+                        if items.count > oldItems.count { collection.insertItems(at: paths) }
+                        else { collection.deleteItems(at: paths) }
+                    }
+                }
+                updateLayout()
+                if contentChanged || presentationsChanged || retryChanged || (visibilityChanged && surfaceVisible) {
+                    for path in collection.indexPathsForVisibleItems() {
+                        let index = path.item
+                        guard items.indices.contains(index), oldItems.indices.contains(index),
+                              retryChanged || visibilityChanged || oldItems[index] != items[index]
+                                || oldCards[index] != cardPresentations[index],
+                              let card = collection.item(at: path) as? PosterNativeCardItem else { continue }
+                        bind(card, at: index)
+                    }
+                }
+            } else if appending, let collection {
                 let paths = Set((oldItems.count..<items.count).map {
                     IndexPath(item: $0, section: 0)
                 })
@@ -913,13 +940,15 @@ struct PosterNativePage: NSViewRepresentable {
 
         private func bind(_ item: PosterNativeCardItem, at index: Int) {
             guard items.indices.contains(index) else { return }
-            let id = itemIDs[index]
+            let id = cardPresentations?[index].id ?? items[index].id
             item.bind(summary: items[index], repository: repository, pixels: pixels,
                       priority: .passive, retryRevision: imageRetryRevision, isActive: surfaceVisible) { [weak self] in
                 guard let self, let current = self.itemIDs.firstIndex(of: id) else { return }
                 self.onSelect(self.items[current])
             }
-            item.present(cardPresentations?[index], onSelectSource: onSelectSource)
+            item.present(cardPresentations?[index]) { [weak self] source in
+                self?.onSelectSource?(source)
+            }
             item.setKeyboardHighlighted(id == highlightedID)
         }
 
@@ -1454,6 +1483,7 @@ final class PosterNativeCardView: NSView, BrowserHoverTarget {
     private let rating = NSTextField(labelWithString: "")
     private let imageCoordinator = PosterNativeRemoteImage.Coordinator()
     private var onSelect: (() -> Void)?
+    private var pressedSelection: (() -> Void)?
     private var sources: [VideoSummary] = []
     private var onSelectSource: ((VideoSummary) -> Void)?
     private var isHovered = false { didSet { updateHighlight(); updateTitleToolTip() } }
@@ -1578,6 +1608,7 @@ final class PosterNativeCardView: NSView, BrowserHoverTarget {
         setAccessibilityLabel(nil)
         imageCoordinator.cancel()
         onSelect = nil
+        pressedSelection = nil
         onSelectSource = nil
         sources = []
         menu = nil
@@ -1624,12 +1655,20 @@ final class PosterNativeCardView: NSView, BrowserHoverTarget {
         isKeyboardHighlighted = highlighted
     }
 
+    override func mouseDown(with event: NSEvent) {
+        // The coordinator resolves this ID against the latest items on release.
+        // A final ranking update can rebind this slot between mouse events.
+        pressedSelection = onSelect
+    }
+
     override func mouseUp(with event: NSEvent) {
-        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        let selection = pressedSelection
+        pressedSelection = nil
+        guard let selection, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         if let collection = enclosingScrollView?.documentView as? PosterNativePageCollectionView {
             window?.makeFirstResponder(collection)
         }
-        onSelect?()
+        selection()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

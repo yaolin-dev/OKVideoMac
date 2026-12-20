@@ -1072,13 +1072,16 @@ struct PosterNativeRemoteImage: NSViewRepresentable {
         private weak var view: NSView?
         private weak var repository: ImageRepository?
         private var request: PosterImageRequest?
+        private var hasDisplayedImage = false
         private var task: Task<Void, Never>?
         private var generation: UInt64 = 0
 
         func update(view: NSView, request: PosterImageRequest,
                     repository: ImageRepository?, priority: PosterImagePriority, retryRevision: UInt64 = 0, isActive: Bool = true) {
             guard isActive else { suspend(); return }
-            let unchanged = self.view === view && self.request == request && self.repository === repository
+            let samePoster = self.view === view && self.repository === repository && self.request?.url == request.url
+            let unchanged = samePoster && self.request == request
+            if unchanged, phase == .loaded { return }
             if unchanged, let cached = repository?.cachedPoster(for: request) {
                 show(cached); phase = .loaded
                 return
@@ -1093,7 +1096,8 @@ struct PosterNativeRemoteImage: NSViewRepresentable {
             self.request = request
             self.repository = repository
             let cached = repository?.cachedPoster(for: request)
-            show(cached)
+            // Keep the lower-resolution image during a size change, never across titles.
+            if cached != nil || !samePoster || !hasDisplayedImage { show(cached) }
             phase = cached == nil ? .idle : .loaded
             guard cached == nil, let repository else { return }
             phase = .loading
@@ -1117,11 +1121,12 @@ struct PosterNativeRemoteImage: NSViewRepresentable {
                         self.phase = .idle; return
                     }
                     self.phase = .failed
+                    guard !self.hasDisplayedImage else { return }
                     if let layerView = self.view as? PosterLayerImageView {
                         layerView.showFailure()
                     } else {
-                        self.show(NSImage(systemSymbolName: "photo",
-                            accessibilityDescription: nil))
+                        (self.view as? NSImageView)?.image = NSImage(systemSymbolName: "photo",
+                            accessibilityDescription: nil)
                     }
                     self.task = nil
                 }
@@ -1129,6 +1134,7 @@ struct PosterNativeRemoteImage: NSViewRepresentable {
         }
 
         private func show(_ image: NSImage?) {
+            hasDisplayedImage = image != nil
             if let imageView = view as? NSImageView {
                 imageView.image = image
             } else if let layerView = view as? PosterLayerImageView {

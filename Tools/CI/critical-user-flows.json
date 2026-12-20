@@ -220,7 +220,11 @@
       "SettingsProviderInspectionTests/testCacheChangesWithDataBaseURLDateAndIdentity",
       "SettingsProviderInspectionTests/testInspectionCannotBypassActivationValidationOrReuseInvalidContent",
       "SettingsBackupOperationTests/testExportAppliesRetentionEvenWithoutRunningStartupCleanup",
-      "SettingsBackupOperationTests/testExportRemainsOwnedAcrossNavigationAndRejectsConcurrentInspection"
+      "SettingsBackupOperationTests/testExportRemainsOwnedAcrossNavigationAndRejectsConcurrentInspection",
+      "AppStartupContextTests/testOrdinaryRefreshIgnoresOnlyFormattingAndObjectKeyOrder",
+      "SearchBrowseMigrationTests/testSearchBurstPublishesFirstAndLatestAndDiscardsCancelledWork",
+      "SearchBrowseMigrationTests/testStreamingAtTopAppendsThenAppliesFinalRanking",
+      "SearchBrowseMigrationTests/testBackgroundHomeKeepsCategoryFiltersPagesAndAnchorWhenConfigurationOnlyReformats"
     ],
     "desktop": [
       "TMDBNamedFilenameTests/testNamedFileDetailRendersMatchedArtSynopsisVersionsAndResourceCount",
@@ -271,7 +275,10 @@
       "WebHomeContractTests/testDesktopIdentityAndViewportFollowWindowResize",
       "WebHomeContractTests/testDesktopRootKeepsNavigationAccessibleAcrossWebRoutesAndResize",
       "WebHomeContractTests/testPageZoomScalesContentAndViewportAndPersistsUserChoice",
-      "FongMiSpiderSessionTests/testUTF8KeywordsAndExtensionsSurviveUpstreamTextDecoding"
+      "FongMiSpiderSessionTests/testUTF8KeywordsAndExtensionsSurviveUpstreamTextDecoding",
+      "SearchBrowseMigrationTests/testIncrementalSearchPreservesUnchangedCardsAndUpdatesSourceMenus",
+      "SearchBrowseMigrationTests/testCardPressUsesOriginalSelectionAndCancelsOnReuseOrDragOut",
+      "PosterImagePipelineTests/testNativePosterRetainsImageAcrossUpdatesAndResolutionChanges"
     ]
   }
 }

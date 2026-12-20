@@ -976,6 +976,33 @@ final class PosterImagePipelineTests: XCTestCase {
         let count = await client.requestCount(); XCTAssertEqual(count, 1)
     }
 
+    func testNativePosterRetainsImageAcrossUpdatesAndResolutionChanges() async throws {
+        let client = ImageRepositoryHTTPClientProbe(body: try imageData(width: 64, height: 96))
+        let (repository, directory) = try repository(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = URL(string: "https://fixture.invalid/retained.png")!
+        let request = PosterImageRequest(url: url, pixels: 256)
+        _ = try await repository.posterImage(for: request)
+        let coordinator = PosterNativeRemoteImage.Coordinator(), view = PosterLayerImageView()
+        defer { coordinator.cancel() }
+        coordinator.update(view: view, request: request, repository: repository, priority: .visible)
+        let layer = try XCTUnwrap(view.layer)
+        XCTAssertNotNil(layer.contents)
+        var writes = 0
+        let observation = layer.observe(\.contents, options: [.new]) { _, _ in writes += 1 }
+        for _ in 0..<10 {
+            coordinator.update(view: view, request: request, repository: repository, priority: .visible)
+        }
+        XCTAssertEqual(writes, 0)
+        withExtendedLifetime(observation) {}
+        coordinator.update(view: view, request: .init(url: url, pixels: 512),
+            repository: repository, priority: .visible)
+        XCTAssertNotNil(layer.contents)
+        coordinator.update(view: view, request: .init(url: url.appendingPathComponent("other"), pixels: 512),
+            repository: repository, priority: .visible)
+        XCTAssertNil(layer.contents)
+    }
+
     func testNativeFailedPosterRefreshRetriesWithoutViewIdentityChangeAndCacheHeals() async throws {
         let client = ImageRepositoryHTTPClientProbe(body: try imageData(width: 32, height: 48), failuresBeforeSuccess: 2)
         let (repository, directory) = try repository(client)

@@ -34,17 +34,19 @@ final class TVBoxSearchPerformance: @unchecked Sendable {
 
 /// Publish the first result immediately and the trailing batch on a timer,
 /// even when no further providers return. Cancel when the search owner leaves.
-@MainActor final class SearchSnapshotPublisher<Value> {
+@MainActor final class SearchSnapshotPublisher<Value: Equatable> {
     private let interval: TimeInterval
     private let publish: (Value) -> Void
     private var lastPublication: TimeInterval?
+    private var lastValue: Value?
     private var pending: Value?
     private var timer: Task<Void, Never>?
     init(interval: TimeInterval = 0.12, publish: @escaping (Value) -> Void) {
         self.interval = interval; self.publish = publish
     }
-    func submit(_ value: Value) {
+    func submit(_ value: Value, immediately: Bool = false) {
         pending = value
+        if immediately { flush(); return }
         let remaining = interval - (ProcessInfo.processInfo.systemUptime - (lastPublication ?? -.infinity))
         if remaining <= 0 { flush(); return }
         guard timer == nil else { return }
@@ -59,6 +61,8 @@ final class TVBoxSearchPerformance: @unchecked Sendable {
         timer?.cancel(); timer = nil
         guard let value = pending else { return }
         pending = nil
+        guard lastValue != value else { return }
+        lastValue = value
         lastPublication = ProcessInfo.processInfo.systemUptime
         publish(value)
     }
@@ -188,26 +192,27 @@ final class SearchStablePresentation {
     private(set) var hasPendingOrder = false
     private(set) var displayed: [SearchResultCluster] = []
     private var lastInput: [SearchResultCluster]?
-    private var lastAtTop = true
+    private var lastCanReorder = true
     private var latest: [SearchResultCluster] = []
 
     func acceptOrder() { displayed = latest; hasPendingOrder = false }
 
-    func update(_ incoming: [SearchResultCluster]) -> [SearchResultCluster] {
-        if lastInput == incoming && lastAtTop == atTop { return displayed }
+    func update(_ incoming: [SearchResultCluster], isLoading: Bool = false) -> [SearchResultCluster] {
+        let canReorder = atTop && !isLoading
+        if lastInput == incoming && lastCanReorder == canReorder { return displayed }
         lastInput = incoming
-        lastAtTop = atTop
+        lastCanReorder = canReorder
         let previous = Dictionary(uniqueKeysWithValues: displayed.map { ($0.id, $0) })
         latest = incoming.map { cluster in
             var cluster = cluster
             if let primary = previous[cluster.id]?.primary,
                let index = cluster.sources.firstIndex(where: { $0.id == primary.id }) {
-                cluster.sources.remove(at: index)
-                cluster.sources.insert(primary, at: 0)
+                let retained = cluster.sources.remove(at: index)
+                cluster.sources.insert(retained, at: 0)
             }
             return cluster
         }
-        if atTop || displayed.isEmpty { displayed = latest; hasPendingOrder = false }
+        if canReorder || displayed.isEmpty { displayed = latest; hasPendingOrder = false }
         else {
             let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
             let retained = displayed.compactMap { byID[$0.id] }
@@ -229,7 +234,8 @@ struct SearchPresentationInput: Equatable, Sendable {
 
 actor SearchPresentationWorker {
     func clusters(_ input: SearchPresentationInput) -> [SearchResultCluster] {
-        SearchResultPresentation.clusters(from: input.items, keyword: input.keyword,
+        guard !Task.isCancelled else { return [] }
+        return SearchResultPresentation.clusters(from: input.items, keyword: input.keyword,
             mergesDuplicates: input.mergesDuplicates, sortOrder: input.sortOrder)
     }
 }

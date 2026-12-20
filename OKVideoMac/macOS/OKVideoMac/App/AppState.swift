@@ -2871,6 +2871,14 @@ enum ConfigurationPublicationChangePolicy {
         let bytesOrEndpointChanged = record.rawData != incomingRawData
             || record.baseURL != incomingBaseURL
         guard bytesOrEndpointChanged else { return .unchanged }
+        // Compare the entire object, including unknown provider fields. Object
+        // order and whitespace are insignificant, array order and values are not.
+        if !usesNodeRuntime, record.sourceKind == .remote, record.baseURL == incomingBaseURL,
+           let previous = try? JSONDecoder().decode([String: JSONValue].self, from: record.rawData),
+           let incoming = try? JSONDecoder().decode([String: JSONValue].self, from: incomingRawData),
+           previous == incoming {
+            return .unchanged
+        }
         guard usesNodeRuntime,
               let previousRevision = NodeConfigurationSemanticRevision.make(
                 record: record
@@ -2880,8 +2888,7 @@ enum ConfigurationPublicationChangePolicy {
                 sourceValue: record.sourceValue,
                 rawData: incomingRawData
               ) else {
-            // Preserve the existing comparison contract for TVBox, ordinary
-            // remote JSON, and malformed/legacy Node records.
+            // Malformed or legacy records still invalidate the old query.
             return .semantic
         }
         return previousRevision == incomingRevision
@@ -6017,7 +6024,8 @@ final class AppState: ObservableObject {
             guard let self, let page, self.activeConfigurationRecord?.id == page.configurationID,
                   page.searchGeneration == generation else { return }
             latest = snapshot.items
-            page.results = refresh ? SearchRefreshSnapshot.merge(retained: retained, incoming: latest, successfulKeys: successful) : latest
+            let results = refresh ? SearchRefreshSnapshot.merge(retained: retained, incoming: latest, successfulKeys: successful) : latest
+            if page.results != results { page.results = results }
             page.searchPaging.deferResults(snapshot.deferredPages)
         }
         defer { publisher.cancel() }
@@ -6040,14 +6048,17 @@ final class AppState: ObservableObject {
             try Task.checkCancellation()
             guard activeConfigurationRecord?.id == page.configurationID, page.searchGeneration == generation else { throw CancellationError() }
             switch event {
-            case .snapshot(let snapshot): latest = snapshot.items; publisher.submit(snapshot)
+            case .snapshot(let snapshot):
+                latest = snapshot.items
+                publisher.submit(snapshot, immediately: page.results.isEmpty && !latest.isEmpty)
             case .failure(let failure):
                 page.failures.append(failure)
                 page.searchPaging.cursors[failure.siteKey]?.fail(failure.message, uncertain: failure.isPaginationUncertain)
             case .siteOutcome(let outcome):
                 if refresh, case .success = outcome {
                     successful.insert(outcome.siteKey)
-                    page.results = SearchRefreshSnapshot.merge(retained: retained, incoming: latest, successfulKeys: successful)
+                    let results = SearchRefreshSnapshot.merge(retained: retained, incoming: latest, successfulKeys: successful)
+                    if page.results != results { page.results = results }
                 }
             case .siteFirstPageCompleted(let key):
                 completed.insert(key); page.completedSites = completed.count
@@ -6768,11 +6779,12 @@ final class AppState: ObservableObject {
             guard !isShutdownRequested, !Task.isCancelled else { return }
 
             // The local browser and theme are ready before runtime maintenance.
+            let restoredHomeSessionID = homeLoadSessionID
             await recoverAndroidMaintenanceIfNeeded()
             guard !isShutdownRequested, !Task.isCancelled else { return }
             androidRuntimeModeSnapshot = await environment.androidRuntimeModeCoordinator.refresh()
             _ = try? await environment.androidRuntimeManager.refresh()
-            await continueStartup(restoration)
+            await continueStartup(restoration, restoredHomeSessionID: restoredHomeSessionID)
         } catch {
             isHomeLoading = false
             show(error, title: L10n.string("app.startup.failed", fallback: "Startup Failed"))
@@ -6795,8 +6807,9 @@ final class AppState: ObservableObject {
         return restoration
     }
 
-    private func continueStartup(_ restoration: AppStartupRestoration) async {
+    private func continueStartup(_ restoration: AppStartupRestoration, restoredHomeSessionID: UUID) async {
         guard !isShutdownRequested, !Task.isCancelled else { return }
+        let refreshConfiguration: Bool
         switch restoration.continuation(current: activeConfigurationRecord,
                                         requestedID: requestedConfigurationID,
                                         nodeSourceURL: activeNodeRuntimeSourceURL) {
@@ -6807,15 +6820,23 @@ final class AppState: ObservableObject {
             isLoading = false
             hasCompletedStartup = true
             await activateConfiguration(id)
+            return
         case .resumeNode(let id, let url):
             scheduleNodeConfigurationPreparation(recordID: id, sourceURL: url)
-            // Continue from the cached home, preserving the selected site.
-            isHomeLoading = selectedSiteKey != nil
-            Task { @MainActor [weak self] in
-                await self?.loadSelectedSiteHome(refreshConfigurationIfNeeded: false, reportErrors: false)
-            }
+            refreshConfiguration = false
         case .prepareHome:
-            await prepareActiveConfigurationHome(reportLoadErrors: false, entryReason: .applicationRestore)
+            refreshConfiguration = true
+        }
+
+        // The cache and site preference were already applied before maintenance.
+        // A site switch or an explicit reload now owns its own home request.
+        guard restoredHomeSessionID == homeLoadSessionID, let siteKey = selectedSiteKey,
+              siteCapability(for: siteKey) != .unsupportedSpider else { return }
+        isHomeLoading = true
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShutdownRequested, self.homeLoadSessionID == restoredHomeSessionID,
+                  self.selectedSiteKey == siteKey else { return }
+            await self.loadSelectedSiteHome(refreshConfigurationIfNeeded: refreshConfiguration, reportErrors: false)
         }
     }
 
@@ -7387,22 +7408,23 @@ final class AppState: ObservableObject {
                 let loaded = try await self.loadConfiguration(.remote(url))
                 try ConfigurationValidator().validateUsable(loaded.configuration, diagnostics: loaded.diagnostics)
                 guard self.isCurrentConfigurationRefresh(refreshSessionID, recordID: record.id) else { return false }
-                let change = ConfigurationPublicationChangePolicy.classify(
+                let refreshedSourceValue: String
+                if case .remote(let selectedURL) = loaded.source { refreshedSourceValue = selectedURL.absoluteString }
+                else { refreshedSourceValue = sourceValue }
+                let change = refreshedSourceValue == sourceValue ? ConfigurationPublicationChangePolicy.classify(
                     previous: record,
                     incomingRawData: loaded.rawData,
                     incomingBaseURL: loaded.baseURL,
                     usesNodeRuntime: NodeBundleRuntimeService.supports(url)
-                )
-                let refreshedSourceValue: String
-                if case .remote(let selectedURL) = loaded.source { refreshedSourceValue = selectedURL.absoluteString }
-                else { refreshedSourceValue = sourceValue }
+                ) : .semantic
                 let updated = StoredConfiguration(
                     id: record.id,
                     name: record.name,
                     sourceKind: record.sourceKind,
                     sourceValue: refreshedSourceValue,
                     baseURL: loaded.baseURL,
-                    rawData: loaded.rawData,
+                    // Keep the category namespace stable across formatting-only refreshes.
+                    rawData: change == .unchanged ? record.rawData : loaded.rawData,
                     updatedAt: loaded.loadedAt,
                     isActive: true
                 )
@@ -7428,8 +7450,9 @@ final class AppState: ObservableObject {
                 guard change == .semantic else { return false }
                 self.invalidateCatPawHomeLoads()
                 self.categoryLoadSessionID = UUID()
-                self.rebuildProviders(preservingDetailRoute: self.activeConfigurationUsesNodeRuntime)
                 let previousSiteKey = self.selectedSiteKey
+                self.rebuildProviders(preservingDetailRoute: self.activeConfigurationUsesNodeRuntime,
+                                      preservingHomeSelection: true)
                 if !self.supportedSites.contains(where: {
                     $0.key == self.selectedSiteKey
                 }) {
@@ -7438,13 +7461,11 @@ final class AppState: ObservableObject {
                 self.discardHomeContentIfNeeded(
                     for: self.currentHomeContentIdentity
                 )
-                self.activeCategoryQueryKey = nil
-                self.selectedCategoryID = nil
-                self.selectedCategoryFilters = [:]
-                self.categoryPage = nil
-                self.homePresentationSelection = .empty
-                self.categoryPaginationError = nil
-                if self.selectedSiteKey != previousSiteKey { try? await self.reloadHistory() }
+                if self.selectedSiteKey != previousSiteKey {
+                    self.activeCategoryQueryKey = nil
+                    self.homeCategoryPublication = HomeCategoryPublication()
+                    try? await self.reloadHistory()
+                }
                 return self.isCurrentConfigurationRefresh(refreshSessionID, recordID: record.id)
             } catch {
                 guard self.isCurrentConfigurationRefresh(refreshSessionID, recordID: record.id),
@@ -7992,7 +8013,7 @@ final class AppState: ObservableObject {
         }
         let requiresProviderRebuild = change == .semantic || providers.isEmpty
         if requiresProviderRebuild {
-            rebuildProviders(preservingDetailRoute: true)
+            rebuildProviders(preservingDetailRoute: true, preservingHomeSelection: true)
             if !supportedSites.contains(where: { $0.key == selectedSiteKey }) {
                 selectedSiteKey = HomeLandingSitePolicy.defaultSiteKey(
                     from: supportedSites
@@ -8006,14 +8027,14 @@ final class AppState: ObservableObject {
         ) else {
             throw CancellationError()
         }
-        if change == .semantic || selectedSiteKey != previousSiteKey
+        if selectedSiteKey != previousSiteKey || homeContentIdentity != currentHomeContentIdentity
             || homeContentIdentity?.configurationID != recordID {
             await prepareActiveConfigurationHome(
                 reportLoadErrors: false,
                 loadBehavior: .background,
                 entryReason: .configurationSwitch
             )
-        } else if isHomeLoading || homeLoadErrorMessage != nil {
+        } else if change == .semantic || isHomeLoading || homeLoadErrorMessage != nil {
             Task { @MainActor [weak self] in
                 await self?.loadSelectedSiteHome(reportErrors: false)
             }
@@ -8130,6 +8151,11 @@ final class AppState: ObservableObject {
             return
         }
 
+        if let key = activeCategoryQueryKey, shouldPublishCategoryQuery(key),
+           categoryFilterLoadTask != nil || categoryTabSessionStore.state(for: key)?.isInitialLoading == true {
+            // A newer filter owns this tab even before its first page arrives.
+            return
+        }
         restoreHomeBrowsingSnapshotIfPossible()
         guard let home = siteHome else { return }
         let snapshot = currentHomeContentIdentity.flatMap {
@@ -8139,7 +8165,7 @@ final class AppState: ObservableObject {
             home: home,
             selection: homePresentationSelection,
             selectedCategoryID: selectedCategoryID,
-            hasCategoryPage: categoryPage != nil,
+            hasCategoryPage: activeCategoryQueryKey != nil && categoryPage != nil,
             lastCategoryID: snapshot?.categoryID
         )
         switch action {
@@ -8165,6 +8191,7 @@ final class AppState: ObservableObject {
             }) else { return }
             if await loadCategory(
                 id: id,
+                filters: selectedCategoryID == id ? selectedCategoryFilters : nil,
                 reportErrors: reportErrors
             ) {
                 homeLoadErrorMessage = nil
@@ -8989,20 +9016,26 @@ final class AppState: ObservableObject {
                     to: endpoint
                 )
             }
-            publishHomeContent(loaded, identity: contentIdentity)
-            homeLoadErrorMessage = nil
-            homeLoadErrorIsLocalPluginCache = false
             await cacheSiteHome(loaded, identity: contentIdentity)
+            guard homeLoadSessionID == sessionID, currentHomeContentIdentity == contentIdentity else { return false }
             if HomeSiteRolePolicy.isContentHome(loaded) {
                 await persistSelectedSitePreference(key)
             }
+            // Persistence can suspend while a newer load or a tab click wins.
+            // Publish the home and resolve the current selection together.
+            guard homeLoadSessionID == sessionID, currentHomeContentIdentity == contentIdentity,
+                  !Task.isCancelled else { return false }
+            publishHomeContent(loaded, identity: contentIdentity)
+            homeLoadErrorMessage = nil
+            homeLoadErrorIsLocalPluginCache = false
             let didApplyPresentation = await applyHomePresentation(
                 loaded,
                 identity: contentIdentity,
                 reportCategoryErrors: reportErrors,
                 forceCategoryRefresh: forceCategoryRefresh
             )
-            guard didApplyPresentation else { return false }
+            guard didApplyPresentation, homeLoadSessionID == sessionID,
+                  currentHomeContentIdentity == contentIdentity else { return false }
             captureHomeBrowsingSnapshotIfValid()
             return true
         } catch let authorization as NodeWebAuthorizationRequired {
@@ -13287,12 +13320,21 @@ final class AppState: ObservableObject {
             // eviction and per-site diversity. AppState only publishes its
             // authoritative retained snapshot.
             latestRefreshItems = snapshot.items
-            self.searchResults = refreshKeys == nil ? snapshot.items : SearchRefreshSnapshot.merge(
+            let results = refreshKeys == nil ? snapshot.items : SearchRefreshSnapshot.merge(
                 retained: retainedResults, incoming: snapshot.items, successfulKeys: successfulRefreshKeys)
-            self.searchReceivedCandidateCount = snapshot.receivedCandidateCount
-            self.searchMaximumRetainedCandidates = snapshot.maximumRetainedCandidates
-            self.searchMaximumResultsPerSite = snapshot.maximumResultsPerSite
-            self.searchDidDiscardCandidates = snapshot.didDiscardCandidates
+            if self.searchResults != results { self.searchResults = results }
+            if self.searchReceivedCandidateCount != snapshot.receivedCandidateCount {
+                self.searchReceivedCandidateCount = snapshot.receivedCandidateCount
+            }
+            if self.searchMaximumRetainedCandidates != snapshot.maximumRetainedCandidates {
+                self.searchMaximumRetainedCandidates = snapshot.maximumRetainedCandidates
+            }
+            if self.searchMaximumResultsPerSite != snapshot.maximumResultsPerSite {
+                self.searchMaximumResultsPerSite = snapshot.maximumResultsPerSite
+            }
+            if self.searchDidDiscardCandidates != snapshot.didDiscardCandidates {
+                self.searchDidDiscardCandidates = snapshot.didDiscardCandidates
+            }
             self.searchPaging.deferResults(snapshot.deferredPages)
         }
         let snapshotPublisher = SearchSnapshotPublisher(publish: applySnapshot)
@@ -13303,7 +13345,7 @@ final class AppState: ObservableObject {
             switch event {
             case .snapshot(let snapshot):
                 latestRefreshItems = snapshot.items
-                snapshotPublisher.submit(snapshot)
+                snapshotPublisher.submit(snapshot, immediately: !publishedFirstResult && !snapshot.items.isEmpty)
             case .failure(let failure):
                 searchFailures.append(failure)
                 searchPaging.cursors[failure.siteKey]?.fail(failure.message, uncertain: failure.isPaginationUncertain)
@@ -13311,8 +13353,9 @@ final class AppState: ObservableObject {
                 searchSiteOutcomes[outcome.siteKey] = outcome
                 if refreshKeys != nil, case .success = outcome {
                     successfulRefreshKeys.insert(outcome.siteKey)
-                    searchResults = SearchRefreshSnapshot.merge(retained: retainedResults,
+                    let results = SearchRefreshSnapshot.merge(retained: retainedResults,
                         incoming: latestRefreshItems, successfulKeys: successfulRefreshKeys)
+                    if searchResults != results { searchResults = results }
                 }
             case .siteFirstPageCompleted(let siteKey):
                 if firstPageCompletedSiteKeys.insert(siteKey).inserted {
@@ -22007,7 +22050,8 @@ final class AppState: ObservableObject {
 
     private func synchronizeCategoryConfigurationRevision(
         configurationID: UUID,
-        revision: String
+        revision: String,
+        preservingHomeSelection: Bool = false
     ) {
         let previousRevision = knownCategoryConfigurationRevisions[
             configurationID
@@ -22033,9 +22077,15 @@ final class AppState: ObservableObject {
             || activeKey.namespace.configurationRevision != revision {
             categoryLoadSessionID = UUID()
             activeCategoryQueryKey = nil
-            selectedCategoryID = nil
-            selectedCategoryFilters = [:]
-            categoryPage = nil
+            // Retain the visible wall, not the old request or cache. The next
+            // home validates this selection before starting a fresh query.
+            if !preservingHomeSelection || activeKey.namespace.configurationID != configurationID
+                || activeKey.namespace.siteKey != selectedSiteKey || homeContentIdentity != currentHomeContentIdentity {
+                selectedCategoryID = nil
+                selectedCategoryFilters = [:]
+                categoryPage = nil
+            }
+            homeCategoryPublication.hasPendingRefresh = false
             isLoading = false
             isLoadingNextCategoryPage = false
             categoryPaginationError = nil
@@ -22285,6 +22335,14 @@ final class AppState: ObservableObject {
             let requestedFilters = selectedCategoryID == id
                 ? selectedCategoryFilters
                 : nil
+            // Background publication must not cancel the filter debounce or
+            // reapply page one over the reader's merged pages and viewport.
+            if !forceCategoryRefresh, let requestedFilters, let key = activeCategoryQueryKey,
+               key.namespace == categoryTabNamespace(for: identity.siteKey),
+               key == CategoryQueryKey.make(namespace: key.namespace, category: category, selection: requestedFilters),
+               categoryFilterLoadTask != nil || (categoryPage != nil && categoryTabSessionStore.state(for: key)?.hasValidContent == true) {
+                return true
+            }
             if loadsCategoryContent {
                 return await loadCategory(
                     id: id,
@@ -22392,7 +22450,7 @@ final class AppState: ObservableObject {
         return sourceNetworkPreferences.capture(record: record, configuration: configuration)
     }
 
-    private func rebuildProviders(preservingDetailRoute: Bool = false) {
+    private func rebuildProviders(preservingDetailRoute: Bool = false, preservingHomeSelection: Bool = false) {
         preservesDetailRouteOnProviderReplacement = preservingDetailRoute
         defer { preservesDetailRouteOnProviderReplacement = false }
         invalidateXtreamLiveCatalog()
@@ -22403,7 +22461,8 @@ final class AppState: ObservableObject {
         if let record = activeConfigurationRecord {
             synchronizeCategoryConfigurationRevision(
                 configurationID: record.id,
-                revision: CategoryConfigurationRevision.make(record: record)
+                revision: CategoryConfigurationRevision.make(record: record),
+                preservingHomeSelection: preservingHomeSelection
             )
         }
         let usesNodeRuntime = activeConfigurationUsesNodeRuntime

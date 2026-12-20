@@ -37,6 +37,8 @@ Open the DMG, drag `OKVideoMac.app` to Applications and launch it. You can leave
 
 **When is Android needed?** Some Java/Dex providers require the optional compatibility component. Before you confirm, check **Download Size** and **Required Disk Space** in the installation window. Review installed files under **Android Compatibility** in Settings. See [storage and removal](Docs/ANDROID_MANAGED_UNINSTALL.md).
 
+The current release candidate is **0.9.7 (Build 249)**. [Search and Home changes](Docs/RELEASE_NOTES_0.9.7.md) · [Release checks](Docs/RELEASE_READINESS_0.9.7.md)
+
 ## New in 0.9.6
 
 - Bound outstanding provider requests across successive searches and continuation pages.

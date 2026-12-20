@@ -82,6 +82,24 @@ final class AppStartupContextTests: XCTestCase {
         }
     }
 
+    func testOrdinaryRefreshIgnoresOnlyFormattingAndObjectKeyOrder() {
+        let base = URL(string: "https://fixture.invalid/")
+        let raw = #"{"sites":[{"key":"a","name":"A B"},{"key":"b"}],"extra":true}"#
+        let record = StoredConfiguration(name: "Fixture", sourceKind: .remote,
+            sourceValue: base?.absoluteString, baseURL: base, rawData: Data(raw.utf8))
+        func classify(_ text: String, endpoint: URL? = nil) -> ConfigurationPublicationChange {
+            ConfigurationPublicationChangePolicy.classify(previous: record,
+                incomingRawData: Data(text.utf8), incomingBaseURL: endpoint ?? base, usesNodeRuntime: false)
+        }
+        XCTAssertEqual(classify(raw + "\n "), .unchanged)
+        XCTAssertEqual(classify(#"{ "extra": true, "sites":[{"name":"A B","key":"a"},{"key":"b"}] }"#), .unchanged)
+        XCTAssertEqual(classify(raw.replacingOccurrences(of: "A B", with: "AB")), .semantic)
+        XCTAssertEqual(classify(raw.replacingOccurrences(of: "true", with: "1")), .semantic)
+        XCTAssertEqual(classify(#"{"sites":[{"key":"b"},{"key":"a","name":"A B"}],"extra":true}"#), .semantic)
+        XCTAssertEqual(classify(raw, endpoint: base?.appendingPathComponent("other")), .semantic)
+        XCTAssertEqual(classify("{"), .semantic)
+    }
+
     func testStartupRestorationOnlyContinuesForTheOriginalSelection() throws {
         let url = try XCTUnwrap(URL(string: "https://example.invalid/catalog"))
         var record = StoredConfiguration(name: "Local", sourceKind: .remote, rawData: Data([1]), isActive: true)
