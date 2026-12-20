@@ -1,5 +1,7 @@
 # Automatic updates
 
+0.9.7（Build 249）已发布，标签 `v0.9.7` 固定构建提交 `aa52fbfb8ecf96be69e3a7950cff7c7bac6569d4`。最终 DMG SHA-256 为 `46f546ebb68f6f3f7b8e41502c2f8d2930fb7671ba8b85fa45eaa20e42098a8f`。见[正式验证](RELEASE_VALIDATION_0.9.7.md)。
+
 0.9.6（Build 248）已正式发布，标签 `v0.9.6` 固定构建提交 `bc8130951ea18c942f044b9862e09a580450c7c5`。最终 DMG SHA-256 为 `5b12820c70820896fd67714637be227da797b7e1dfe240e49a0cde6cce4581c4`。见[正式验证](RELEASE_VALIDATION_0.9.6.md)。
 
 0.9.5（Build 247）已正式发布，标签 `v0.9.5` 固定构建提交 `72b6f25ae29540631beecd521bbe4c9849f6ea26`。最终 DMG SHA-256 为 `4c2c01d228355379ac9c036a98ad44df5b5c3e9218ca01e5381da4a29a4b8658`。见[正式验证](RELEASE_VALIDATION_0.9.5.md)。

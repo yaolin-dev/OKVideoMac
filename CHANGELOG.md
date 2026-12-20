@@ -10,7 +10,7 @@
 - Restore Home once at startup. Keep a valid category selection during background refresh and preserve filters, loaded pages and scroll position for the same query.
 - Ignore whitespace and object key order in ordinary remote JSON refreshes. Changes to endpoints, parameters and site ordering still take effect.
 
-See [release notes](Docs/RELEASE_NOTES_0.9.7.md) and [release checks](Docs/RELEASE_READINESS_0.9.7.md).
+See [release notes](Docs/RELEASE_NOTES_0.9.7.md) and [formal verification and checksums](Docs/RELEASE_VALIDATION_0.9.7.md).
 
 ## [0.9.6] - 2026-12-20
 

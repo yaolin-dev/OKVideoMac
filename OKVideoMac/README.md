@@ -2,7 +2,7 @@
 
 OKVideoMac 是面向 Apple Silicon Mac 的原生视频与直播客户端。源兼容性主要取决于
 原生 Xtream、M3U/XMLTV、配置格式和运行时，而不是简单以 TVBox、FongMi、MiraPlay 或 CatPawOpen
-等生态名称判断。最新稳定版本为 **0.9.6（Build 248）**，支持
+等生态名称判断。最新稳定版本为 **0.9.7（Build 249）**，支持
 **arm64**，最低系统为 **macOS 12.0**。公开二进制通过 Developer ID 签名、Apple 公证、
 Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 
@@ -48,16 +48,11 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 
 ## 当前版本
 
-- 当前发布候选：0.9.7（Build 249）
-- 目标 tag：`v0.9.7`。
-- 候选 source release index：`OKVideoMac-0.9.7-build249-SOURCE_RELEASE_INDEX.json`。
-- [发布检查](../Docs/RELEASE_READINESS_0.9.7.md)
-
-- 当前稳定版本：0.9.6（Build 248）
-- Tag：`v0.9.6`，固定构建提交 `bc8130951ea18c942f044b9862e09a580450c7c5`。
-- source release index：`OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`。
+- 当前稳定版本：0.9.7（Build 249）
+- Tag：`v0.9.7`，固定构建提交 `aa52fbfb8ecf96be69e3a7950cff7c7bac6569d4`。
+- source release index：`OKVideoMac-0.9.7-build249-SOURCE_RELEASE_INDEX.json`。
 - Developer ID、Apple Accepted、staple、Gatekeeper、安装和准确提交 CI 通过，16 项公开资产的匿名下载 SHA-256 核对一致。
-- 见[发布说明](../Docs/RELEASE_NOTES_0.9.6.md)和[正式验证](../Docs/RELEASE_VALIDATION_0.9.6.md)。
+- 见[发布说明](../Docs/RELEASE_NOTES_0.9.7.md)和[正式验证](../Docs/RELEASE_VALIDATION_0.9.7.md)。
 - 设置保留使用偏好、内容来源、应用管理三组分类，采用原生列表和紧凑分组展示；主侧栏搜索随点播、直播、收藏、历史、设置切换范围。
 - 默认原详情；保存有效 TMDB 凭据且 API／图片连接就绪后才自动使用 TMDB。
 - 最低系统：macOS 12.0
@@ -73,7 +68,7 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 - 搜索框有文字时第一次 Esc 只清空并保持焦点，空框再次 Esc 才退出搜索
 - 0.6.0 历史另行执行的 4 项真实 Android 生命周期测试与 API 35 隔离矩阵通过；
   本轮正式收口不把这些历史实机结果冒充为重跑结果
-- 0.9.6 完整测试与正式发布门禁见[发布就绪记录](../Docs/RELEASE_READINESS_0.9.6.md)；稳定更新保留既有 HTTPS feed 与用户确认流程，见[自动更新](../Docs/AUTOMATIC_UPDATES.md)。
+- 0.9.7 完整测试与正式发布门禁见[发布就绪记录](../Docs/RELEASE_READINESS_0.9.7.md)；稳定更新保留既有 HTTPS feed 与用户确认流程，见[自动更新](../Docs/AUTOMATIC_UPDATES.md)。
 
 ## 0.8.7 正式发布
 
@@ -138,7 +133,7 @@ Staple 和 Gatekeeper 验证后再通过 GitHub Release 分发。
 具体前后行为、识别阈值及限制见 [0.8.0 发布说明](../Docs/RELEASE_NOTES_0.8.0.md)。
 0.8.0 正式分发门禁已通过，并提供已公证的公开 DMG；具体结果见正式验证记录。
 
-## 0.7.3 已发布内容
+## 0.7.3 历史发布内容
 
 Full Guide、Native Xtream 短 EPG、原生弹幕、来源感知的历史/收藏与便携备份 v4
 已在 0.7.3 发布，不重复算作 0.8.0 新增。详见
@@ -166,7 +161,7 @@ Android Compatibility 分类显示组件、缓存、用户数据和备份，并�
   适应普通窗口、缩放窗口和全屏。
 
 0.6.0 当时不提供 Xtream EPG、回看/时移或 `direct_source`；0.7.3 已加入短 EPG，
-回看/时移与 `direct_source` 仍不在支持范围。
+该版尚未提供节目归档、时移或 `direct_source`。0.8.7 起支持符合条件的节目归档。
 代理处理不等于完整支持 PAC、SOCKS、认证代理和逐 CDN 动态路由；复杂 HLS 仍可能
 较慢，受控回退只处理已识别的保守子集。详见[发布说明](../Docs/RELEASE_NOTES_0.6.0.md)。
 
@@ -231,22 +226,22 @@ Android Compatibility 分类显示组件、缓存、用户数据和备份，并�
 
 ## 安装
 
-最新正式版本为 0.9.6（Build 248），已完成 Apple 公证。安装步骤：
+最新正式版本为 0.9.7（Build 249），已完成 Apple 公证。安装步骤：
 
-1. 只从本仓库 [v0.9.6 GitHub Release](https://github.com/yaolin-dev/OKVideoMac/releases/tag/v0.9.6) 下载 macOS arm64 发布包；
-2. 打开 `OKVideoMac-0.9.6.dmg`；
+1. 只从本仓库 [v0.9.7 GitHub Release](https://github.com/yaolin-dev/OKVideoMac/releases/tag/v0.9.7) 下载 macOS arm64 发布包；
+2. 打开 `OKVideoMac-0.9.7.dmg`；
 3. 将 `OKVideoMac.app` 移入 `/Applications`；
 4. 从 Applications 或 Finder 正常启动。
 
 不要使用来源不明或无法与本仓库发布哈希对应的第三方二进制。
 
-0.9.6（Build 248）的 DMG 与 Source Release 绑定到 tag `v0.9.6` 指向的 exact
+0.9.7（Build 249）的 DMG 与 Source Release 绑定到 tag `v0.9.7` 指向的 exact
 commit。最终公证并 Staple 后的 DMG SHA-256 由 GitHub Release 同名 `.sha256`
 文件提供。
 
 ### Gatekeeper 与 macOS 安全
 
-0.9.6（Build 248）正式 DMG 使用 Developer ID Application: Yao Lin
+0.9.7（Build 249）正式 DMG 使用 Developer ID Application: Yao Lin
 （KGG363ABK9）签名，启用 Hardened Runtime，并通过 Apple notarization、staple
 和 Gatekeeper 验证。安装和运行不需要关闭任何 macOS 安全机制。
 
@@ -264,17 +259,22 @@ SHA-256；本地开发包或来源不明的副本不属于正式发行 artifact�
 
 | 源 / 运行时 | 状态 | 说明 |
 | --- | --- | --- |
-| Native Xtream | ✅ Supported | 原生认证、Movies、Series、搜索、Basic Live 与短 EPG；不支持回看/时移或 `direct_source` |
+| Native Xtream | ✅ Supported | 原生认证、Movies、Series、搜索、直播和有界 EPG 查询。部分频道提供节目归档，需有效服务端时区和归档声明。不支持通用连续时移或 `direct_source` |
 | Native CMS JSON | ✅ Supported | 原生 Provider 路径 |
 | CMS XML API 响应 | ◐ Partial | 已覆盖核心响应映射；具体源行为可能不同 |
 | FongMi 风格 JSON 配置 | ◐ Supported with limitations | 部分字段仅解析或保留，并未进入功能执行链 |
 | FongMi 图片/Base64 包装 JSON | ✅ Supported | 识别单层指定格式的包装 |
-| QuickJS Spider | ◐ Selected | 仅限符合当前接口的部分 CatVod/FongMi 风格脚本 |
+| 旧版原生 QuickJS | ◐ Selected | 部分 CatVod/FongMi 风格脚本 |
+| 新版 FongMi JavaScript、Python Spider | ◐ Selected | 通过可选 Android Bridge 运行 |
 | CatVod/CatPaw 风格 Node `.js.md5` | ◐ Selected | 仅限使用当前受支持 Node 视频接口的源 |
 | Java/Dex `csp_` Spider | 🧪 Experimental | 需要可选 Android Bridge |
-| M3U / TXT / JSON 直播 | ✅ Supported | 通过独立直播源导入器使用 |
+| M3U / TXT 直播 | ✅ Supported | 通过独立直播源导入器使用 |
+| JSON 与 TVBox/FongMi `lives` | ◐ Selected | 分组、单项静态列表或一层远程引用。多项和动态 `liveContent` 从所属点播配置导入 |
+| 回放与源级时移 | ◐ Selected | 依赖回放规则、节目归档或 Provider 声明的 `timeshift` 接口，见[直播回放说明](macOS/OKVideoMac/Docs/LIVE_CATCHUP.md) |
 | XMLTV EPG | ✅ Supported | 包括 M3U `tvg-url` 指向的 gzip XMLTV |
-| JSON / Web 解析 | ◐ Partial | 当前只执行有限的解析器类型和路径 |
+| 解析器 type 0 / 1 | ◐ Partial / ✅ Supported | WKWebView 嗅探及 JSON 解析 |
+| 解析器 type 2 / 3 | 🧪 Experimental | 需对应的 Android JAR 解析类 |
+| 解析器 type 4 | ◐ Selected | 并发聚合符合 flag 的 type 0/1，不递归 |
 
 实际兼容性取决于源格式、站点类型、运行时、API 结构、解析方式及媒体行为。
 能够使用部分 TVBox、FongMi、MiraPlay 或 CatPawOpen 生态中的源，并不代表对这些
@@ -287,24 +287,21 @@ SHA-256；本地开发包或来源不明的副本不属于正式发行 artifact�
 OKVideoMac 的启动和主要 Native Mode 功能**不要求安装 Android SDK 或
 Emulator**。当前 Native 能力包括（具体边界见兼容矩阵）：
 
-- Native Xtream 认证、Movies、Series、电影/剧集搜索、Basic Live 与短 EPG；
+- Native Xtream 认证、Movies、Series、电影/剧集搜索、直播、短 EPG、完整节目单和部分节目归档。
 - Native CMS JSON、部分 CMS XML API 响应和指定的 FongMi 图片/Base64 包装 JSON；
-- M3U、TXT、JSON 直播源和 XMLTV；
-- QuickJS Spider 路径；
+- M3U、TXT、JSON 静态列表与 XMLTV。
+- 旧版原生 QuickJS Spider。
 - Node Spider 路径；
 - 原生 libmpv 点播与直播播放；
 - 首页、分类、筛选、详情、搜索、收藏、历史和播放进度恢复。
 
-普通 Native、QuickJS、Node、直播和 XMLTV 源均不需要 Android。不同外部配置或
-Spider 的实际兼容性仍取决于其实现，不保证任意上游都等价。
+动态直播使用所属 Provider 的运行时。原生站点选择 JAR 解析器时，解析阶段也会使用 Android。
 
 ### Android Compatibility Mode（Experimental / Advanced Compatibility）
 
-Android 支持是可选的。Android Bridge 只是针对部分 Java/Dex `csp_` Spider 的
-**可选兼容运行时**，不是 OKVideoMac 的基础运行依赖。Native Provider、QuickJS、
-Node、直播源、XMLTV 和普通播放均不经过 Android Bridge。
+Java/Dex `csp_` Spider、新版 FongMi JavaScript、Python Spider 和 JAR 解析器使用可选 Android Bridge。
 
-需要该兼容层时，第一次实际 Dex 请求会提示安装“Android 兼容组件”。用户确认
+需要该兼容层时，首次请求会提示安装“Android 兼容组件”。用户确认
 许可证后，OKVideoMac 自动下载并管理固定版本的私有 JRE、SDK 工具、ADB、Emulator
 和 API 35 Google APIs arm64 system image，不要求 Android Studio、Homebrew、
 系统 Java 或命令行操作。安装目录位于 OKVideoMac 的 Application Support；大文件
@@ -323,13 +320,13 @@ Runtime，或选择并确认 External SDK。历史上由 OKVideoMac 明确保存
 
 ## 主要能力
 
-- Native Xtream 账号接入、Movies、Series、搜索、Basic Live 与短 EPG，无需 Android；
+- Native Xtream 账号接入、Movies、Series、搜索、直播、节目单及符合条件的节目归档，无需 Android。
 - 远程 URL、本地文件和粘贴 JSON 配置；
 - 首页、分类、筛选、详情、多站搜索、收藏和历史；
-- M3U/TXT/JSON 直播列表、XMLTV 与 Native Xtream 完整节目单；
+- M3U/TXT/JSON 列表、部分动态直播、XMLTV、日期式 EPG、节目回放和源级时移。
 - 源提供的 XML/JSON 弹幕、Bilibili XML 导入、弹幕搜索和本集绑定；
 - libmpv 点播/直播、Seek、音量、倍速、音轨、字幕、截图和全屏；
-- QuickJS、Node.js 和可选 Android Java/DEX 兼容路径；
+- 原生 QuickJS、Node.js，以及可选的 Android Java/Dex、新版 FongMi JS 和 Python 运行时。
 - SQLite 持久化、图片内存/磁盘缓存和播放进度恢复；
 - 初始解析/加载失败时的解析器去重尝试和自动换线。
 
@@ -381,27 +378,27 @@ Git tag 指向的 exact release commit 才是项目源码基准；不要把移�
 `master` 或 `latest` 当作对应源码。正式 Release 应同时提供并由统一
 `SHA256SUMS` 绑定：
 
-- source release index：`OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`；
+- source release index：`OKVideoMac-0.9.7-build249-SOURCE_RELEASE_INDEX.json`；
 - binary-to-source mapping：
   [`Docs/BINARY_SOURCE_MAPPING.md`](../Docs/BINARY_SOURCE_MAPPING.md)；
 - binary/source manifest：
-  `OKVideoMac-0.9.6-build248-SOURCE_RELEASE_MANIFEST.json`；
-- hashes：`OKVideoMac-0.9.6-build248-SHA256SUMS`；
+  `OKVideoMac-0.9.7-build249-SOURCE_RELEASE_MANIFEST.json`；
+- hashes：`OKVideoMac-0.9.7-build249-SHA256SUMS`；
 - macOS SPDX / CycloneDX：`OKVideoMac-macOS.spdx.json`、
   `OKVideoMac-macOS.cdx.json`；
 - Android SPDX / CycloneDX：`OKVideoMac-Android.spdx.json`、
   `OKVideoMac-Android.cdx.json`；
-- exact APK：`OKVideoMac-0.9.6-AndroidDexBridge-release.apk`；
-- exact project source：`OKVideoMac-0.9.6-build248-source.tar.gz`；
+- exact APK：`OKVideoMac-0.9.7-AndroidDexBridge-release.apk`；
+- exact project source：`OKVideoMac-0.9.7-build249-source.tar.gz`；
 - third-party source package：
-  `OKVideoMac-0.9.6-build248-third-party-source.tar.gz`；
-- license package：`OKVideoMac-0.9.6-build248-licenses.tar.gz`；
-- macOS artifact：`OKVideoMac-0.9.6.dmg`；
+  `OKVideoMac-0.9.7-build249-third-party-source.tar.gz`；
+- license package：`OKVideoMac-0.9.7-build249-licenses.tar.gz`；
+- macOS artifact：`OKVideoMac-0.9.7.dmg`；
 - stable update feed：`appcast.xml`，签名绑定固定版本 DMG。
 
-本版 `v0.9.6` 固定到 Release 构建提交 `bc8130951ea18c942f044b9862e09a580450c7c5`。
+本版 `v0.9.7` 固定到 Release 构建提交 `aa52fbfb8ecf96be69e3a7950cff7c7bac6569d4`。
 本地验收快照不是正式 commit 身份；0.7.3 的已发布二进制、源码/发布说明快照与哈希保持不变。
-0.9.6 Build 248 文件清单与生成规则见
+0.9.7 Build 249 文件清单与生成规则见
 [`Docs/SOURCE_RELEASE_PROCESS.md`](../Docs/SOURCE_RELEASE_PROCESS.md)。Build 62/63
 发布准备阶段的历史工程状态保留在
 [Historical Build 62 Release Readiness Record](../Docs/IMMUTABLE_RELEASE_READINESS.md)。

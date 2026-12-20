@@ -1,5 +1,9 @@
 # OKVideoMac 0.9.7（Build 249）Release Notes
 
+0.9.7 已正式发布，构建提交为 `aa52fbfb8ecf96be69e3a7950cff7c7bac6569d4`。见[正式验证](RELEASE_VALIDATION_0.9.7.md)。
+
+[直播回放与时移](../OKVideoMac/macOS/OKVideoMac/Docs/LIVE_CATCHUP.md)和[运行时兼容性](../OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)已同步说明既有能力。多项或动态直播请从所属点播配置导入。本次没有改变直播协议。
+
 本版改善搜索结果和首页海报墙的稳定性，适用于 Apple Silicon、macOS 12.0 及以上。Android Bridge 沿用 0.3.81（93）。
 
 ## 本轮改进

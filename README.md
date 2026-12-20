@@ -15,9 +15,9 @@ selected TVBox/CatVod/CatPaw-style providers, and libmpv playback.**
 
 ### [Download the latest stable release →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)
 
-The latest stable release is **0.9.6 (Build 248)** for Apple Silicon Macs running macOS 12.0 or later.
+The latest stable release is **0.9.7 (Build 249)** for Apple Silicon Macs running macOS 12.0 or later.
 
-Download the Developer ID signed and Apple-notarized [v0.9.6 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.6/OKVideoMac-0.9.6.dmg). Stapling, Gatekeeper, final DMG, installation and startup smoke checks passed.
+Download the Developer ID signed and Apple-notarized [v0.9.7 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.7/OKVideoMac-0.9.7.dmg). Stapling, Gatekeeper, final DMG, installation and startup smoke checks passed.
 
 > OKVideoMac is a player and provider client. It does not include third-party video sources, accounts, cookies, parsing services or DRM keys.
 
@@ -35,21 +35,19 @@ Open the DMG, drag `OKVideoMac.app` to Applications and launch it. You can leave
 
 *Illustration with a fictional channel and an original landscape.*
 
-**When is Android needed?** Some Java/Dex providers require the optional compatibility component. Before you confirm, check **Download Size** and **Required Disk Space** in the installation window. Review installed files under **Android Compatibility** in Settings. See [storage and removal](Docs/ANDROID_MANAGED_UNINSTALL.md).
+**Importing TVBox/FongMi live TV?** For multiple `lives` entries or a dynamic provider, open the associated VOD configuration and select or sync the live source there. The standalone importer accepts a single static entry.
 
-The current release candidate is **0.9.7 (Build 249)**. [Search and Home changes](Docs/RELEASE_NOTES_0.9.7.md) · [Release checks](Docs/RELEASE_READINESS_0.9.7.md)
+**When is Android needed?** Java/Dex, modern FongMi JavaScript, Python and JAR parsers use the optional Android Bridge. Before you confirm, check **Download Size** and **Required Disk Space** in the installation window. Review installed files under **Android Compatibility** in Settings. See [storage and removal](Docs/ANDROID_MANAGED_UNINSTALL.md).
 
-## New in 0.9.6
+## New in 0.9.7
 
-- Bound outstanding provider requests across successive searches and continuation pages.
-- Restore local configuration and history before remote login, retain the selected source across asynchronous startup, and make history deletion and playback ownership consistent.
-- Open the database off the main thread, defer inactive payloads, and index retained completion markers.
-- Refine native settings navigation, filtering, scrolling, source inspection, backup and live guide controls.
-- Track live-preview disk usage incrementally and separate startup, timeline and visible-frame diagnostics.
-- Bundle 59,289 additional Han code points for offline subtitle fallback, preserving the original Noto font and existing subtitle modes.
-- Add an illustrated three-step live-playback quick start and extend release regression checks.
+- Keep visible posters in place while search results arrive. Apply the selected ranking at completion if the reader is still at the top.
+- Resolve a click against the film under the pointer at mouse-down, even if ranking changes before release. Cancel the click if the film disappears or the pointer leaves the card.
+- Keep loaded artwork on repeated updates and while a different resolution of the same image loads.
+- Restore Home once at startup. Keep a valid category selection during background refresh and preserve filters, loaded pages and scroll position for the same query.
+- Ignore whitespace and object key order in ordinary remote JSON refreshes. Changes to endpoints, parameters and site ordering still take effect.
 
-[0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md) · [Verification and checksums](Docs/RELEASE_VALIDATION_0.9.6.md)
+[0.9.7 release notes](Docs/RELEASE_NOTES_0.9.7.md) · [Verification and checksums](Docs/RELEASE_VALIDATION_0.9.7.md)
 
 ## Why OKVideoMac
 
@@ -59,16 +57,11 @@ The current release candidate is **0.9.7 (Build 249)**. [Search and Home changes
 - **libmpv playback.** VOD and live playback use libmpv/FFmpeg, with seeking,
   tracks, subtitles, playback speed, screenshots, fullscreen, and bounded
   fallback between available lines.
-- **Flexible provider runtimes.** Native Xtream and CMS JSON plus selected TVBox/CatVod
-  QuickJS, CatVod/CatPaw-style Node, and Java/Dex `csp_` Spider paths. The
-  compatibility boundary is explicit rather than advertised as universal.
+- **Flexible provider runtimes.** Native Xtream and CMS JSON work alongside selected QuickJS, Node, Python and Java/Dex Spiders.
 - **Search and library.** Isolated multi-provider search, details, favorites,
   history, progress restoration, and long-series episode navigation.
-- **Live TV on macOS.** Import M3U, TXT, or JSON channel lists, use multiple
-  lines, and load XMLTV EPG data without Android.
-- **Managed Android Runtime.** When a supported Java/Dex Spider really needs
-  Android, the app can install and manage its own pinned environment. Advanced
-  users may explicitly choose a compatible External SDK instead.
+- **Live TV on macOS.** Import M3U, TXT and JSON playlists or sync compatible TVBox/FongMi live providers. Browse XMLTV and date-based guides, replay archived programmes or seek within a provider’s timeshift window when available.
+- **On-demand Android Runtime.** Install the managed components when a provider or parser needs them, or choose a compatible external SDK.
 - **Release engineering.** Public DMGs are Developer ID signed, notarized,
   stapled, checked by Gatekeeper, and accompanied by hashes and source/SBOM
   material.
@@ -81,9 +74,13 @@ The current release candidate is **0.9.7 (Build 249)**. [Search and Home changes
 | Apple Silicon | Supported | `arm64`, macOS 12.0 or later |
 | VOD and libmpv playback | Supported | Media behavior still depends on the source/server |
 | Live TV and programme guide | Supported | M3U/TXT/JSON import, XMLTV and Native Xtream short EPG/Full Guide |
-| Native Xtream | Supported | Authentication, Movies, Series, search, Basic Live and short EPG; server differences apply |
+| TVBox/FongMi live TV | Selected | Inline groups, static lists and compatible dynamic providers |
+| Catch-up and timeshift | Selected | Programme archives and provider-defined playback windows |
+| Native Xtream | Supported | Authentication, Movies, Series, search, live TV, short EPG, bounded Full Guide and eligible archives |
 | Native CMS JSON | Supported | Home, category, filter, detail, search, and play handoff |
-| QuickJS Spider | Selected | Compatible scripts matching the implemented API |
+| Legacy native QuickJS | Selected | Scripts using the implemented APIs |
+| Modern FongMi JavaScript | Selected | Requires the Android Bridge |
+| Python Spider | Selected | Android Bridge with pinned dependencies |
 | Node Spider | Selected | CatVod/CatPaw-style video-interface subset |
 | Java/Dex `csp_` Spider | Experimental | Requires Managed Runtime or a confirmed External SDK |
 | Managed Android Runtime | Available | Recommended Android mode; installed only when needed |
@@ -91,20 +88,15 @@ The current release candidate is **0.9.7 (Build 249)**. [Search and Home changes
 | External Android SDK | Available | Explicit advanced-user choice; never auto-selected from `PATH` |
 | Intel Mac | Not supported | No Intel or Universal Binary release is provided |
 
-Compatibility depends on the source format, runtime, API shape, parsing
-requirements, and media behavior—not only on an ecosystem name. See the
-[full compatibility guide](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md).
+Check the [compatibility guide](OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md) and [catch-up guide](OKVideoMac/macOS/OKVideoMac/Docs/LIVE_CATCHUP.md) for source formats, runtime requirements and playback limits.
 
 ## Android Runtime: optional and on demand
 
-Most of OKVideoMac does **not** need Android. Native providers, QuickJS and
-Node Spiders, live TV, XMLTV, search, and ordinary playback run directly on
-macOS.
+Native Xtream, CMS, legacy native QuickJS, Node, static playlists, XMLTV and ordinary playback run on macOS without Android.
 
-Only selected Java/Dex `csp_` Android Spider sources use the optional Android
-Bridge:
+Java/Dex `csp_` Spiders, modern FongMi JavaScript, Python Spiders and JAR parsers (types 2 and 3) use the optional Android Bridge. Dynamic live TV uses the runtime of its provider. A native provider may also select a parser that needs Android.
 
-- **Managed Runtime (recommended):** on the first real Dex request, OKVideoMac
+- **Managed Runtime (recommended):** when a request first requires Android, OKVideoMac
   asks for confirmation, downloads the pinned JRE/Android components into its
   private Application Support directory, verifies them, and resumes the
   request. No Android Studio, Homebrew ADB, system Java, `ANDROID_HOME`, or
@@ -132,17 +124,25 @@ validation limits are documented in [Android Bridge Setup](OKVideoMac/macOS/OKVi
 | Native Xtream | Supported | Authentication, Movies, Series, search, live/EPG and declared programme archives; `direct_source` is unsupported |
 | Native CMS JSON | Supported | Main provider path |
 | CMS XML / native type 4 | Partial | Narrower coverage than CMS JSON |
-| TVBox/CatVod-style QuickJS | Selected | `home`, `category`, `detail`, `search`, `play`, and selected helpers |
-| CatVod/CatPaw-style Node `.js.md5` | Selected | Supported video-interface subset; not the complete CatPawOpen protocol |
-| Java/Dex Android `csp_` | Experimental | Selected CatVod-style methods through the optional Bridge |
-| M3U / TXT / JSON live lists | Supported | Dedicated live importer; top-level TVBox `lives` is not wired to it |
-| XMLTV EPG | Supported | Remote HTTP(S), gzip, cache, and channel matching |
-| Parser type 0 / 1 | Partial / Supported | WKWebView sniffing / JSON parsing |
-| Parser types 2 / 3 / 4 | Unsupported | Fields may parse, but there is no complete execution path |
+| Legacy native QuickJS | Selected | Supported script APIs and helpers on macOS |
+| Modern FongMi JavaScript | Selected | `catvod` modules and class-based Spiders via the Android Bridge |
+| Python Spider | Selected | Synchronous APIs and pinned dependencies via the Android Bridge |
+| Node `.js.md5` / `node:` | Selected | CatVod/CatPaw/FongMi video APIs, with limited CatPawOpen compatibility |
+| Java/Dex `csp_` | Experimental | Supported Spider methods via the Android Bridge |
+| M3U / TXT | Supported | Channel groups and multiple streams |
+| JSON live playlists | Selected | Group arrays, Live objects with `groups` and single-entry `lives` wrappers |
+| TVBox/FongMi `lives` | Selected | Inline groups or one HTTP(S) reference. Import multiple entries through the VOD configuration |
+| Dynamic live TV | Selected | `liveContent` for compatible Java, legacy and modern JS, Python and Node providers |
+| XMLTV EPG | Supported | HTTP(S), gzip, caching and channel matching |
+| TVBox/FongMi date-based EPG | Selected | Channel and date queries with time-zone handling |
+| Programme catch-up | Selected | Declared M3U and TVBox/FongMi rules. Native Xtream archives require an eligible past programme and a valid server time zone |
+| Provider timeshift | Selected | Supported `timeshift` endpoints with a dynamic timeline |
+| Parser type 0 | Partial | WKWebView media sniffing |
+| Parser type 1 | Supported | JSON parsing |
+| Parser types 2 / 3 | Experimental | Android JAR `Json` / `Mix` parsers require matching classes |
+| Parser type 4 | Selected | Runs up to three eligible type 0/1 parsers at once, returning the first success |
 
-OKVideoMac implements selected TVBox-, CatVod-, and CatPaw-style interfaces;
-it is not an official client for those projects and does not promise that every
-public or private provider will work.
+Parser type 4 is separate from native site type 4. OKVideoMac implements selected TVBox, FongMi, CatVod and CatPaw interfaces. It is an independent client and compatibility varies by provider.
 
 ## Privacy and content sources
 
@@ -182,21 +182,15 @@ parsing service, or DRM key is bundled.
 
 ### Do I need Android Studio or an Android SDK?
 
-Not for normal use, and not for Managed Runtime. If a selected Java/Dex
-Android Spider needs Android, OKVideoMac can download and manage the required
-environment after you confirm. External SDK remains an optional advanced mode.
+No. The [optional runtime](#android-runtime-optional-and-on-demand) can install the required components after you confirm. Advanced users can select an external SDK.
 
 ### Why does a Java/Dex `csp_` Spider need Android?
 
-That provider contains Android bytecode. OKVideoMac runs the supported subset
-through a private Android Bridge; Native, QuickJS, Node, live-TV, and XMLTV
-paths do not use it.
+It runs Android bytecode. Modern FongMi JavaScript, Python and JAR parsers also use the Bridge. Static playlists work without it. For dynamic live TV, check the provider’s runtime.
 
 ### Does it support CatVod macOS or CatPaw macOS providers?
 
-It supports selected CatVod/FongMi-style QuickJS APIs and a selected
-CatVod/CatPaw-style Node video subset. Java/Dex support is Experimental. It is
-not complete TVBox, CatVod, CatPaw, or CatPawOpen ecosystem compatibility.
+Support varies by API and runtime. Check the [provider table](#provider-and-spider-support) for the supported subsets of QuickJS, modern JavaScript, Node, Python and Java/Dex.
 
 ### Does it run on Intel Macs?
 
@@ -208,10 +202,11 @@ Runtime are not shipped as an Intel or Universal Binary stack.
 - Java/Dex compatibility remains Experimental. The Managed API 35 profile has
   real Emulator/Bridge/Dex E2E evidence on one M1 / macOS 14.8.8 host; Managed
   Emulator E2E on macOS 12, 13, and 15 remains unverified.
-- QuickJS, Node, cloud, and web-sniffing paths cover selected interfaces and
-  may need updates when upstream implementations change.
-- TVBox/FongMi `lives` and supported catch-up rules are described in the [live catch-up scope](OKVideoMac/macOS/OKVideoMac/Docs/LIVE_CATCHUP.md). Parser types 2/3/4 and DRM
-  are not supported.
+- Legacy QuickJS, modern FongMi JavaScript, Python, Node, cloud storage and web sniffing cover selected interfaces. Upstream changes can affect compatibility.
+- The standalone `lives` importer rejects multiple entries, nested or cyclic remote references and HLS segment manifests. Use the VOD configuration for multiple entries or dynamic providers.
+- [Programme catch-up](OKVideoMac/macOS/OKVideoMac/Docs/LIVE_CATCHUP.md) depends on source declarations, retention, time zones and guide coverage. Provider timeshift requires an explicit interface. Restarting a programme in progress requires explicit M3U start-over support. There is no universal continuous buffer.
+- Experimental parser types 2/3 require matching Android JAR classes. Type 4 aggregates only type 0/1 parsers that match the flag, without recursion.
+- Xtream `direct_source`, DRM licensing and DRM bypass are unsupported.
 - Playback ultimately depends on libmpv, codecs, headers/cookies, the media
   server, and the selected provider.
 - A large legacy database may cause a one-time startup pause.
@@ -239,13 +234,13 @@ checks; a local Debug compile is not a public release artifact.
 
 ## Release integrity
 
-Compare the SHA-256 of your download with the [0.9.6 release verification record](Docs/RELEASE_VALIDATION_0.9.6.md). The signing and notarization results apply only to the published files listed there.
+Compare the SHA-256 of your download with the [0.9.7 release verification record](Docs/RELEASE_VALIDATION_0.9.7.md). The signing and notarization results apply only to the published files listed there.
 
 ## Documentation
 
-- [0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md)
-- [0.9.6 release verification and checksums](Docs/RELEASE_VALIDATION_0.9.6.md)
-- [Release readiness](Docs/RELEASE_READINESS_0.9.6.md)
+- [0.9.7 release notes](Docs/RELEASE_NOTES_0.9.7.md)
+- [0.9.7 release verification and checksums](Docs/RELEASE_VALIDATION_0.9.7.md)
+- [Release readiness](Docs/RELEASE_READINESS_0.9.7.md)
 - [Corresponding-source release process](Docs/SOURCE_RELEASE_PROCESS.md)
 - [CI and test coverage](Docs/CI.md)
 - [Automatic updates](Docs/AUTOMATIC_UPDATES.md)

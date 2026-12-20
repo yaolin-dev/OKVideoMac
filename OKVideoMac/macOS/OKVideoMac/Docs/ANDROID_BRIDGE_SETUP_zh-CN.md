@@ -6,14 +6,15 @@ APK 缺失准确报告为 `installingBridge` 阶段的 `bridgeAPKMissing`，不�
 
 [English](ANDROID_BRIDGE_SETUP.md)
 
-Android Bridge 只服务于受支持的 Java/Dex `csp_` Provider。Native、QuickJS、
-Node、直播、XMLTV 和普通播放不需要 Android，也不会触发下载。
+Native Xtream、CMS、旧版原生 QuickJS、Node、静态直播列表、XMLTV 和普通播放都可直接在 macOS 上运行，无需 Android。
+
+Java/Dex `csp_` Spider、新版 FongMi JavaScript、Python Spider 和 type 2/3 JAR 解析器使用可选的 Android Bridge。动态直播取决于所属 Provider 的运行时。原生站点若选用 JAR 解析器，解析环节也需要 Android。
 
 ## 默认安装流程
 
 普通用户不需要 Android Studio、Homebrew、JDK、ADB、SDK Manager 或终端命令。
 
-1. 第一次真正调用 Java/Dex `csp_` 内容时，当前请求暂停。
+1. 首次需要 Bridge 且尚未完成安装时，当前请求暂停。
 2. OKVideoMac 显示“Android 兼容组件”，列出真实下载量、所需磁盘空间、安装位置和
    Google Android SDK / Azul Zulu JRE 许可证链接。
 3. 许可证不会默认勾选。用户明确同意后才能开始。

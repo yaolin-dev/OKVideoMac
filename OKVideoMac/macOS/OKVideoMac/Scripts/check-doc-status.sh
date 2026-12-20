@@ -87,6 +87,34 @@ if grep -Fqx -- "- 当前稳定版本：${VERSION}（Build ${BUILD}）" "$README
   assert_exact_line "$REPOSITORY_ROOT/Docs/RELEASE_VALIDATION_${VERSION}.md" "# OKVideoMac ${VERSION}（Build ${BUILD}）正式发布验证记录"
 fi
 
+# Compare the provider tables by capability, independent of wording and row order.
+PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT_README" "$ROOT_README_ZH" <<'PY'
+from pathlib import Path
+import sys
+
+levels = {"Supported": "支持", "Selected": "部分兼容", "Partial": "部分支持", "Experimental": "实验性"}
+capabilities = [
+    ("Native Xtream", "Native Xtream", "Supported", "direct_source"),
+    ("Modern FongMi JavaScript", "新版 FongMi JavaScript", "Selected", "Android Bridge"),
+    ("Python Spider", "Python Spider", "Selected", "Android Bridge"),
+    ("TVBox/FongMi `lives`", "TVBox/FongMi `lives`", "Selected", "HTTP(S)"),
+    ("Dynamic live TV", "动态直播", "Selected", "liveContent"),
+    ("Programme catch-up", "节目回放", "Selected", "Xtream"),
+    ("Provider timeshift", "Provider 时移", "Selected", "timeshift"),
+    ("Parser types 2 / 3", "Parser types 2 / 3", "Experimental", "Android JAR"),
+    ("Parser type 4", "Parser type 4", "Selected", "type 0/1"),
+]
+for language, (path, heading) in enumerate(zip(sys.argv[1:], ("Provider and Spider support", "Provider / Spider 支持"))):
+    section = Path(path).read_text(encoding="utf-8").partition("## " + heading + "\n")[2].split("\n## ", 1)[0]
+    rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in section.splitlines() if line.startswith("|")]
+    for en, zh, level, detail in capabilities:
+        label = (en, zh)[language]
+        expected = (level, levels[level])[language]
+        matches = [row for row in rows if row[0] == label]
+        if len(matches) != 1 or len(matches[0]) != 3 or matches[0][1] != expected or detail not in matches[0][2]:
+            raise SystemExit(f"{path}: check {label} against COMPATIBILITY.md (expected {expected}, {detail})")
+PY
+
 PYTHONDONTWRITEBYTECODE=1 python3 - "$PROJECT_DIR" "$VERSION" "$BUILD" <<'PY'
 import pathlib
 import plistlib

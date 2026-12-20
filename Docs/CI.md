@@ -1,5 +1,9 @@
 # CI: coverage and local verification
 
+文档检查同时核对中英文 README 的 Provider 表格，包括直播导入、回放、时移、Android 运行时及解析器的支持级别和关键限制。修改相关能力时请同步更新[兼容性指南](../OKVideoMac/macOS/OKVideoMac/Docs/COMPATIBILITY.md)和两份 README。
+
+Build 249 的[构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/50582170454) 七项通过。关键流程清单包含 222 项逻辑和 52 项本机桌面回归。见[正式验证](RELEASE_VALIDATION_0.9.7.md)。
+
 Build 248 的[准确构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/50556838893)全部七项通过。见[正式验证](RELEASE_VALIDATION_0.9.6.md)。
 
 Build 247 的[准确构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/50297045592)全部七项通过。见[正式验证](RELEASE_VALIDATION_0.9.5.md)。
@@ -77,8 +81,10 @@ branch-protection rule; repository protection settings were not changed.
   The downloaded launcher executes the verified binary beside those resources;
   version equality alone is insufficient. Before compilation, the App job validates
   both generated test configurations, including `BUNDLE_LOADER` and `TEST_HOST`.
-- Android keeps Gradle 8.9, AGP 8.7.3, SDK platform 35 and build-tools 34.0.0 with
-  the existing wrapper checksum and dependency locks. It does not load signing inputs.
+- Android uses Gradle 9.6.0, AGP 9.5.1, Chaquopy 17.2.0, SDK platform 37.0 and
+  build-tools 37.0.0. The Bridge build uses Python 3.10.22, NDK 29.0.14206865
+  and CMake 3.22.1. The job checks the wrapper checksum and dependency locks
+  and builds an unsigned APK. The optional Managed Runtime still targets API 35.
 - Android/App builds copy only tracked regular files to a new directory outside
   the checkout. Ignored local outputs, keys and configuration are not copied.
   Android uses a UTF-8 locale so non-ASCII checkout paths remain valid.

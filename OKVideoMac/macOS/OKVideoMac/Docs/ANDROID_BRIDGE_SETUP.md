@@ -6,16 +6,16 @@ A missing bundled APK is reported as `bridgeAPKMissing` at `installingBridge`, n
 
 [中文](ANDROID_BRIDGE_SETUP_zh-CN.md)
 
-Android Bridge is used only by supported Java/Dex `csp_` providers. Native,
-QuickJS, Node, Live TV, XMLTV, and normal playback do not need Android and do
-not trigger a download.
+Native Xtream, CMS, legacy native QuickJS, Node, static playlists, XMLTV and ordinary playback run on macOS without Android.
+
+Java/Dex `csp_` Spiders, modern FongMi JavaScript, Python Spiders and JAR parsers (types 2 and 3) use the optional Android Bridge. Dynamic live TV uses the runtime of its provider. A native provider may also select a parser that needs Android.
 
 ## Default setup
 
 Normal users do not need Android Studio, Homebrew, a JDK, ADB, SDK Manager, or
 Terminal commands.
 
-1. The first real Java/Dex request pauses in place.
+1. The first request that needs the Bridge pauses for setup.
 2. OKVideoMac presents the Android compatibility component with its actual
    download size, required free space, managed location, and Google Android SDK
    and Azul Zulu JRE license links.

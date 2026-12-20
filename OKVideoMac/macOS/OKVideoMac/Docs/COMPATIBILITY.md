@@ -1,5 +1,9 @@
 # Compatibility
 
+0.9.7（Build 249）的支持范围见[运行时](#spider-运行时)、[直播源](#直播源)、[节目表](#epg)、[播放解析](#播放解析)和[平台与发布](#平台与发布)。
+
+> 按 Build 或日期分段的内容记录当时的实现和验收结果。历史段落中的公开版本、待接入项和测试数字仅适用于对应阶段。当前限制见[已知限制](#已知限制)。
+
 ## Build 239 范围读取与空播放地址
 
 顺序播放时暂未证明可随机读取的代理媒体，允许用户首次跳转时在原会话内验证字节范围。空地址保留当前文件供手动重试。站点允许换线时，由用户确认其他线路的资源。
@@ -366,7 +370,7 @@ Android 450 个选定源码输入与已验收 214 相同；本轮重新构建并
 
 ### 208 基线兼容补齐方案与剩余边界
 
-基线为正式 208 的应用代码；本地 209 完成旧兼容修改的重新迁移和验收，210 补充实时弹幕，211 补充配置网络策略，212 补充仓库选择和播放能力提示。公开版本仍为 208，本地构建号不等同于新的公开发布。固定对照 FongMi 提交为 `5bf18d6ae8b0ccd9b753ef98f932838de2eb7254`，不把可变的上游主分支当作已验收合同。
+基线为正式 208 的应用代码；本地 209 完成旧兼容修改的重新迁移和验收，210 补充实时弹幕，211 补充配置网络策略，212 补充仓库选择和播放能力提示。当时的公开版本为 208，本地构建号不等同于新的公开发布。固定对照 FongMi 提交为 `5bf18d6ae8b0ccd9b753ef98f932838de2eb7254`，不把可变的上游主分支当作已验收合同。
 
 | 范围 | 当前处理 | 进一步补齐与验收条件 |
 | --- | --- | --- |
@@ -437,10 +441,10 @@ Android 使用 `OKVideoFongMiCompat` 专用 AVD，运行前核验设备名称与
 0.9.2（198）已正式发布，tag `v0.9.2` 固定 `2bee29fa0f33fb2bec2ccfc30c7c2191323140cc`，汇总公开 0.9.1（182）之后至桌面 Build 195 的修复，以及 SBOM 和媒体测试夹具修正。本轮本地环境 macOS 14.8.9，CI macOS 15.8.2；旧测试／性能数据保持原范围，不宣称本轮覆盖旧系统或完整硬件矩阵。
 
 - 对照版本：0.9.7（Build 249）
-- 目标 tag `v0.9.7`。[变更及验证范围](../../../../Docs/RELEASE_NOTES_0.9.7.md)。以下历史数据只适用于标注的构建。
+- 正式 tag `v0.9.7`。[变更及验证范围](../../../../Docs/RELEASE_NOTES_0.9.7.md)。以下历史数据只适用于标注的构建。
 - 最近更新：2026-12-20
-- 当前正式版本：0.9.6（Build 248），Apple Silicon / arm64 / macOS 12.0+
-- 见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.6.md)。
+- 当前正式版本：0.9.7（Build 249），Apple Silicon / arm64 / macOS 12.0+
+- 见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.7.md)。
 
 历史 0.9.0（155）已正式发布，汇总设置、TMDB、DASH、直播预览、弹幕和稳定性修复。用户曾确认该 0.9.0 候选在 macOS 27.0.1 正常，本机自动化、正式签名产物与安装验证使用 macOS 14.8.9。macOS 12.5.1 历史 SwiftUI 弹窗崩溃未据此宣称解决；以下历史性能测量保持原范围。
 
@@ -646,7 +650,7 @@ Native Live 为最多 60 秒；切台/取消可提前结束旧加载。PAC、SOC
 
 状态：`Selected`
 
-type 3 站点在解析到 HTTP(S) `.js` 脚本时进入 QuickJS。当前 Provider 映射
+旧版兼容脚本使用原生 QuickJS。新版 FongMi JavaScript 需要 Android Bridge，不能只根据 `.js` 扩展名判断。当前 Provider 映射
 `init`、`home`、`homeVod`、`category`、`detail`、`search`、`play` 和 `action`，
 并提供 selected CatVod/FongMi 风格的 HTTP、Base64、URL 与模块辅助接口。
 这不是浏览器、Node 或任意 TVBox JavaScript 的完整兼容层。
@@ -666,7 +670,7 @@ Build 156 接入 `catvod` SDK 模块和类式 Spider。通过独立 Acorn 语法
 
 新版路径需要 Android Bridge，使用独立的配置／脚本身份／站点存储、Cookie、代理
 和交互所有权。专用模拟器夹具验证并发初始化、动态导入、结构化弹窗回传及 9.5 MB
-HTTP 代理响应。网页 Cookie 回传由 Build 162 补齐上述范围，实时弹幕仍待接入。远程脚本不可访问时不能取得真实运行证据，不能据此声明对应站点已通过。
+HTTP 代理响应。网页 Cookie 回传由 Build 162 补齐。Build 210 已接入新版 Android JS 的部分 `spider://` 实时弹幕。远程脚本不可访问时不能取得真实运行证据，不能据此声明对应站点已通过。
 
 ### Node `.js.md5`
 
@@ -761,7 +765,7 @@ Bridge 0.3.51 / code 63 补入新版 CatVod `Net`、`Local`、生命周期、act
 FongMi 提交，已纳入对应源码归档。Bridge 0.3.53 实现 Android 内 `Js.eval` 和
 结构化 Dialog，0.3.54 更新网络接口与 Cookie 隔离，0.3.55 接入新版 JS Provider，0.3.56 / code 68 接入内置 Python Provider。
 专用模拟器验证包含真实 JNI、对话框回传及 HTTP 流式代理；不等同于所有外部源
-播放验收。`spider://` 实时弹幕仍待接入。
+播放验收。Build 210 已接入 Java、新版 Android JS 和 Python 的部分 `spider://` 实时弹幕。
 
 API 35 在 Candidate Matrix 中仍为 `evaluation`，同时是当前产品 `default`
 Profile：真实 Emulator E2E 证据来自 M1 / macOS 14.8.8。App 的 macOS 12.0+
@@ -787,6 +791,8 @@ deployment support 不代表 macOS 12、13、15 已完成 Managed Runtime 实机
 | JSON Live 列表 | Selected | 支持分组数组、带 groups 的 Live 对象及仅含一个直播项的 lives 包装；多直播项主配置沿用点播配置导入入口 |
 | HLS `.m3u8` 媒体 URL | Supported | 作为频道媒体地址播放；HLS segment manifest 不是频道列表 |
 | TVBox/FongMi 配置顶层 `lives` | Selected | 支持独立单项列表、内嵌分组及一层远程引用；主配置多项使用既有导入路径，拒绝循环引用 |
+| 动态直播 `liveContent` | Selected | 从所属点播配置同步或刷新。Java/Dex、新版 JS 和 Python 需要 Android Bridge，旧版原生 QuickJS 和 Node 无需 Android |
+| Provider `timeshift` | Selected | 通过来源提供的控制接口和动态时间轴回看，见[直播回放与时移](LIVE_CATCHUP.md) |
 | catchup / programme archive | Selected | 支持所声明的 M3U、TVBox/FongMi 模板和日期 EPG；依赖服务端保留期与节目表覆盖，不提供任意连续时移 |
 
 Native Xtream Basic Live 使用独立的 Provider 目录和引用；不导出带账号的媒体 URL。
@@ -808,7 +814,7 @@ XMLTV EPG 可由 M3U 的 `tvg-url` / `url-tvg` 指定，支持远程 HTTP/HTTPS�
 | parser type 0 | Partial | WKWebView 媒体嗅探，行为依赖具体网页 |
 | parser type 2 | Experimental | Android JAR `Json<selector>.parse`；需对应 JAR 类和可用运行环境 |
 | parser type 3 | Experimental | Android JAR `Mix<selector>.parse`；传入名称、flag、完整解析列表 |
-| parser type 4 | Selected | 宿主有界并发聚合符合 flag 的 type 0/1，首个成功返回，跳过递归聚合 |
+| parser type 4 | Selected | 最多并发执行三路符合 flag 的 type 0/1，共享超时预算，首个成功返回，不递归聚合。与原生站点 type 4 无关 |
 | `parse:<name>` / `json:<url>` | Supported | 显式选择已支持的解析路径 |
 
 Android/Dex Provider 返回的远程 HTTP(S) 媒体及其播放 Header 直接交给 libmpv，
@@ -931,7 +937,7 @@ OKVideoMac 实现了 CatVod/CatPaw 风格 Node 视频接口的兼容子集，包
 - 源级 `proxy/doh` 选择已接入受管请求；完整 WebView 子资源过滤、任意 Node 原生 socket、WebSocket 和自行导入的 undici 请求不在统一传输覆盖内；规则不改变全局网络设置；
 - 旧版原生 QuickJS 代理不支持 `$tvStream`；新版 Android JS 的流式代理有独立测试，仍不保证全部上游扩展；
 - CatPawOpen read/comic/music/pan 未实现，任意其他 Node 启动约定不自动兼容；
-- Android Bridge 为受支持的 `csp_` Java/Dex、新版 FongMi JS 和 Python 源所需；Managed API 35 Runtime
+- Android Bridge 为受支持的 `csp_` Java/Dex、新版 FongMi JS、Python 源和 type 2/3 JAR 解析器所需；Managed API 35 Runtime
   在 macOS 12、13、15 尚未获得真实机器 Emulator E2E；
 - XML CMS 自动化覆盖窄于 JSON CMS；
 - Xtream EPG 受服务端数据质量和请求窗口限制；回放要求明确归档能力和服务端有效时区；不支持任意连续时移、
@@ -1001,6 +1007,7 @@ App 支持范围和 Managed Android Runtime 实机验证是两个不同结论：
 | macOS 12.0+ | Supported | Info.plist 和全部 Mach-O `minos` 由包体脚本验证 |
 | Intel Mac / Universal Binary | Unsupported | 当前只交付 arm64 |
 | 本地 Hardened Runtime 包 | Supported | ad-hoc 签名，仅主 App 使用开发期 Library Validation 例外 |
+| 0.9.7（Build 249）正式发布 | Supported | Developer ID、Hardened Runtime、Apple 公证、Staple、Gatekeeper 和公开下载校验见[正式验证](../../../../Docs/RELEASE_VALIDATION_0.9.7.md) |
 | Developer ID 分发 | Supported | 0.8.3（Build 136）正式 DMG 使用 Developer ID Application 与 secure timestamp 签名，Hardened Runtime、嵌套签名和权限边界由发布门禁验证 |
 | Notarization / Staple / Gatekeeper | Supported | 0.8.3（Build 136）已取得 Apple notarization `Accepted`，并通过 staple、`stapler validate` 与 Gatekeeper |
 | 0.6.0（Build 100）正式发布 | Supported | DMG、内部 ZIP、源码、四份 SBOM、Notices 和 APK 由外层 manifest/SHA256SUMS 绑定到 tag `v0.6.0` 指向的 exact commit |
