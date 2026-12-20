@@ -11,15 +11,13 @@
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-000000?logo=apple&logoColor=white)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-当前发布候选为 **0.9.6（Build 248）**。详见[发布说明](Docs/RELEASE_NOTES_0.9.6.md)。
-
 ## 下载
 
 ### [下载最新稳定版本 →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)
 
-最新稳定版本为 **0.9.5（Build 247）** · macOS 12.0+ · 仅支持 Apple Silicon（arm64）。
+最新稳定版本为 **0.9.6（Build 248）** · macOS 12.0+ · 仅支持 Apple Silicon（arm64）。
 
-下载已签名、公证的 [v0.9.5 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.5/OKVideoMac-0.9.5.dmg)，Staple、Gatekeeper、最终 DMG、安装与启动 smoke 均通过。
+下载已签名、公证的 [v0.9.6 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.6/OKVideoMac-0.9.6.dmg)，Staple、Gatekeeper、最终 DMG、安装与启动 smoke 均通过。
 
 > 本项目是播放器与源客户端，不内置第三方内容源、账号、Cookie、解析服务或 DRM 密钥。
 
@@ -49,7 +47,7 @@
 - 补充 59,289 个汉字码位的离线字幕回退字体，保留原 Noto 字体及字幕模式。
 - 增加三步直播快速入门图，扩充正式发布回归测试。
 
-[0.9.6 发布说明](Docs/RELEASE_NOTES_0.9.6.md) · [发布就绪记录](Docs/RELEASE_READINESS_0.9.6.md)
+[0.9.6 发布说明](Docs/RELEASE_NOTES_0.9.6.md) · [验证及校验和](Docs/RELEASE_VALIDATION_0.9.6.md)
 
 ## 为什么选择 OKVideoMac
 
@@ -211,13 +209,13 @@ Managed Runtime 安装与 Android Emulator Session 分开；安装和 Session �
 
 ## 发布完整性
 
-安装前可对照 [0.9.5 正式验证记录](Docs/RELEASE_VALIDATION_0.9.5.md) 中的 SHA-256 核验下载文件。记录中的签名和公证结果仅适用于该次发布的文件。
+安装前可对照 [0.9.6 正式验证记录](Docs/RELEASE_VALIDATION_0.9.6.md) 中的 SHA-256 核验下载文件。记录中的签名和公证结果仅适用于该次发布的文件。
 
 ## 文档
 
-- [0.9.5 发布说明](Docs/RELEASE_NOTES_0.9.5.md)
-- [0.9.5 正式验证及校验和](Docs/RELEASE_VALIDATION_0.9.5.md)
-- [发布就绪记录](Docs/RELEASE_READINESS_0.9.5.md)
+- [0.9.6 发布说明](Docs/RELEASE_NOTES_0.9.6.md)
+- [0.9.6 正式验证及校验和](Docs/RELEASE_VALIDATION_0.9.6.md)
+- [发布就绪记录](Docs/RELEASE_READINESS_0.9.6.md)
 - [对应源码发布流程](Docs/SOURCE_RELEASE_PROCESS.md)
 - [CI 与测试范围](Docs/CI.md)
 - [自动更新说明](Docs/AUTOMATIC_UPDATES.md)

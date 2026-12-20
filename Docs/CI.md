@@ -1,5 +1,7 @@
 # CI: coverage and local verification
 
+Build 248 的[准确构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/50556838893)全部七项通过。见[正式验证](RELEASE_VALIDATION_0.9.6.md)。
+
 Build 247 的[准确构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/50297045592)全部七项通过。见[正式验证](RELEASE_VALIDATION_0.9.5.md)。
 
 Build 208 的[准确构建提交 CI](https://github.com/yaolin-dev/OKVideoMac/actions/runs/43438529734)七项通过。覆盖范围见[正式验证](RELEASE_VALIDATION_0.9.4.md)。

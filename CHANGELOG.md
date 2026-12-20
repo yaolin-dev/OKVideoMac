@@ -12,7 +12,7 @@
 - Bundle 59,289 additional Han code points for offline subtitle fallback, preserving the original Noto font and existing subtitle modes.
 - Add an illustrated three-step live-playback quick start and extend release regression checks.
 
-See [release notes](Docs/RELEASE_NOTES_0.9.6.md) and [release readiness](Docs/RELEASE_READINESS_0.9.6.md).
+See [release notes](Docs/RELEASE_NOTES_0.9.6.md) and [formal verification and checksums](Docs/RELEASE_VALIDATION_0.9.6.md).
 
 ## [0.9.5] - 2026-12-18
 

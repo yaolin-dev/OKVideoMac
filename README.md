@@ -11,15 +11,13 @@ selected TVBox/CatVod/CatPaw-style providers, and libmpv playback.**
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-000000?logo=apple&logoColor=white)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-The current release candidate is **0.9.6 (Build 248)**. See the [release notes](Docs/RELEASE_NOTES_0.9.6.md).
-
 ## Download
 
 ### [Download the latest stable release →](https://github.com/yaolin-dev/OKVideoMac/releases/latest)
 
-The latest stable release is **0.9.5 (Build 247)** for Apple Silicon Macs running macOS 12.0 or later.
+The latest stable release is **0.9.6 (Build 248)** for Apple Silicon Macs running macOS 12.0 or later.
 
-Download the Developer ID signed and Apple-notarized [v0.9.5 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.5/OKVideoMac-0.9.5.dmg). Stapling, Gatekeeper, final DMG, installation and startup smoke checks passed.
+Download the Developer ID signed and Apple-notarized [v0.9.6 DMG](https://github.com/yaolin-dev/OKVideoMac/releases/download/v0.9.6/OKVideoMac-0.9.6.dmg). Stapling, Gatekeeper, final DMG, installation and startup smoke checks passed.
 
 > OKVideoMac is a player and provider client. It does not include third-party video sources, accounts, cookies, parsing services or DRM keys.
 
@@ -49,7 +47,7 @@ Open the DMG, drag `OKVideoMac.app` to Applications and launch it. You can leave
 - Bundle 59,289 additional Han code points for offline subtitle fallback, preserving the original Noto font and existing subtitle modes.
 - Add an illustrated three-step live-playback quick start and extend release regression checks.
 
-[0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md) · [Release readiness](Docs/RELEASE_READINESS_0.9.6.md)
+[0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md) · [Verification and checksums](Docs/RELEASE_VALIDATION_0.9.6.md)
 
 ## Why OKVideoMac
 
@@ -239,13 +237,13 @@ checks; a local Debug compile is not a public release artifact.
 
 ## Release integrity
 
-Compare the SHA-256 of your download with the [0.9.5 release verification record](Docs/RELEASE_VALIDATION_0.9.5.md). The signing and notarization results apply only to the published files listed there.
+Compare the SHA-256 of your download with the [0.9.6 release verification record](Docs/RELEASE_VALIDATION_0.9.6.md). The signing and notarization results apply only to the published files listed there.
 
 ## Documentation
 
-- [0.9.5 release notes](Docs/RELEASE_NOTES_0.9.5.md)
-- [0.9.5 release verification and checksums](Docs/RELEASE_VALIDATION_0.9.5.md)
-- [Release readiness](Docs/RELEASE_READINESS_0.9.5.md)
+- [0.9.6 release notes](Docs/RELEASE_NOTES_0.9.6.md)
+- [0.9.6 release verification and checksums](Docs/RELEASE_VALIDATION_0.9.6.md)
+- [Release readiness](Docs/RELEASE_READINESS_0.9.6.md)
 - [Corresponding-source release process](Docs/SOURCE_RELEASE_PROCESS.md)
 - [CI and test coverage](Docs/CI.md)
 - [Automatic updates](Docs/AUTOMATIC_UPDATES.md)

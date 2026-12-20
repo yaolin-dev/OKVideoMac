@@ -1,5 +1,7 @@
 # OKVideoMac 0.9.6（Build 248）Release Notes
 
+0.9.6 已正式发布。构建提交为 `bc8130951ea18c942f044b9862e09a580450c7c5`。见[正式验证](RELEASE_VALIDATION_0.9.6.md)。
+
 支持 Apple Silicon 和 macOS 12.0 及以上。Android Bridge 沿用 0.3.81（93），既有自动更新及数据升级路径继续适用。
 
 ## 本轮改进

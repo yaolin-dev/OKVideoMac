@@ -1,5 +1,7 @@
 # Immutable Corresponding-Source Release Process
 
+0.9.6（Build 248）已正式发布，标签 `v0.9.6` 固定构建提交 `bc8130951ea18c942f044b9862e09a580450c7c5`。最终 DMG SHA-256 为 `5b12820c70820896fd67714637be227da797b7e1dfe240e49a0cde6cce4581c4`。见[正式验证](RELEASE_VALIDATION_0.9.6.md)。
+
 0.9.5（Build 247）已正式发布，标签 `v0.9.5` 固定构建提交 `72b6f25ae29540631beecd521bbe4c9849f6ea26`。最终 DMG SHA-256 为 `4c2c01d228355379ac9c036a98ad44df5b5c3e9218ca01e5381da4a29a4b8658`。见[正式验证](RELEASE_VALIDATION_0.9.5.md)。
 
 0.9.4（Build 208）已正式发布，标签 `v0.9.4` 固定构建提交 `89455caa1e59fe8f798798b84374420fe0c65112`。最终 DMG SHA-256 为 `2d2ffd84375495c3ce9af815dae2f768b0ea50ece7247ea99b48af9cf4c80813`。见[正式验证](RELEASE_VALIDATION_0.9.4.md)。
@@ -157,4 +159,4 @@ test signing keys remain ineligible for publication.
 
 0.9.5（Build 247）以干净的 Git 提交为输入。正式 DMG 为 `OKVideoMac-0.9.5.dmg`，内部更新验证归档为 `OKVideoMac-0.9.5-macOS-arm64.zip`，索引为 `OKVideoMac-0.9.5-build247-SOURCE_RELEASE_INDEX.json`。签名、公证和装订后的资产及索引已核对。保留 0.9.4（208）的资产和 tag。
 
-0.9.6（Build 248）目标产物为 `OKVideoMac-0.9.6.dmg`、内部 `OKVideoMac-0.9.6-macOS-arm64.zip` 与 `OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`。继续使用既有流程绑定正式发布资产、签名更新清单及对应源码。
+0.9.6（Build 248）正式产物为 `OKVideoMac-0.9.6.dmg`、内部 `OKVideoMac-0.9.6-macOS-arm64.zip` 与 `OKVideoMac-0.9.6-build248-SOURCE_RELEASE_INDEX.json`。继续使用既有流程绑定正式发布资产、签名更新清单及对应源码。
